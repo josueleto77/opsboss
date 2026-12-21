@@ -161,6 +161,8 @@ function seed() {
     const cl = CHECKLISTS[division].map(t => ({ id: uid(), t, done: status === 'completed' }));
     return { id: uid(), number: 'J-' + (++d.settings.counters.job), customerId: C[ci].id, division, title, techIds, start, duration: dur, status, items, checklist: cl, notes: '', photos: [], estimateId: null, createdAt: iso(addDays(now, -5)) };
   });
+  const acVisit = d.jobs.find(j => j.title === 'Annual AC maintenance');
+  if (acVisit) { acVisit.jobTypes = ['AC maintenance / tune-up']; setVisitTemplate(acVisit); }
   void todayIdx; void ws;
   // vincular trabajos con estimados aprobados
   const appr = d.estimates.filter(e => e.status === 'approved');
@@ -1058,14 +1060,14 @@ const PHOTO_DEFAULTS = {
   roofing: [],
 };
 const pslug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
-function photoReqs(division) {
-  const lines = (db.settings.photoReqs && db.settings.photoReqs[division]) || PHOTO_DEFAULTS[division] || [];
+function photoReqs(division, job) {
+  const lines = job && maintenanceVisit(job) && division === 'hvac' && !db.settings.photoReqs?.hvac ? ['? Equipment condition', '? Service completed'] : (db.settings.photoReqs && db.settings.photoReqs[division]) || PHOTO_DEFAULTS[division] || [];
   const seen = new Set();
   return lines.map(l => { const t = String(l).trim(), opt = t.startsWith('?'), label = t.replace(/^\?\s*/, ''); return { id: pslug(label), label, required: !opt }; })
     .filter(r => r.label && !seen.has(r.id) && seen.add(r.id));
 }
 function photoStatus(j, pack) {
-  const pk = pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), reqs = photoReqs(pk), shots = (j.reqPhotos || []).filter(s => shotPack(j, s) === pk);
+  const pk = pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), reqs = photoReqs(pk, j), shots = (j.reqPhotos || []).filter(s => shotPack(j, s) === pk);
   const has = r => shots.some(s => s.reqId === r.id);
   return { reqs, shots, done: reqs.filter(has).length, total: reqs.length, required: reqs.filter(r => r.required).length, requiredDone: reqs.filter(r => r.required && has(r)).length, missing: reqs.filter(r => r.required && !has(r)) };
 }
@@ -1231,7 +1233,20 @@ const canRates = () => !cloud.on || ['owner', 'admin', 'finance'].includes(cloud
 const canApprove = () => !cloud.on || ['owner', 'admin', 'finance'].includes(cloud.role);
 const me = () => (cloud.user && cloud.user.email) || 'local';
 const sumBy = (arr, f) => (arr || []).reduce((s, x) => s + num(f(x)), 0);
-const flowOf = j => SERVICE_FLOW[j.division] || [];
+// Assign a stable template only at creation. Never reinterpret existing project history.
+const maintenanceTypes = new Set(['AC maintenance / tune-up', 'Heating maintenance / tune-up', 'Heat pump maintenance']);
+const maintenanceFlow = [
+  ['visit', 'Service visit', ['Confirm equipment and service scope']],
+  ['maintenance', 'Maintenance', ['Complete service checklist and record findings']],
+  ['handoff', 'Handoff', ['Review findings and next visit with customer']]
+];
+function setVisitTemplate(job) {
+  if (job.division !== 'hvac' || !job.jobTypes?.length || !job.jobTypes.every(t => maintenanceTypes.has(t))) return;
+  job.workflowTemplate = 'hvac-maintenance';
+  job.checklist = ['Inspect equipment', 'Check filters and drainage', 'Verify operation', 'Document findings'].map(t => ({ id: uid(), t, done: false }));
+}
+const maintenanceVisit = j => j.division === 'hvac' && j.workflowTemplate === 'hvac-maintenance';
+const flowOf = j => maintenanceVisit(j) ? maintenanceFlow : SERVICE_FLOW[j.division] || [];
 
 function projInit(j) {
   if (!j.ops) { const f = flowOf(j); j.ops = { stage: f.length ? f[0][0] : '', tasks: {}, exceptions: [] }; }
@@ -1457,8 +1472,23 @@ function billModal(bill) {
 }
 
 /* ───────────── FINANCE DASHBOARD ───────────── */
+function openInvoices(rows) {
+  return rows.filter(i => ['sent', 'partial', 'overdue'].includes(invStatus(i)));
+}
+function receivableSummary(rows, projects) {
+  // Count each invoice once, even when multiple jobs share an estimate.
+  const linked = new Set(projects.flatMap(x => x.F.invs));
+  let inside = 0, outside = 0;
+  for (const i of openInvoices(rows)) {
+    const cents = Math.round(invBal(i) * 100);
+    if (linked.has(i)) inside += cents;
+    else outside += cents;
+  }
+  return { total: (inside + outside) / 100, inside: inside / 100, outside: outside / 100 };
+}
 ROUTES.finance = () => {
   const projects = db.jobs.filter(divOK).filter(j => j.status !== 'cancelled').map(j => ({ j, F: finOf(j), fs: finStatus(j) }));
+  const ar = receivableSummary(db.invoices.filter(divOK), projects);
   const tot = k => sumBy(projects, x => x.F[k]);
   const losses = projects.filter(x => x.F.gross < 0), doneUnbilled = projects.filter(x => (x.j.status === 'completed' || (x.j.ops && x.j.ops.closed)) && x.F.unbilled > 0.009);
   const pays = allPayments(), wk = d => { const s = weekStart(d); return ymd(s); };
@@ -1467,7 +1497,7 @@ ROUTES.finance = () => {
   (db.bills || []).filter(b => b.paidAt).forEach(b => { const k = wk(b.paidAt); if (weeks[k]) weeks[k].out += sumBy(b.lines, l => l.amount); });
   db.invoices.filter(i => !['void', 'draft'].includes(i.status) && invBal(i) > 0).forEach(i => { const k = wk(parseLocal(i.due)); if (weeks[k] && parseLocal(i.due) >= sod(new Date())) weeks[k].expected = num(weeks[k].expected) + invBal(i); });
   return head('Finance', 'Project profitability, receivables and cash. Open projects are provisional.') + `
-  <div class="grid g4 mb">${kpi('Contract value (open + closed)', kmoney(tot('revenue')))}${kpi('Projected gross profit', kmoney(tot('gross')), pct(tot('gross') / Math.max(1, tot('revenue'))))}${kpi('Balance due (A/R)', kmoney(tot('ar')))}${kpi('Pending commitments', kmoney(tot('committed')))}</div>
+  <div class="grid g4 mb">${kpi('Contract value (open + closed)', kmoney(tot('revenue')))}${kpi('Projected gross profit', kmoney(tot('gross')), pct(tot('gross') / Math.max(1, tot('revenue'))))}${kpi('Balance due (A/R)', money2(ar.total), `Listed projects: ${money2(ar.inside)} · Outside this list: ${money2(ar.outside)} · <a href="#/invoices">Invoices</a>`)}${kpi('Pending commitments', kmoney(tot('committed')))}</div>
   <div class="grid g2 mb">
     <div class="card"><div class="card-h"><h3>Needs attention</h3></div><div class="card-b">${[...losses.map(x => `<div class="list-item click" data-go="#/job/${x.j.id}" style="cursor:pointer"><span class="pill bad">Loss</span><div style="flex:1">${x.j.number} · ${esc(x.j.title)}</div><b class="down">${money(x.F.gross)}</b></div>`), ...doneUnbilled.map(x => `<div class="list-item click" data-go="#/job/${x.j.id}" style="cursor:pointer"><span class="pill warn">Done, not invoiced</span><div style="flex:1">${x.j.number} · ${esc(x.j.title)}</div><b>${money(x.F.unbilled)}</b></div>`)].join('') || '<div class="muted small">Nothing urgent ✓</div>'}</div></div>
     <div class="card"><div class="card-h"><h3>Cash by week</h3></div><div class="table-wrap"><table><thead><tr><th>Week of</th><th class="right">Collected</th><th class="right">Paid out</th><th class="right">Net</th><th class="right">Expected in</th></tr></thead><tbody>${Object.entries(weeks).map(([k, v]) => `<tr${k === ymd(weekStart(new Date())) ? ' style="font-weight:700"' : ''}><td>${fDate(parseLocal(k))}</td><td class="right">${money(v.in)}</td><td class="right">${money(v.out)}</td><td class="right ${v.in - v.out < 0 ? 'down' : ''}">${money(v.in - v.out)}</td><td class="right muted">${v.expected ? money(v.expected) : ''}</td></tr>`).join('')}</tbody></table></div></div>
@@ -1555,6 +1585,7 @@ function jobModal(j, preset = {}) {
       const data = { customerId: v.customerId, division: v.division, title: v.title, jobTypes, duration: v.duration, techIds, start, notes: v.notes };
       if (isNew) {
         const nj = { id: uid(), number: nextNum('job'), ...data, status: start ? 'scheduled' : 'unscheduled', items: preset.items || [], checklist: CHECKLISTS[v.division].map(t => ({ id: uid(), t, done: false })), photos: [], estimateId: preset.estimateId || null, createdAt: iso(new Date()) };
+        setVisitTemplate(nj);
         db.jobs.unshift(nj); log(`Job ${nj.number} created: ${nj.title}`); toast('Job created'); emit('job.created', 'job', nj); setTimeout(() => location.hash = '#/job/' + nj.id);
       } else { if (j.start && start && j.start !== start) { projInit(j); hist(j, `Rescheduled from ${fDay(j.start)} ${fTime(j.start)} to ${fDay(start)} ${fTime(start)}`); j.reschedules = (j.reschedules || 0) + 1; } Object.assign(j, data); if (!start) j.status = 'unscheduled'; else if (j.status === 'unscheduled') j.status = 'scheduled'; }
     },
@@ -1609,7 +1640,7 @@ ROUTES.invoices = () => {
   const f = state.filters.inv || 'all';
   const all = db.invoices.filter(divOK);
   const list = all.filter(i => f === 'all' || invStatus(i) === f).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-  const open = all.filter(i => ['sent', 'partial', 'overdue'].includes(invStatus(i)));
+  const open = openInvoices(all);
   const aging = [0, 0, 0, 0]; open.forEach(i => { const d = (Date.now() - parseLocal(i.due, '00:00')) / DAY; aging[d <= 30 ? 0 : d <= 60 ? 1 : d <= 90 ? 2 : 3] += invBal(i); });
   const m30 = allPayments().filter(divOK).filter(p => (Date.now() - new Date(p.date)) / DAY <= 30).reduce((s, p) => s + num(p.amount), 0);
   return head('Invoices & Payments', 'Invoice, collect and track your receivables', `<button class="btn" data-act="exportCsv" data-what="invoices">⇩ CSV</button><button class="btn primary" data-act="newInvoice">＋ Invoice</button>`) + `
@@ -2293,7 +2324,7 @@ const INPUT = {
   setting: el => { db.settings[el.dataset.k] = el.type === 'number' ? num(el.value) : el.value; save(); },
   calc: el => { const [g, k] = el.dataset.k.split('.'); state.tools[g][k] = num(el.value); const pos = el.dataset.k; render(); const n = $(`[data-k="${pos}"]`); if (n) { n.focus(); } },
   reqPhoto: async el => {
-    const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = photoReqs(pack).find(r => r.id === el.dataset.req), files = [...el.files];
+    const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = photoReqs(pack, j).find(r => r.id === el.dataset.req), files = [...el.files];
     if (!req || !files.length) return;
     const lbl = el.closest('label'); if (lbl) lbl.firstChild.textContent = '⏳ Uploading… ';
     let n = 0; for (const f of files) { try { await savePhoto(j, req, f, pack); n++; } catch (e) { toast('Photo not saved: ' + (e.message || e)); } }
@@ -4835,14 +4866,16 @@ PHOTO_DEFAULTS.survey = PHOTO_DEFAULTS.survey || [
   '? Ductwork / air handler',
 ];
 const shotPack = (j, s) => s.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar');
-// Paquetes que se ofrecen en un proyecto: site survey, solar y HVAC siempre; roofing si es de techo o ya tiene fotos.
-const photoPacksFor = j => Object.keys(PHOTO_PACKS).filter(k => k !== 'roofing' || j.division === 'roofing' || (j.reqPhotos || []).some(s => shotPack(j, s) === 'roofing'));
-const photoPackOf = j => { const p = (state.tabs.ppack || {})[j.id]; return p && PHOTO_PACKS[p] ? p : (PHOTO_PACKS[j.division] ? j.division : 'survey'); };
+// Preserve existing photos and explicitly selected survey work.
+const photoPacksFor = j => Object.keys(PHOTO_PACKS).filter(k =>
+  k === j.division || (k === 'survey' && (j.division === 'solar' || !PHOTO_PACKS[j.division] || j.jobTypes?.includes('Site survey'))) ||
+  (j.reqPhotos || []).some(s => shotPack(j, s) === k));
+const photoPackOf = j => { const p = (state.tabs.ppack || {})[j.id]; return p && photoPacksFor(j).includes(p) ? p : (PHOTO_PACKS[j.division] ? j.division : 'survey'); };
 function photoPackTabs(j, cur) {
-  return `<div class="tabs mb">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<button data-act="photoPack" data-id="${j.id}" data-v="${k}" class="${k === cur ? 'on' : ''}">${k === 'survey' ? '🏠' : k === 'hvac' ? '❄' : k === 'roofing' ? '🏚' : '☀'} ${PHOTO_PACKS[k]} <span class="muted">${st.shots.length ? `${st.done}/${st.total}` : '—'}</span></button>`; }).join('')}</div>`;
+  return `<div class="tabs mb">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<button data-act="photoPack" data-id="${j.id}" data-v="${k}" class="${k === cur ? 'on' : ''}">${k === 'survey' ? '🏠' : k === 'hvac' ? '❄' : k === 'roofing' ? '🏚' : '☀'} ${maintenanceVisit(j) && k === 'hvac' ? 'HVAC maintenance' : PHOTO_PACKS[k]} <span class="muted">${st.shots.length ? `${st.done}/${st.total}` : '—'}</span></button>`; }).join('')}</div>`;
 }
 function photoPackSummary(j) {
-  return `<div class="row mt" style="flex-wrap:wrap;gap:6px">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<a class="pill ${st.shots.length ? (st.missing.length ? 'warn' : 'ok') : ''}" href="#/photos/${j.id}" data-act="photoPack" data-id="${j.id}" data-v="${k}" data-go="1">${PHOTO_PACKS[k]} · ${st.shots.length} photo${st.shots.length === 1 ? '' : 's'}${st.shots.length && st.missing.length ? ` · ${st.missing.length} missing` : ''}</a>`; }).join('')}</div>`;
+  return `<div class="row mt" style="flex-wrap:wrap;gap:6px">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<a class="pill ${st.shots.length ? (st.missing.length ? 'warn' : 'ok') : ''}" href="#/photos/${j.id}" data-act="photoPack" data-id="${j.id}" data-v="${k}" data-go="1">${maintenanceVisit(j) && k === 'hvac' ? 'HVAC maintenance' : PHOTO_PACKS[k]} · ${st.shots.length} photo${st.shots.length === 1 ? '' : 's'}${st.shots.length && st.missing.length ? ` · ${st.missing.length} missing` : ''}</a>`; }).join('')}</div>`;
 }
 Object.assign(ACT, {
   photoPack: el => { state.tabs.ppack = state.tabs.ppack || {}; state.tabs.ppack[el.dataset.id] = el.dataset.v; if (el.dataset.go) location.hash = '#/photos/' + el.dataset.id; else render(); },
@@ -8300,7 +8333,7 @@ function photoEditor(src, { title = 'Edit photo', saveLabel = 'Save photo' } = {
 // Al tomar una foto: se abre el editor (opcional) y luego se guarda con el sello de siempre.
 { const _rp = INPUT.reqPhoto; INPUT.reqPhoto = async el => {
   const files = [...(el.files || [])]; if (files.length !== 1 || db.settings.photoEditOff) return _rp(el);
-  const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = photoReqs(pack).find(r => r.id === el.dataset.req); if (!j || !req) return;
+  const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = photoReqs(pack, j).find(r => r.id === el.dataset.req); if (!j || !req) return;
   const blob = await photoEditor(files[0], { title: req.label, saveLabel: 'Save photo' });
   el.value = ''; if (!blob) return;
   try { await savePhoto(j, req, blob, pack); toast(`📷 Saved to ${j.number} · ${PHOTO_PACKS[pack]}`); } catch (e) { toast('Photo not saved: ' + (e.message || e)); }
