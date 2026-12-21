@@ -2034,7 +2034,7 @@ function wfAction(a, wf, kind, rec) {
 function emit(event, kind, rec, extra = {}) {
   if (!db.workflows || wfDepth > 3) return 0;
   let n = 0; wfDepth++;
-  try { for (const wf of db.workflows) if (wf.active && wf.trigger.type === event && wfMatches(wf, kind, rec, extra) && wfFiltersOk(wf, kind, rec)) { const key = `wf:${wf.id}:${event}:${rec.id}:${extra.to || ''}`; if (recentRun(key)) continue; if (wfEnroll(wf, kind, rec, key)) n++; } } catch (e) { console.error('workflow', e); }
+  try { for (const wf of db.workflows) if (wf.active && wf.trigger.type === event && wfMatches(wf, kind, rec, extra) && wfFiltersOk(wf, kind, rec)) { const key = `wf:${wf.id}:${event}:${rec.id}:${extra.appointmentId || extra.to || ''}`; if (recentRun(key)) continue; if (wfEnroll(wf, kind, rec, key)) n++; } } catch (e) { console.error('workflow', e); }
   finally { wfDepth--; }
   if (n && wfDepth === 0) { save(); toast(`⚡ ${n} workflow${n > 1 ? 's' : ''} started`); }
   return n;
@@ -4254,6 +4254,9 @@ async function wfTick() {
   if (wfTicking || !db || !db.enrollments) return; wfTicking = true; let n = 0;
   try {
     for (const en of db.enrollments.filter(e => e.status === 'waiting' && e.waitUntil && new Date(e.waitUntil).getTime() <= Date.now())) {
+      if (!db.workflows.some(w => w.id === en.wfId && w.active)) continue;
+      // The server has the inbound queue. Offline expiry must not choose a false NO.
+      if (cloud.on && String(en.waitKey || '').endsWith('#r')) continue;
       if (cloud.on) { try { const { data: mine } = await cloud.sb.rpc('opsboss_lock', { p_key: `enr:${en.id}:${en.waitKey}:${en.waitUntil}` }); if (!mine) continue; } catch (e) { continue; } }
       wfAdvance(en); n++;
     }
@@ -5211,7 +5214,7 @@ function custEvents(c) {
     (i.payments || []).forEach(p => add(p.date, 'money', '✓', `Payment received ${money2(num(p.amount))}`, `${i.number || ''}${p.method ? ' · ' + p.method : ''}`, `#/invoice/${i.id}`));
   });
   (db.tasks || []).filter(t => t.customerId === c.id).forEach(t => { if (t.done) add(t.doneAt || t.createdAt, 'talk', '☑', `Done: ${t.title}`, ''); else add(t.createdAt, 'talk', '☐', `Task: ${t.title}`, t.due ? `Due ${shortDay(t.due)}` : ''); });
-  (db.appts || []).filter(a => a.customerId === c.id).forEach(a => add(a.start, 'sales', '📅', `Visit ${a.status === 'cancelled' ? 'cancelled' : 'booked'}`, `${fDay(a.start)} ${fT(a.start)}${a.title ? ' · ' + a.title : ''}`));
+  (db.appts || []).filter(a => a.customerId === c.id).forEach(a => add(a.start, 'sales', '📅', `Visit ${esc(visitLabel(a))}`, `${fDay(a.start)} ${fT(a.start)}${a.title ? ' · ' + a.title : ''}`));
   (db.tickets || []).filter(t => t.customerId === c.id).forEach(t => add(t.createdAt, 'project', '🛠', `Service ticket: ${t.title || t.subject || ''}`, t.status || '', t.id ? `#/ticket/${t.id}` : ''));
   return ev.sort((a, b) => b.ts.localeCompare(a.ts));
 }
@@ -5673,7 +5676,7 @@ function dealEvents(l) {
     else if (/^Document uploaded/.test(t)) add(h.ts, 'files', '📎', t.replace(/^Document uploaded: /, 'Document: '), h.by || '');
     else add(h.ts, 'talk', '📝', `Note${h.by ? ' · ' + h.by : ''}`, t); });
   (db.tasks || []).filter(t => t.link && t.link.kind === 'lead' && t.link.id === l.id).forEach(t => { if (t.done) add(t.doneAt || t.createdAt, 'tasks', '☑', `Done: ${t.title}`, ''); else add(t.createdAt, 'tasks', '☐', `Task: ${t.title}`, t.due ? `Due ${shortDay(t.due)}` : ''); });
-  (db.appts || []).filter(a => a.leadId === l.id).forEach(a => add(a.start, 'talk', '📅', `Visit ${a.status === 'cancelled' ? 'cancelled' : 'booked'}`, `${fDay(a.start)} ${fT(a.start)}`));
+  (db.appts || []).filter(a => a.leadId === l.id).forEach(a => add(a.start, 'talk', '📅', `Visit ${esc(visitLabel(a))}`, `${fDay(a.start)} ${fT(a.start)}`));
   db.estimates.filter(e => e.leadId === l.id || (l.estimateId && e.id === l.estimateId)).forEach(e => { add(e.createdAt, 'stage', '✎', `Estimate ${e.number || ''} created`, e.title); add(e.sentAt, 'stage', '✉', `Estimate ${e.number || ''} sent`, ''); add(e.approvedAt || e.signedAt, 'stage', '✍', `Estimate ${e.number || ''} approved`, ''); });
   return ev.sort((a, b) => b.ts.localeCompare(a.ts));
 }
@@ -5690,6 +5693,7 @@ ROUTES.deal = id => {
   const field = (label, inner) => `<div class="df"><div class="df-l">${label}</div><div class="df-v">${inner}</div></div>`;
   const left = `<div class="card deal-side"><div class="card-b">
       <div class="deal-id"><span class="deal-av">${initials(c.name)}</span><div style="min-width:0"><div class="deal-title">${esc(l.title || c.name)}</div><a class="small" href="#/customer/${c.id}">${esc(c.name)}</a></div></div>
+      ${visitTools(l)}
       <div class="deal-amt">${money(l.value)}</div><div class="small muted">${esc(P.name)} · <b style="color:var(--text)">${esc(leadStageName(l))}</b></div>
       <div class="deal-acts">${Object.entries(DEAL_KINDS).map(([k, [ic, lb]]) => `<button class="deal-act ${tab === 'activity' && kind === k ? 'on' : ''}" data-act="dealCompose" data-k="${k}"><span>${ic}</span>${lb}</button>`).join('')}</div>
     </div>
@@ -5791,7 +5795,7 @@ function todayItems() {
     const n = leadNext(l); if (!n) return;
     if (n.task) leadTaskIds.add(n.task.id);
     const g = tdGrp(n.due); if (!g) return;
-    add({ ...base, key: 'lnext:' + l.id, kind: 'Follow-up', grp: g, what: `${esc(n.text)} · ${esc(leadStageName(l))} · ${money(l.value)}`, due: n.due, acts: call + tdBtn('Log call', `data-act="tdLog" data-id="${l.id}"`, true) + (n.task ? tdBtn('✓ Done', `data-act="tdTaskDone" data-id="${n.task.id}"`) : '') + tdLink('Open', base.href) });
+    add({ ...base, key: 'lnext:' + l.id, kind: 'Follow-up', grp: g, what: `${esc(n.text)} · ${esc(leadStageName(l))} · ${money(l.value)}`, due: n.due, acts: call + tdBtn('Log call', `data-act="tdLog" data-id="${l.id}" data-task="${esc(n.task?.id || '')}"`, true) + (n.task ? tdBtn('✓ Done', `data-act="tdTaskDone" data-id="${n.task.id}"`) : '') + tdLink('Open', base.href) });
   });
   (db.appts || []).filter(a => a.status === 'booked' && a.start && ymd(new Date(a.start)) >= today && ymd(new Date(a.start)) <= wk).forEach(a => {
     const c = cust(a.customerId), l = db.leads.find(x => x.id === a.leadId);
@@ -5888,26 +5892,85 @@ function todayView() {
     </div></div></div>
   ${groups.map(([g, label]) => { const L = listOf(g), n = shown(g); return `<div class="card mb td-group"><div class="card-h"><h3>${label} <span class="muted small">${L.length}</span></h3></div><div class="td-list">${L.slice(0, n).map(tdRow).join('') || `<div class="empty small">${g === 'urgent' ? 'Nothing overdue 🎉' : g === 'older' ? 'No old tasks.' : 'Nothing here.'}</div>`}</div>${L.length > n ? `<div class="card-b"><button class="btn sm" data-act="tdMore" data-g="${g}">Show ${Math.min(TD_PAGE, L.length - n)} more of ${L.length - n}</button></div>` : ''}</div>`; }).join('')}`;
 }
-function tdLogModal(l) {
+const visitLabel = a => a.status === 'noshow' ? 'missed' : a.status || 'scheduled';
+function canManageVisit(l) {
+  return !cloud.on || ['owner','admin','sales_manager','ops_manager','ops','scheduler'].includes(cloud.role) ||
+    (cloud.role === 'sales' && !!cloud.techId && l.owner === cloud.techId);
+}
+function visitConflict(l, start) {
+  const rep = l.owner || cloud.techId;
+  return (db.appts || []).some(a => a.status === 'booked' && Date.parse(a.start) === Date.parse(start) &&
+    (a.leadId === l.id || a.customerId === l.customerId || (rep && a.techId === rep)));
+}
+function visitTools(l) {
+  if (!canManageVisit(l)) return '';
+  const visits = (db.appts || []).filter(a => a.leadId === l.id && a.source === 'opsboss' && a.status === 'booked');
+  const control = (a,k,label) => `<button class="btn sm" data-act="visitResult" data-id="${esc(a.id)}" data-result="${k}">${label}</button>`;
+  return `<div class="visit-tools"><button class="btn" data-act="tdLog" data-id="${esc(l.id)}">Log call / book visit</button>
+    ${visits.map(a => `<div class="visit-slot"><strong>${esc(fDay(a.start))} · ${esc(fT(a.start))}</strong>
+      <div class="row">${Date.parse(a.start) <= Date.now() ? control(a,'completed','Completed') + control(a,'noshow','No-show') : ''}${control(a,'cancelled','Cancel visit')}</div></div>`).join('')}</div>`;
+}
+function recordVisitResult(a, result) {
+  if (!a || a.source !== 'opsboss' || a.status !== 'booked' || !['completed','cancelled','noshow'].includes(result)) return false;
+  const l = db.leads.find(r => r.id === a.leadId && r.customerId === a.customerId);
+  if (!l || !canManageVisit(l) || (result !== 'cancelled' && !(Date.parse(a.start) <= Date.now()))) return false;
+  a.status = result; a.updatedAt = iso(new Date());
+  l.history = [{ ts:a.updatedAt, by:me(), text:`Visit ${visitLabel(a)} · ${fDay(a.start)} ${fT(a.start)}` }, ...(l.history || [])].slice(0,120);
+  const tasks = db.tasks || (db.tasks = []);
+  const prep = a.prepTaskId && tasks.find(t => t.id === a.prepTaskId && t.customerId === a.customerId);
+  if (prep && !prep.done) prep.archived = true;
+  if (result !== 'completed') {
+    const key = 'reschedule:' + l.id;
+    if (!CLOSED.includes(l.stage) && !db.appts.some(x => x.leadId === l.id && x.status === 'booked' && Date.parse(x.start) >= Date.now()) &&
+        !tasks.some(t => t.dedupe === key && !t.done && !t.archived)) {
+      tasks.unshift({ id:uid(), dedupe:key, title:'Reschedule visit · ' + cust(l.customerId).name, customerId:l.customerId,
+        due:ymd(new Date()), assignee:l.owner || a.techId || '', done:false, link:{kind:'lead', id:l.id}, createdAt:a.updatedAt });
+    }
+    emit('appointment.' + result, 'lead', l, { calendar:'Tasquill', appointmentId:a.id });
+  }
+  leadTaskIdx = null;
+  return true;
+}
+ACT.visitResult = el => {
+  const { id, result } = el.dataset;
+  confirmDlg('Update the local visit to ' + esc(visitLabel({status:result})) + '? Active workflows may run.', () => {
+    if (!recordVisitResult((db.appts || []).find(a => a.id === id), result)) return toast('Visit changed or unavailable');
+    save(); render(); toast('Visit updated');
+  });
+};
+function tdLogModal(l, taskId) {
   const c = cust(l.customerId), by = (tech(cloud.techId) || {}).name || me();
   form({
     title: `Log call · ${esc(c.name)}`,
     fields: [
       { type: 'html', html: `<div class="f full small muted">${esc(c.phone || 'No phone')} · ${esc([c.address, c.city].filter(Boolean).join(', '))} · ${esc(l.title || '')}${c.phone ? ` · <a href="tel:${esc(c.phone)}">✆ Call now</a>` : ''}</div>` },
       { k: 'outcome', label: 'Result', type: 'select', options: ['Reached — interested', 'Reached — call back later', 'Left voicemail', 'No answer', 'Not interested', 'Wrong number'] },
-      { k: 'next', label: 'Next step', type: 'select', options: [['visit', 'Book a visit'], ['task', 'Follow up (task)'], ['', 'No next step']] },
+      { k: 'next', label: 'Next step', type: 'select', options: [['', 'No next step'], ['visit', 'Book a visit'], ['task', 'Follow up (task)']] },
       { k: 'date', label: 'Date', type: 'date', value: ymd(addDays(new Date(), 1)) }, { k: 'time', label: 'Time', type: 'time', value: '10:00' },
       { k: 'note', label: 'Notes', type: 'textarea', full: true },
     ],
     saveLabel: 'Save',
     onSave(v) {
+      if (v.next && !v.date) { toast('Select a date for the next step'); return false; }
+      if (v.next === 'visit') {
+        if (!canManageVisit(l) || CLOSED.includes(l.stage)) { toast('Select an active deal you manage'); return false; }
+        const when = parseLocal(v.date, v.time || '10:00');
+        if (!(when > new Date())) { toast('Choose a future visit time'); return false; }
+        if (visitConflict(l, iso(when))) { toast('This customer or rep already has a visit at that time'); return false; }
+      }
       const text = v.outcome + (v.note ? ' — ' + v.note : ''), now = iso(new Date());
       l.history = [{ ts: now, by, text: `Call · ${text}` }, ...(l.history || [])].slice(0, 120);
       if (c.id) c.log = [{ ts: now, by, kind: 'call', text }, ...(c.log || [])].slice(0, 500);
-      const lt = leadTasks(l)[0]; if (lt && lt.due <= ymd(new Date())) { lt.done = true; lt.doneAt = now; }
+      const lt = taskId && leadTasks(l).find(t => t.id === taskId); if (lt && lt.due <= ymd(new Date())) { lt.done = true; lt.doneAt = now; }
       if (v.next === 'visit' && v.date) {
         const start = iso(parseLocal(v.date, v.time || '10:00'));
         db.appts = db.appts || []; db.appts.unshift({ id: uid(), customerId: l.customerId, leadId: l.id, title: `Visit — ${c.name}`, start, status: 'booked', assignedTo: leadOwnerName(l) || by, techId: l.owner || cloud.techId || '', source: 'opsboss', createdAt: now });
+        const appt = db.appts[0];
+        for (const t of db.tasks || []) if (t.dedupe === 'reschedule:' + l.id && !t.done && !t.archived) { t.done = true; t.doneAt = now; }
+        const pipeline = PIPELINES[leadPipe(l)], stage = pipeline?.marketing ? 'mappt' : 'visit';
+        if (pipeline?.stages.some(([k]) => k === stage) && ['new','warm','contacted','mcontacted','qualified'].includes(l.stage)
+            && !stageNeeds(l, stage).length) moveLeadStage(l, stage);
+        emit('appointment.booked','lead',l,{calendar:'Tasquill',appointmentId:appt.id});
         l.history.unshift({ ts: now, by, text: `Visit booked for ${fDay(start)} ${fT(start)}` }); toast('Call logged · visit booked');
       } else if (v.next === 'task' && v.date) { db.tasks.unshift({ id: uid(), title: `Follow up with ${c.name}`, due: v.date, assignee: l.owner || cloud.techId || '', done: false, customerId: l.customerId, link: { kind: 'lead', id: l.id }, createdAt: now }); toast('Call logged · follow-up created'); }
       else toast('Call logged');
@@ -5918,7 +5981,7 @@ Object.assign(ACT, {
   tdTab: el => { state.filters.tdTab = el.dataset.v; render(); },
   tdKind: el => { state.filters.tdKind = state.filters.tdKind === el.dataset.v ? '' : el.dataset.v; if (state.filters.tdKind) state.filters.tdTab = 'week'; render(); },
   tdMore: el => { const k = 'tdN_' + el.dataset.g; state.filters[k] = (num(state.filters[k]) || TD_PAGE) + TD_PAGE; render(); },
-  tdLog: el => { const l = db.leads.find(x => x.id === el.dataset.id); if (l) tdLogModal(l); },
+  tdLog: el => { const l = db.leads.find(x => x.id === el.dataset.id); if (l) tdLogModal(l, el.dataset.task); },
   tdTaskDone: el => { const t = byId('tasks', el.dataset.id); if (!t) return; t.done = true; t.doneAt = iso(new Date()); save(); render(); toast('Done'); },
   tdFin: el => { state.tabs.proj = 'financials'; location.hash = '#/job/' + el.dataset.id; },
 });
@@ -9924,7 +9987,7 @@ function wfNextOpen(from = new Date()) {
 { const _k = wfTick; wfTick = async () => {
   if (!wfServerOn()) await _k();
   if (!db || !db.enrollments) return; let n = 0;
-  for (const en of db.enrollments.filter(e => e.needsApp && e.status === 'active' && e.path)) {
+  for (const en of db.enrollments.filter(e => e.needsApp && e.status === 'active' && e.path && db.workflows.some(w => w.id === e.wfId && w.active))) {
     if (cloud.on) { try { const { data: mine } = await cloud.sb.rpc('opsboss_lock', { p_key: `enr:${en.id}:app:${en.path.join('.')}:${en.updatedAt || ''}` }); if (!mine) continue; } catch (e) { continue; } }
     en.needsApp = false; enLog(en, 'Continued by the Tasquill app'); wfAdvance(en); n++;
   }
@@ -10430,8 +10493,8 @@ function mHomeMetrics() {
   const today = ymd(new Date()), since = Date.now() - 30 * DAY, out = [];
   if (navOK('tasks')) { const t = (db.tasks || []).filter(x => !x.archived && (x.due === today || (x.done && String(x.doneAt || '').slice(0, 10) === today && x.due <= today))); out.push(['tasks', 'Tasks', `${t.filter(x => x.done).length}/${t.length}`, 'done today', 'checkSquare']); }
   if (navOK('pipeline') || navOK('leads')) { const v = db.leads.filter(l => typeof divOK !== 'function' || divOK(l)).filter(l => !CLOSED.includes(l.stage) && new Date(l.createdAt || 0).getTime() >= since).reduce((s, l) => s + num(l.value), 0); out.push([navOK('pipeline') ? 'pipeline' : 'leads', 'Pipeline Value', money(v), 'last 30 days', 'pipeline']); }
-  if (chatAllowed()) out.push(['@chats', 'Unread Messages', String(chatUnread()), 'last 30 days', 'chat']);
-  if (navOK('schedule')) { const n = db.jobs.filter(j => String(j.start || '').slice(0, 10) === today && j.status !== 'cancelled').length + (db.appts || []).filter(a => a.status === 'booked' && a.start && ymd(new Date(a.start)) === today).length; out.push(['schedule', 'Appointments', String(n), 'today', 'calendar']); }
+  if (chatAllowed()) out.push(['@chats', 'Unread Messages', String(chatUnread()), 'unread conversations', 'chat']);
+  if (navOK('schedule')) { const n = db.jobs.filter(j => j.start && ymd(new Date(j.start)) === today && j.status !== 'cancelled' && divOK(j) && (!ownCalOnly() || (!!cloud.techId && j.techIds?.includes(cloud.techId)))).length + (db.appts || []).filter(a => a.status === 'booked' && a.start && ymd(new Date(a.start)) === today && (!ownCalOnly() || (!!cloud.techId && a.techId === cloud.techId)) && (state.div === 'all' || db.leads.some(l => l.id === a.leadId && divOK(l)))).length; out.push(['schedule', 'Appointments', String(n), 'today', 'calendar']); }
   return out;
 }
 function mHome() {
