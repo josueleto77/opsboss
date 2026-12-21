@@ -143,7 +143,7 @@
     const style = `${b.color ? `--nx:${esc(b.color)};` : ''}${b.accent ? `--nx2:${esc(b.accent)};` : ''}`;
     const logo = b.logo ? `<img src="${esc(b.logo)}" alt="${esc(co.name || 'Nexis Power')}">` : `<span class="nxp-mark">${ICON.solar}</span><span>${esc((co.name || 'Nexis Power').toUpperCase())}</span>`;
     const names = svcs.map(s => s.short || s.title);
-    const net = n(p.net || p.total);
+    const net = n(p.priceLayout === 2 ? (p.net ?? p.total) : (p.net || p.total));
     const glance = `<div class="nxp-glance">
       <div class="nxp-big"><div class="l">${n(p.rebate) ? 'Your estimated cost after incentives' : 'Your total investment'}</div><div class="v">${m0(net)}</div>
         <div class="s">${n(p.rebate) ? `Project price ${m0(p.total)} minus an estimated ${m0(p.rebate)} in rebates.` : 'One clear price — design, permits, equipment and installation included.'}${p.payFrom ? `<br>Or from <b>${m0(p.payFrom.amount)}/mo</b> with ${esc(p.payFrom.label)}.` : ''}</div></div>
@@ -316,7 +316,7 @@
 .nxd-price>div.k{background:linear-gradient(135deg,var(--dk),color-mix(in srgb,var(--ac) 60%,var(--dk)));color:#fff}
 .nxd-price .nxd-mono{font-size:10px;color:var(--mut)}
 .nxd-price .k .nxd-mono{color:color-mix(in srgb,var(--hl) 85%,#fff)}
-.nxd-price b{display:block;font-size:36px;letter-spacing:-.03em;margin:4px 0 2px;line-height:1.1;font-weight:800}
+.nxd-price b{display:block;font-size:clamp(22px,3.4vw,32px);overflow-wrap:anywhere;font-variant-numeric:tabular-nums;letter-spacing:-.03em;margin:4px 0 2px;line-height:1.1;font-weight:800}
 .nxd-price small{font-size:13px;color:var(--mut)}
 .nxd-price .k small{color:rgba(255,255,255,.75)}
 .nxd-lines{width:100%;border-collapse:separate;border-spacing:0;font-size:14px;table-layout:fixed}
@@ -404,7 +404,7 @@
     const H1 = (kick, title, sub) => { sec++; return `<div class="nxd-sh"><span class="num">${String(sec).padStart(2, '0')}</span><div><div class="nxd-mono nxd-kick">${esc(kick)}</div><h2>${esc(title)}</h2></div>${sub ? `<div class="sub">${esc(sub)}</div>` : '<div></div>'}</div>`; };
     const tile = ([l, v, s]) => `<div class="nxd-tile"><div class="nxd-mono">${esc(l)}</div><b>${esc(v)}</b>${s ? `<small>${esc(s)}</small>` : ''}</div>`;
     const chk = (xs, cls = '') => (xs || []).length ? `<ul class="nxd-chk ${cls}">${xs.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
-    const net = n(p.net || p.total);
+    const net = n(p.priceLayout === 2 ? (p.net ?? p.total) : (p.net || p.total));
     // Portada
     const glance = one && (one.glance || []).length ? one.glance : [['Your project', svcs.map(s => s.short || s.title).join(' + ') || '—', `${svcs.length} service${svcs.length === 1 ? '' : 's'}`], ...(n(p.rebate) ? [['After incentives', m0(net), `est. ${m0(p.rebate)} in rebates`]] : [['Deposit', m0(p.deposit), 'to get started']]), ['Your price', m0(p.total), 'installed']];
     const tagline = one ? `Your custom ${(DIVL[one.div] || '').toLowerCase()} proposal${one.product && one.product.brand ? ' · ' + [one.product.brand, one.product.name].filter(Boolean).join(' ') : ''}` : `Your custom proposal · ${svcs.map(s => s.short || s.title).join(' · ')}`;
@@ -444,7 +444,12 @@
     const sched = (p.schedule || []).length ? p.schedule : [['Deposit, due at signing', n(p.deposit)], ['Balance, due on completion', Math.max(0, n(p.total) - n(p.deposit))]].filter(x => x[1] > 0);
     const lines = svcs.flatMap(s => (s.lines || []).map(([l, v, d], i) => `<tr class="${n(v) < 0 ? 'neg' : ''}"><td>${esc(l)}${d || (!i && s.lineSub) ? `<small>${esc(d || s.lineSub)}</small>` : ''}</td><td>${n(v) < 0 ? '−' + m2(-n(v)) : m2(v)}</td></tr>`));
     pages.push(`<div class="nxd-pg">${H1('Your investment', 'Your investment', 'One price · no hidden fees')}
-      <div class="nxd-price"><div><div class="nxd-mono">${n(p.rebate) ? 'Project price' : 'Total price'}</div><b>${m0(p.total)}</b><small>installed</small></div><div class="k"><div class="nxd-mono">${n(p.rebate) ? 'Your cost after incentives' : 'Your price'}</div><b>${m0(net)}</b><small>${n(p.deposit) ? `${m0(p.deposit)} down · balance on completion` : 'due on completion'}${p.payFrom ? ` · or from ${m0(p.payFrom.amount)}/mo` : ''}</small></div></div>
+      ${p.priceLayout === 2 ? `<div class="nxd-price">
+        <div><div class="nxd-mono">Contract price</div><b>${m2(p.total)}</b><small>${n(p.discount) ? 'Includes your discount' : 'Installed price'}</small></div>
+        <div class="k"><div class="nxd-mono">${n(p.rebate) ? 'Estimated net cost' : 'First payment'}</div>
+        <b>${m2(n(p.rebate) ? net : (sched[0] || [null,p.total])[1])}</b>
+        <small>${n(p.rebate) ? 'After estimated rebates, subject to approval' : esc((sched[0] || ['See payment schedule'])[0])}</small></div>
+      </div>` : `<div class="nxd-price"><div><div class="nxd-mono">${n(p.rebate) ? 'Project price' : 'Total price'}</div><b>${m0(p.total)}</b><small>installed</small></div><div class="k"><div class="nxd-mono">${n(p.rebate) ? 'Your cost after incentives' : 'Your price'}</div><b>${m0(net)}</b><small>${n(p.deposit) ? `${m0(p.deposit)} down · balance on completion` : 'due on completion'}${p.payFrom ? ` · or from ${m0(p.payFrom.amount)}/mo` : ''}</small></div></div>`}
       <h3>What your price covers</h3><table class="nxd-lines">${lines.join('')}
         ${n(p.discount) ? `<tr class="neg"><td>${esc(p.discountLabel || 'Bundle savings')}</td><td>−${m2(p.discount)}</td></tr>` : ''}
         <tr class="tot"><td>Total contract price</td><td>${m2(p.total)}</td></tr>
