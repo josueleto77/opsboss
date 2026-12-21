@@ -6342,7 +6342,7 @@ function qbPub(q, c) {
   }
   const apr = num(db.settings.apr), term = num(db.settings.term), net = c.net;
   pub.payments.push({ title: 'Pay in full', big: money(c.total), sub: c.deposit ? `${money(c.deposit)} deposit to start, balance at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` : `Due at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` });
-  if (q.svc.hvac && c.sv.find(s => s.div === 'hvac')?.price) { const h = c.sv.find(s => s.div === 'hvac'); const amt = Math.min(h.price - h.rebate, P.hvac.heatMax); pub.payments.push({ title: 'Mass Save HEAT Loan · 0% APR', big: `${money(amt / P.hvac.heatTerm)}/mo`, sub: `0% interest for ${P.hvac.heatTerm / 12} years on the heat pump portion (up to ${money(P.hvac.heatMax)}), subject to approval.`, rec: true }); }
+  if (q.svc.hvac && c.sv.find(s => s.div === 'hvac')?.price) { const h = c.sv.find(s => s.div === 'hvac'); const amt = Math.max(0, Math.min(h.price - num(h.rebate), net, P.hvac.heatMax)); if (amt && num(P.hvac.heatTerm) > 0) pub.payments.push({ title: 'Mass Save HEAT Loan · 0% APR', big: `${money(amt / P.hvac.heatTerm)}/mo`, sub: `0% interest for ${P.hvac.heatTerm / 12} years on the heat pump portion (up to ${money(P.hvac.heatMax)}), subject to approval.`, rec: true }); }
   if (apr && term && c.total) { const mo = monthly(c.total, apr, term); pub.payments.push({ title: `Finance · ${term / 12} years`, big: `${money(mo)}/mo`, sub: `Estimated at ${apr}% APR for ${term} months, subject to credit approval.`, rec: !q.svc.hvac }); pub.payFrom = { amount: mo, label: 'financing' }; }
   if (q.svc.solar && !q.svc.hvac && c.sv[0]) { const s = c.sv.find(x => x.div === 'solar'); if (s && s.y1) pub.payments.push({ title: 'Value of your solar power', big: `${money(s.y1 / 12)}/mo`, sub: 'Estimated electricity your system makes each month, at today’s utility rates.' }); }
   pub.steps = [['Sign your proposal', 'Approve online in a minute — your price is locked in.'], ...c.sv.map(s => PR_STEPS[s.div]), ['Permits', 'We handle the paperwork and approvals.'], ['Installation', 'Our crews install, clean up and walk you through it.'], ...(q.svc.solar ? [['Turn on & save', 'After utility approval your system goes live.']] : [])];
@@ -6372,7 +6372,7 @@ const qbHeadTxt = s => !s || !s.price ? '' : s.div === 'solar' ? `${kw(s.W)} kW 
 const qIn = (path, val, attrs = '') => `<input class="inp" data-q="${path}" value="${esc(val ?? '')}" ${attrs}>`;
 const qNum = (path, val, attrs = '') => qIn(path, val, `type="number" step="any" inputmode="decimal" ${attrs}`);
 function qbAdderList(d, sel, W) {
-  return `<div class="qb-adders">${prAdders(d).map(([k, name, unit, price, note]) => { const v = (sel || {})[k], on = v !== undefined && v !== '' && v !== 0 && v !== false;
+  return `<input type="search" class="inp qb-search" aria-label="Filter ${d} adders" placeholder="Find an extra by name or description"><div class="qb-adders">${prAdders(d).map(([k, name, unit, price, note]) => { const v = (sel || {})[k], on = v !== undefined && v !== '' && v !== 0 && v !== false;
     const unitTxt = unit === 'w' ? `${money2(price)}/W${W ? ` · ${money(price * W)}` : ''}` : unit === 'fix' ? money(price) : unit === 'var' ? 'enter price' : `${money(price)} ${unit === 'ft' ? '/ft' : unit === 'sq' ? '/sq' : 'each'}`;
     const ctl = unit === 'w' || unit === 'fix' ? `<input type="checkbox" data-q="${d}.adders.${k}" ${on ? 'checked' : ''}>` : `<input class="inp sm" type="number" min="0" step="any" data-q="${d}.adders.${k}" value="${on ? esc(v) : ''}" placeholder="${unit === 'var' ? '$' : 'qty'}">`;
     return `<label class="qb-ad ${on ? 'on' : ''}">${ctl}<span class="n">${esc(name)}${note ? `<small>${esc(note)}</small>` : ''}</span><span class="p">${unitTxt}</span></label>`; }).join('')}</div>`;
@@ -6403,50 +6403,105 @@ function qbHvacCard(q, c) {
     <label class="f">Mass Save rebate<select class="inp" data-q="hvac.scope">${[['whole', 'Whole-home'], ['partial', 'Partial-home'], ['none', 'Not eligible']].map(([k, v]) => `<option value="${k}" ${h.scope === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
     <label class="f">Condensate pumps${qNum('hvac.pumps', h.pumps, 'min="0"')}</label><label class="check full"><input type="checkbox" data-q="hvac.hyper" ${h.hyper ? 'checked' : ''}><span>Prefer cold-climate (hyper-heat) outdoor units</span></label></div>
     <div class="qb-h">Indoor units — one per room/zone</div>
-    <div class="qb-rows">${(h.rows || []).map((r, i) => { const u = x.rows.find(y => y.i === i); return `<div class="qb-row"><input class="inp" data-q="hvac.rows.${i}.room" value="${esc(r.room || '')}" placeholder="Room">
-      <select class="inp" data-q="hvac.rows.${i}.type">${types.map(([t, l]) => `<option value="${t}" ${r.type === t ? 'selected' : ''}>${l}</option>`).join('')}${types.some(t => t[0] === r.type) ? '' : `<option selected value="${r.type}">${HV_TYPE[r.type]} (n/a)</option>`}</select>
-      <select class="inp" data-q="hvac.rows.${i}.btu">${hvBtus(h.brand, r.type).map(b => `<option value="${b}" ${num(r.btu) === b ? 'selected' : ''}>${b / 1000}K BTU</option>`).join('')}</select>
-      <span class="small muted qb-model">${u ? esc(u.unit.m) : '—'}</span><button class="btn ghost sm danger" data-act="qbRowDel" data-i="${i}" title="Remove">✕</button></div>`; }).join('')}</div>
+    <div class="qb-rows">${(h.rows || []).map((r, i) => { const u = x.rows.find(y => y.i === i); return `<div class="qb-row"><input class="inp" aria-label="Room for zone ${i+1}" data-q="hvac.rows.${i}.room" value="${esc(r.room || '')}" placeholder="Room">
+      <select class="inp" aria-label="Unit type for zone ${i+1}" data-q="hvac.rows.${i}.type">${types.map(([t, l]) => `<option value="${t}" ${r.type === t ? 'selected' : ''}>${l}</option>`).join('')}${types.some(t => t[0] === r.type) ? '' : `<option selected value="${r.type}">${HV_TYPE[r.type]} (n/a)</option>`}</select>
+      <select class="inp" aria-label="Capacity for zone ${i+1}" data-q="hvac.rows.${i}.btu">${hvBtus(h.brand, r.type).map(b => `<option value="${b}" ${num(r.btu) === b ? 'selected' : ''}>${b / 1000}K BTU</option>`).join('')}</select>
+      <span class="small muted qb-model">${u ? esc(u.unit.m) : '—'}</span><div class="qb-zone-actions"><button class="btn sm" data-act="qbDuplicate" data-i="${i}" aria-label="Duplicate zone ${i+1}">Copy</button><button class="btn ghost sm danger" data-act="qbRowDel" data-i="${i}" aria-label="Remove zone ${i+1}">✕</button></div></div>`; }).join('')}</div>
     <div class="row mt"><button class="btn sm" data-act="qbRowAdd" data-t="w">＋ Wall unit</button>${types.some(t => t[0] === 'a') ? '<button class="btn sm" data-act="qbRowAdd" data-t="a">＋ Ducted air handler</button>' : ''}${types.some(t => t[0] === 'f') ? '<button class="btn sm" data-act="qbRowAdd" data-t="f">＋ Floor console</button>' : ''}</div>
     ${x.out.length ? `<div class="qb-h">Outdoor units <span class="small muted">picked automatically — change if needed</span></div>${x.out.map((o, i) => `<div class="qb-row od"><select class="inp" data-q="hvac.od.${i}">${HV_CAT.filter(y => y.b === h.brand && ['s', 'm', 'd'].includes(y.c)).sort((a, b) => a.c.localeCompare(b.c) || a.btu - b.btu).map(y => `<option value="${y.m}" ${y.m === o.unit.m ? 'selected' : ''}>${y.m} · ${y.btu / 1000}K · ${y.c === 'm' ? y.z + ' zones' : y.c === 'd' ? 'ducted' : 'single'}${y.hyper ? ' · hyper' : ''}</option>`).join('')}</select><span class="small muted">serves ${o.rows.map(i2 => esc((h.rows[i2] || {}).room || 'unit ' + (i2 + 1))).join(', ')}</span></div>`).join('')}` : ''}
     <details ${Object.keys(h.adders || {}).some(k => h.adders[k]) ? 'open' : ''}><summary class="b">Adders (entered at cost)</summary>${qbAdderList('hvac', h.adders, 0)}</details></div></div>`;
 }
+// A comparison is private, ephemeral and scoped to the current draft and customer.
+const qbComparisons = new WeakMap();
+function qbCompare(q, c) {
+  const base = qbComparisons.get(q);
+  if (!base || base.customer !== q.customerId) return '<button class="linkbtn" data-act="qbPin">Compare with another configuration</button>';
+  const delta = Math.round((c.net - base.net) * 100) / 100;
+  return `<div class="qb-compare"><strong>Original configuration</strong><div>${esc(base.label)}</div>
+    <div class="qb-l">Original net <b>${money2(base.net)}</b></div>
+    <div class="qb-l">Change in net <b>${delta > 0 ? '+' : ''}${money2(delta)}</b></div>
+    <button class="linkbtn" data-act="qbClear">End comparison</button></div>`;
+}
+function qbReview(q, c) {
+  const issues = [];
+  if (!db.customers.some(x => x.id === q.customerId)) issues.push('Select a customer.');
+  if (!c.sv.length) issues.push('Choose a service.');
+  for (const item of c.sv) {
+    if (!(item.price > 0)) issues.push('Complete pricing for ' + DIV[item.div].name + '.');
+  }
+  if (c.extra < 0 || c.total <= 0 || !Number.isFinite(c.total)) issues.push('Check the discount and total.');
+  if (c.rebate > c.total) issues.push('Estimated rebates exceed the contract. Review eligibility.');
+  return issues;
+}
 function qbNums(q, c) {
-  const rep = c.sv.length ? `<div class="qb-int"><div class="small b">Internal — not shown to the customer</div>
+  const issues = qbReview(q, c);
+  const count = issues.length + c.warn.length;
+  const status = `<div class="qb-status" role="status">${count ? count + ' to review' : 'Inputs complete'} · ${c.sv.length} service${c.sv.length === 1 ? '' : 's'}</div>`;
+
+  const rep = c.sv.length ? `<details class="qb-int"><summary>Internal · margin &amp; commission</summary>
     ${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name} ${s.div === 'roofing' ? `· ${s.tier}% tier (${s.netM.toFixed(0)}% net)` : s.div === 'hvac' ? `· ${s.prem ? 'premium' : 'standard'} · cost ${money(s.cogs)}` : `· floor ${money2(c.P.solar.floor)}/W`}</span><b>${money2(s.comm)}</b></div>`).join('')}
-    <div class="qb-l"><span>Your commission (est.)</span><b class="up">${money2(c.comm)}</b></div><div class="qb-l"><span>Gross margin</span><b>${c.total ? Math.round((c.total - c.cost) / c.total * 100) + '%' : '—'}</b></div></div>` : '';
-  return `${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name}</span><b>${money(s.price)}</b></div>`).join('') || '<div class="small muted">Pick at least one service.</div>'}
+    <div class="qb-l"><span>Your commission (est.)</span><b class="up">${money2(c.comm)}</b></div><div class="qb-l"><span>Gross margin</span><b>${c.total ? Math.round((c.total - c.cost) / c.total * 100) + '%' : '—'}</b></div></details>` : '';
+  return `${status}${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name}</span><b>${money(s.price)}</b></div>`).join('') || '<div class="small muted">Pick at least one service.</div>'}
     ${c.bundle ? `<div class="qb-l up"><span>Bundle savings</span><b>−${money(c.bundle)}</b></div>` : ''}
     ${c.extra ? `<div class="qb-l up"><span>Extra discount</span><b>−${money(c.extra)}</b></div>` : ''}
-    <div class="qb-tot"><span>Total</span><b>${money(c.total)}</b></div>
-    ${c.rebate ? `<div class="qb-l up"><span>Est. rebates</span><b>−${money(c.rebate)}</b></div><div class="qb-l b"><span>After rebates</span><b>${money(c.net)}</b></div>` : ''}
+    <div class="qb-tot"><span>Contract total</span><b>${money2(c.total)}</b></div>
+    ${c.rebate ? `<div class="qb-l up"><span>Est. rebates</span><b>−${money(c.rebate)}</b></div><div class="qb-l b"><span>Estimated net</span><b>${money2(c.net)}</b></div>` : ''}
     ${c.deposit ? `<div class="qb-l small muted"><span>Deposit to start</span><span>${money(c.deposit)}</span></div>` : ''}
-    ${c.warn.map(w => `<div class="qb-warn">⚠ ${esc(w)}</div>`).join('')}
+    ${[...issues, ...c.warn].map(w => `<div class="qb-warn">⚠ ${esc(w)}</div>`).join('')}
+    <div class="qb-private">${qbCompare(q, c)}</div>
     ${rep}`;
 }
+function qbNeedsCopy(q) {
+  const e = q.id && db.estimates.find(x => x.id === q.id);
+  return !!e && (!e.proposal || e.options.length > 1 || e.status === 'approved');
+}
+function qbCommit() {
+  if (!qbNeedsCopy(QB)) return qbSave('#/proposal/{id}');
+  const draft = QB;
+  if (qbReview(draft, qbCalc(draft)).length) return toast('Review the highlighted fields first.');
+  confirmDlg('Create a separate proposal using the current builder values? Original line items and options stay in the original estimate.', () => {
+    QB = { ...draft, id: null, leadId: '' };
+    if (!qbSave('#/proposal/{id}')) QB = draft;
+  });
+}
 function qbSummary(q, c) {
-  return `<div class="card qb-sum"><div class="card-h"><h3>Customer price</h3></div><div class="card-b"><div id="qbNums">${qbNums(q, c)}</div>
+  return `<div class="card qb-sum"><div class="card-h"><h3>Price review</h3><span class="small muted">USD</span></div><div class="card-b"><div id="qbNums">${qbNums(q, c)}</div>
     <label class="f mt">Extra discount ($) <span class="small muted">up to ${c.P.discountCapPct}% without approval</span><input class="inp" type="number" min="0" step="any" data-q="discount" value="${num(q.discount) || ''}" placeholder="0"></label>
     <label class="f mt">Note for the customer<textarea class="inp" data-q="notes" rows="2" placeholder="Optional">${esc(q.notes || '')}</textarea></label>
-    <div class="qb-act"><button class="btn" data-act="qbPreview">👁 Preview</button><button class="btn primary" data-act="qbSave">${q.id ? 'Update proposal' : 'Save proposal'}</button></div>
+    <div class="qb-act"><button class="btn" data-act="qbPreview">Customer view</button><button class="btn primary" data-act="qbSave">${qbNeedsCopy(q) ? 'Save as new' : q.id ? 'Update proposal' : 'Save proposal'}</button></div>
   </div></div>`;
 }
 ROUTES.quote = id => {
   const q = qbLoad(id, qbParams()), c = qbCalc(q);
   if (q.tab === 'pricing' && canPricing()) return qbHead(q) + qbPricing();
-  const svcBtn = (k, l) => `<button class="qb-chip ${q.svc[k] ? 'on' : ''}" data-act="qbSvc" data-k="${k}">${q.svc[k] ? '✓ ' : ''}${l}</button>`;
+  const svcBtn = (k, l) => `<button class="qb-chip ${q.svc[k] ? 'on' : ''}" data-act="qbSvc" aria-pressed="${!!q.svc[k]}" data-k="${k}">${q.svc[k] ? '✓ ' : ''}${l}</button>`;
   return qbHead(q) + `<div class="card mb"><div class="card-b qb-top">
       <label class="f" style="flex:1;min-width:220px">Customer<select class="inp" data-q="customerId"><option value="">Choose a customer…</option>${custOptions().map(([k, v]) => `<option value="${k}" ${q.customerId === k ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>
       <div><div class="small muted" style="margin-bottom:4px">Services ${c.sv.length > 1 ? `<span class="up">· bundle saves ${money(c.bundle)}</span>` : '· add another for a bundle discount'}</div><div class="row">${svcBtn('solar', '☀ Solar')}${svcBtn('roofing', '⌂ Roofing')}${svcBtn('hvac', '❄ HVAC')}</div></div></div></div>
-    <div class="qb-wrap"><div>${q.svc.solar ? qbSolarCard(q, c) : ''}${q.svc.roofing ? qbRoofCard(q, c) : ''}${q.svc.hvac ? qbHvacCard(q, c) : ''}</div><div id="qbSum">${qbSummary(q, c)}</div></div>`;
+    <button class="btn qb-jump" data-act="qbJump">Review pricing ↓</button><div class="qb-wrap"><div class="qb-config">
+      ${qbNeedsCopy(q) ? '<div class="qb-warn mb">Separate draft. Verify equipment and pricing. Original options are preserved and are not imported.</div>' : ''}
+      ${!c.sv.length ? '<div class="card card-b">Select Solar, Roofing or HVAC to configure this proposal.</div>' : ''}
+      ${q.svc.solar ? qbSolarCard(q, c) : ''}${q.svc.roofing ? qbRoofCard(q, c) : ''}${q.svc.hvac ? qbHvacCard(q, c) : ''}</div><div id="qbSum" tabindex="-1">${qbSummary(q, c)}</div></div>`;
 };
-const qbHead = q => head(q.id ? `Proposal · ${esc((db.estimates.find(e => e.id === q.id) || {}).number || '')}` : 'New proposal', 'Price solar, roofing and HVAC in one place — the customer gets a clean, branded proposal',
+const qbHead = q => head(q.id ? `Proposal · ${esc((db.estimates.find(e => e.id === q.id) || {}).number || '')}` : 'New proposal', '1. Select customer and services   /   2. Configure equipment   /   3. Review customer view',
   `${q.id ? `<a class="btn" href="#/estimate/${q.id}">Open estimate</a>` : ''}<button class="btn" data-act="qbNew">＋ Start over</button>${canPricing() ? `<button class="btn ${q.tab === 'pricing' ? 'primary' : ''}" data-act="qbTab" data-t="${q.tab === 'pricing' ? 'build' : 'pricing'}">${q.tab === 'pricing' ? '← Back to builder' : '⚙ Pricing'}</button>` : ''}`);
 function qbSetPath(o, path, v) { const p = path.split('.'); let t = o; for (let i = 0; i < p.length - 1; i++) { if (t[p[i]] == null) t[p[i]] = /^\d+$/.test(p[i + 1]) ? [] : {}; t = t[p[i]]; } t[p[p.length - 1]] = v; }
 function qbVal(el) { if (el.type === 'checkbox') return el.checked ? 1 : 0; if (el.type === 'number') return el.value === '' ? '' : num(el.value); return el.value; }
 ROUTES['quote:after'] = () => {
   const root = $('#view'); if (!root || !QB) return;
-  root.oninput = e => { const el = e.target.closest('[data-q]'); if (!el || el.tagName === 'SELECT' || el.type === 'checkbox') return; qbSetPath(QB, el.dataset.q, qbVal(el)); const c = qbCalc(QB), box = $('#qbNums'); if (box) box.innerHTML = qbNums(QB, c); c.sv.forEach(s => { const h = $('#qbP-' + s.div); if (h) h.textContent = qbHeadTxt(s); }); };
+  root.oninput = e => {
+    if (e.target.matches('.qb-search')) {
+      const term = e.target.value.trim().toLowerCase();
+      const grid = e.target.nextElementSibling;
+      for (const row of grid.querySelectorAll('.qb-ad')) row.hidden = !row.textContent.toLowerCase().includes(term);
+      grid.classList.toggle('qb-empty', !grid.querySelector('.qb-ad:not([hidden])'));
+      return;
+    }
+    const el = e.target.closest('[data-q]'); if (!el || el.tagName === 'SELECT' || el.type === 'checkbox') return; qbSetPath(QB, el.dataset.q, qbVal(el)); const c = qbCalc(QB), box = $('#qbNums'); if (box) {
+      const expanded = box.querySelector('.qb-int[open]');
+      box.innerHTML = qbNums(QB, c);
+      if (expanded && box.querySelector('.qb-int')) box.querySelector('.qb-int').open = true;
+    } c.sv.forEach(s => { const h = $('#qbP-' + s.div); if (h) h.textContent = qbHeadTxt(s); }); };
   root.onchange = e => { const el = e.target.closest('[data-q]'); if (!el) return; qbSetPath(QB, el.dataset.q, qbVal(el));
     // Los campos de texto ya actualizaron los totales al escribir; re-dibujar aquí se comería el siguiente clic.
     if (el.tagName !== 'SELECT' && el.type !== 'checkbox' && el.dataset.q !== 'solar.batteries') { const a = el.closest('.qb-ad'); if (a) a.classList.toggle('on', !!num(el.value)); return; } if (el.dataset.q === 'hvac.brand') { QB.hvac.od = []; QB.hvac.rows.forEach(r => { if (!hvTypes(QB.hvac.brand).some(t => t[0] === r.type)) r.type = 'w'; const b = hvBtus(QB.hvac.brand, r.type); if (!b.includes(num(r.btu))) r.btu = b.find(x => x >= num(r.btu)) || b[b.length - 1]; }); }
@@ -6458,12 +6513,18 @@ function qbSave(go) {
   const q = QB, c = qbCalc(q);
   if (!q.customerId) { toast('Choose a customer first'); return null; }
   if (!c.sv.length || !c.total) { toast('Add a service with a price first'); return null; }
+  const issues = qbReview(q, c);
+  if (issues.length) { toast(issues[0]); return null; }
   const pub = qbPub(q, c), items = c.sv.flatMap(s => s.items).map(it => ({ id: uid(), ...it, price: Math.round(it.price * 100) / 100, cost: Math.round(it.cost * 100) / 100 }));
   if (c.bundle) items.push({ id: uid(), name: 'Bundle savings (multiple services)', qty: 1, price: -c.bundle, cost: 0 });
   if (c.extra) items.push({ id: uid(), name: 'Special savings', qty: 1, price: -c.extra, cost: 0 });
   const title = c.sv.map(s => s.div === 'solar' ? `Solar ${kw(s.W)} kW` : s.div === 'roofing' ? `Roof replacement ${s.sq} sq` : `Heat pumps ${s.heads} zone${s.heads === 1 ? '' : 's'}`).concat((q.extras || []).filter(x => !(x === 'battery' && c.sv.some(s => s.div === 'solar' && num(q.solar && q.solar.batteries)))).map(x => QB_EXTRA_LABEL[x] || x)).join(' + ');
   let e = q.id && db.estimates.find(x => x.id === q.id);
   if (e && e.status === 'approved') { toast('This proposal is already signed — start a new one to change it'); return null; }
+  if (e && (!e.proposal || e.options.length > 1)) {
+    toast('Original estimate preserved. Use Save as new to keep its options.');
+    return null;
+  }
   if (!e) { e = createEstimate({ customerId: q.customerId, division: c.sv[0].div, title, items }); q.id = e.id; }
   else { e.customerId = q.customerId; e.division = c.sv[0].div; e.title = title; e.options = [{ id: e.options[0]?.id || uid(), name: 'Proposal', items }]; }
   e.options[0].name = 'Proposal';
@@ -6504,15 +6565,31 @@ Object.assign(INPUT, {
   prMatSet: el => { const s = prStore(); s.roofing = s.roofing || {}; const m = s.roofing.materials = JSON.parse(JSON.stringify(PR().roofing.materials)); m[+el.dataset.i][+el.dataset.f] = el.dataset.f === '0' ? el.value : num(el.value); save(); toast('Pricing saved'); },
 });
 Object.assign(ACT, {
+  qbJump: () => { const area = $('#qbSum'); area.focus(); area.scrollIntoView({ block: 'start' }); },
+  qbPin: () => {
+    const c = qbCalc(QB), issues = qbReview(QB, c);
+    if (issues.length) return toast(issues[0]);
+    qbComparisons.set(QB, { customer: QB.customerId, net: c.net,
+      label: c.sv.map(s => DIV[s.div].name + ' · ' + qbHeadTxt(s)).join(' / ') });
+    render();
+    toast('Change equipment or pricing to compare. This comparison lasts until you leave the draft.');
+  },
+  qbClear: () => { qbComparisons.delete(QB); render(); },
+  qbDuplicate: el => {
+    const h = QB.hvac, i = Number(el.dataset.i);
+    h.rows.splice(i + 1, 0, { ...h.rows[i], room: 'Room ' + (h.rows.length + 1) });
+    h.od = [];
+    render();
+  },
   qbSvc: el => { QB.svc[el.dataset.k] = !QB.svc[el.dataset.k]; render(); },
   qbSet: el => { qbSetPath(QB, el.dataset.p, num(el.dataset.v)); render(); },
   qbRowAdd: el => { const t = el.dataset.t, b = hvBtus(QB.hvac.brand, t); QB.hvac.rows.push({ room: t === 'a' ? 'Whole floor (ducted)' : 'Room ' + (QB.hvac.rows.length + 1), type: t, btu: t === 'a' ? (b.find(x => x >= 24000) || b[0]) : (b.find(x => x >= 9000) || b[0]) }); QB.hvac.od = []; render(); },
   qbRowDel: el => { QB.hvac.rows.splice(+el.dataset.i, 1); QB.hvac.od = []; render(); },
-  qbNew: () => { QB = qbNew(); location.hash = '#/quote'; render(); },
+  qbNew: () => confirmDlg('Discard unsaved changes and start a new proposal?', () => { QB = qbNew(); location.hash = '#/quote'; render(); }),
   qbTab: el => { QB.tab = el.dataset.t; render(); },
-  qbSave: () => qbSave('#/proposal/{id}'),
+  qbSave: qbCommit,
   qbPreview: () => { const c = qbCalc(QB); if (!c.sv.length) { toast('Pick a service first'); return; } const fake = { number: 'DRAFT', createdAt: iso(new Date()), validUntil: ymd(addDays(new Date(), 30)), customerId: QB.customerId, proposal: { by: '' } };
-    modal({ title: 'Customer view (draft)', wide: true, body: `<div class="qb-doc">${window.NexisProposal.html(qbPub(QB, c), propCtx(fake))}</div>`, foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" id="qbPvSave">Save proposal</button>`, onMount(bg, close) { $('#qbPvSave', bg).onclick = () => { close(); qbSave('#/proposal/{id}'); }; } }); },
+    modal({ title: 'Customer view (draft)', wide: true, body: `<div class="qb-doc">${window.NexisProposal.html(qbPub(QB, c), propCtx(fake))}</div>`, foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" id="qbPvSave">${qbNeedsCopy(QB) ? 'Save as new' : 'Save proposal'}</button>`, onMount(bg, close) { $('#qbPvSave', bg).onclick = () => { close(); qbCommit(); }; } }); },
   prMat: () => { const s = prStore(); s.roofing = s.roofing || {}; s.roofing.materials = [...JSON.parse(JSON.stringify(PR().roofing.materials)), ['New material', 700, 643]]; save(); render(); },
   prMatDel: el => { const s = prStore(); s.roofing = s.roofing || {}; const m = JSON.parse(JSON.stringify(PR().roofing.materials)); m.splice(+el.dataset.i, 1); s.roofing.materials = m; save(); render(); },
   qbFromLead: el => { QB = null; location.hash = '#/quote?lead=' + el.dataset.id; },
@@ -6855,6 +6932,12 @@ function propV2(q, c, pub) {
       s.warr = [...(s.warr || []), [`${q.hvac.brand} parts & compressor`, 'Per manufacturer'], [`${coName} workmanship`, C.workHvac ? `${C.workHvac} years` : 'Per agreement']];
       hero = hero || phGet(P, `hvac.${q.hvac.brand}.hero`) || phGet(P, 'hero.hvac');
     }
+  }
+  // The cover must reflect the agreed discount, just like the investment page.
+  pub.priceLayout = 2;
+  if (pub.services.length === 1 && pub.services[0].glance) {
+    pub.services[0].glance[2] = ['Contract price', money2(pub.total),
+      pub.rebate ? 'before estimated rebates' : pub.discount ? 'discount included' : 'installed'];
   }
   if (pub.services.length === 1 || !pub.hero) pub.hero = hero || pub.hero;
   else if (pub.services[0].div === 'roofing') pub.hero = hero;
@@ -7314,11 +7397,41 @@ function techDay(t, day) {
   return { st, jobs, appts, cur };
 }
 const addrOf = c => [c.address, c.city, c.zip].filter(Boolean).join(', ');
+function dailyPriorities() {
+  const role = myRole();
+  if (['tech','sub'].includes(role)) return '';
+  const links = [];
+  const add = (route, label, value, detail) => {
+    if (navOK(route)) links.push(`<a href="#/${route}"><span>${label}</span><strong>${esc(String(value))}</strong><small>${detail} →</small></a>`);
+  };
+  let title = 'Operations';
+  if (isFin()) {
+    title = 'Cash & collections';
+    const late = db.invoices.filter(i => divOK(i) && invStatus(i) === 'overdue');
+    const jobs = db.jobs.filter(j => divOK(j) && j.status !== 'cancelled' && isDone(j));
+    const unbilled = jobs.map(j => finOf(j).unbilled).filter(v => v > .009);
+    add('invoices', 'Overdue', money2(sumBy(late, invBal)), late.length + ' invoices');
+    add('finance', 'Completed, unbilled', money2(sumBy(unbilled, v => v)), unbilled.length + ' jobs');
+    add('command', 'Decision center', '13 weeks', 'Review cash forecast');
+  } else if (role === 'sales') {
+    title = 'Sales desk';
+    const leads = db.leads.filter(l => divOK(l) && !CLOSED.includes(l.stage));
+    add('pipeline', 'Open deals', leads.length, 'Review pipeline');
+    add('estimates', 'Awaiting response', db.estimates.filter(e => divOK(e) && e.status === 'sent').length, 'Review proposals');
+    add('quote', 'Proposal builder', 'New quote', 'Configure services');
+  } else {
+    const jobs = db.jobs.filter(divOK);
+    add('schedule','Unscheduled',jobs.filter(j => j.status === 'unscheduled').length,'Assign crew');
+    add('jobs','In progress',jobs.filter(j => j.status === 'inprogress').length,'Review jobs');
+    add('mywork','Work queue','Today','Review priorities');
+  }
+  return links.length ? `<section class="priority-strip mb"><h2>${title}</h2><div>${links.join('')}</div></section>` : '';
+}
 function homeMain() {
   const f = state.filters, P = f.hmP || 'week', R = hmRange(P), today = sod(new Date()), money_ = canMoney();
   let banner = ''; try { const left = canAdmin() ? setupSteps().filter(x => !x.opt && x.ok === false).length : 0; if (left) banner = `<div class="card mb hm-setup"><div><div class="b">Finish setting up your workspace</div><div class="small muted">${left} step${left > 1 ? 's' : ''} left to get the most out of Tasquill.</div></div><a class="btn primary" href="#/setup">Begin setup</a></div>`; } catch (e) { banner = ''; }
   const awaiting = db.estimates.filter(e => e.status === 'sent' && divOK(e)), unsched = db.jobs.filter(j => j.status === 'unscheduled' && divOK(j));
-  const open = db.invoices.filter(i => divOK(i) && ['sent', 'partial', 'overdue'].includes(invStatus(i))), overdue = open.filter(i => invStatus(i) === 'overdue');
+  const open = openInvoices(db.invoices.filter(divOK)), overdue = open.filter(i => invStatus(i) === 'overdue');
   const visits = (db.plans || []).filter(p => p.status === 'active' && divOK(p) && p.nextVisit && parseLocal(p.nextVisit) <= addDays(today, 30)), late = visits.filter(p => parseLocal(p.nextVisit) < today);
   const cards = money_ ? [
     statCard('Estimates awaiting approval', awaiting.length, money(awaiting.reduce((s, e) => s + estMax(e), 0)) + ' in open estimates', '#/estimates', 'View estimates'),
@@ -7327,11 +7440,11 @@ function homeMain() {
     statCard('Service plan visits', visits.length, late.length ? `${late.length} past due · next 30 days` : 'Due in the next 30 days', '#/plans', 'View plans'),
   ].join('') : todayKpis(todayItems()).join('');
   // Period numbers (all from this company's data)
-  const pays = db.invoices.filter(divOK).flatMap(i => (i.payments || []).filter(p => inR(p.date, R)));
+  const pays = db.invoices.filter(i => divOK(i) && !['void','draft'].includes(i.status)).flatMap(i => (i.payments || []).filter(p => inR(p.date, R)));
   const done = db.jobs.filter(j => divOK(j) && j.status === 'completed' && inR(j.completedAt, R)), newL = db.leads.filter(l => divOK(l) && inR(l.createdAt, R));
   const won = db.estimates.filter(e => divOK(e) && e.status === 'approved' && inR(e.approvedAt || e.sentAt, R)).length, lost = db.estimates.filter(e => divOK(e) && e.status === 'declined' && inR(e.declinedAt || e.sentAt, R)).length;
   const sent = db.estimates.filter(e => divOK(e) && inR(e.sentAt, R)).length;
-  const wk = [money_ ? ['Revenue', money(pays.reduce((s, p) => s + num(p.amount), 0)), `${pays.length} payment${pays.length === 1 ? '' : 's'} received`] : ['Estimates sent', sent, 'in this period'], ['Jobs completed', done.length, done.length ? money_ ? money(done.reduce((s, j) => s + totalOf(j.items), 0)) + ' of work' : 'finished' : 'none yet'], ['New leads', newL.length, `${newL.filter(l => l.stage === 'new').length} not contacted yet`], ['Close rate', won + lost ? pct(won / (won + lost)) : '—', `${won} won · ${lost} lost`]];
+  const wk = [money_ ? ['Payments received', money(pays.reduce((s, p) => s + num(p.amount), 0)), `${pays.length} payment${pays.length === 1 ? '' : 's'} received`] : ['Estimates sent', sent, 'in this period'], ['Jobs completed', done.length, done.length ? money_ ? money(done.reduce((s, j) => s + totalOf(j.items), 0)) + ' of work' : 'finished' : 'none yet'], ['New leads', newL.length, `${newL.filter(l => l.stage === 'new').length} not contacted yet`], ['Close rate', won + lost ? pct(won / (won + lost)) : '—', `${won} won · ${lost} lost`]];
   // Team
   const tDay = f.hmTeam === 'tomorrow' ? addDays(today, 1) : today, techs = db.techs.filter(t => t.active !== false && !['sub'].includes(t.kind)).slice(0, 40);
   const team = techs.map(t => ({ t, ...techDay(t, tDay) }));
@@ -7342,7 +7455,7 @@ function homeMain() {
   const acts = (db.activity || []).slice(0, 8);
   const sched = [...db.jobs.filter(j => j.start && j.status !== 'cancelled' && divOK(j) && sameDay(j.start, today)).map(j => ({ ts: j.start, href: '#/job/' + j.id, t: `${j.number} · ${cust(j.customerId).name}`, s: esc(j.title || '') + ((j.techIds || []).length ? ' · ' + j.techIds.map(id => (tech(id) || {}).name).filter(Boolean).map(esc).join(', ') : ' · Unassigned'), st: JOB_ST[j.status] })), ...(db.appts || []).filter(a => a.start && a.status !== 'cancelled' && sameDay(a.start, today)).map(a => ({ ts: a.start, href: a.leadId ? '#/deal/' + a.leadId : '#/schedule', t: a.title || 'Appointment', s: esc(a.assignedTo || ''), st: null }))].sort((a, b) => new Date(a.ts) - new Date(b.ts));
   return `<div class="page-head"><div><h1>Hi, ${esc(myName() || 'there')}</h1><p>${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}</p></div><div class="row"><button class="btn" data-act="taskNew">${ico('plus')} Task</button><button class="btn primary" data-act="newLead">${ico('plus')} New deal</button></div></div>
-  ${banner}<div class="grid g4 mb hm-cards">${cards}</div>
+  ${dailyPriorities()}${banner}<div class="grid g4 mb hm-cards">${cards}</div>
   <div class="card mb"><div class="card-h"><h3>${HM_PERIODS.find(p => p[0] === P)[1]}</h3><select class="inp sm" style="width:auto" data-act-input="hmP" aria-label="Period">${HM_PERIODS.map(([k, v]) => `<option value="${k}" ${P === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="hm-week">${wk.map(([l, v, s]) => `<div><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('')}</div></div>
   ${techs.length ? `<div class="card mb"><div class="card-h"><h3>Team status</h3><div class="row"><div class="seg" role="group" aria-label="Day">${[['today', 'Today'], ['tomorrow', 'Tomorrow']].map(([k, v]) => `<button data-act="hmTeam" data-v="${k}" class="${(f.hmTeam || 'today') === k ? 'on' : ''}" aria-pressed="${(f.hmTeam || 'today') === k}">${v}</button>`).join('')}</div><button class="btn sm" data-act="hmMap">${ico('map')} ${showMap ? 'Hide map' : 'Map'}</button></div></div>
     <div class="hm-team ${showMap && mapAddr ? 'with-map' : ''}"><div class="hm-tech-list">${team.map(teamRow).join('')}</div>${showMap && mapAddr ? `<div class="hm-map"><iframe title="Map: ${esc(mapAddr)}" src="https://www.google.com/maps?q=${encodeURIComponent(mapAddr)}&output=embed" loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe><div class="small muted">${esc(mapAddr)}</div></div>` : ''}</div></div>` : ''}
@@ -8918,9 +9031,14 @@ const ccJobs = () => db.jobs.filter(divOK).filter(j => j.status !== 'cancelled')
 const finPayer = i => { const j = db.jobs.find(x => x.id === i.jobId); return i.payer || (j && j.financing && j.financing.mode !== 'cash' && j.financing.payer) || ''; };
 
 // 13 semanas: saldo inicial + cobros probables − salidas por fecha. Escenario adverso: financiador paga 14 días tarde, materiales +5%.
+function forecastWeek(start, day) {
+  const calendarDay = d => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  return Math.max(0, Math.floor((calendarDay(day) - calendarDay(start)) / (7 * DAY)));
+}
 function cash13(adverse) {
   const cp = cashPlan(), wk0 = weekStart(new Date()), W = [...Array(13)].map((_, i) => ({ s: addDays(wk0, i * 7), in: 0, out: 0, inR: [], outR: [], byProj: {} }));
-  const idx = d => { const i = Math.floor((sod(d) - wk0) / (7 * DAY)); return i < 0 ? 0 : i; };
+  // Compare local calendar dates so a DST boundary never shifts Monday into Sunday.
+  const idx = d => forecastWeek(wk0, d);
   const put = (d, dir, amt, row, projId) => { const w = W[idx(d)]; if (!w || !amt) return; w[dir] += amt; w[dir + 'R'].push(row); if (dir === 'out' && projId) w.byProj[projId] = num(w.byProj[projId]) + amt; };
   const today = sod(new Date()), prob = num(cp.probOverdue) / 100;
   db.invoices.filter(i => !['void', 'draft'].includes(i.status) && invBal(i) > 0.009 && !i.disputed).forEach(i => {
@@ -8930,7 +9048,7 @@ function cash13(adverse) {
     put(d, 'in', amt, drillRow(`${i.number} · ${cust(i.customerId).name}`, `due ${fDate(parseLocal(i.due))}${note}`, money(amt), '#/invoice/' + i.id));
   });
   // Trabajo terminado sin facturar: se espera cobrarlo ~3 semanas después de facturarlo.
-  ccJobs().filter(isDone).forEach(j => { const F = finOf(j); if (F.unbilled > 0.009) put(addDays(today, adverse && j.financing && j.financing.mode !== 'cash' ? 35 : 21), 'in', F.unbilled * prob, drillRow(`${j.number} · not invoiced yet`, `${cust(j.customerId).name} · assumed 3 weeks after invoicing`, money(F.unbilled * prob), '#/job/' + j.id)); });
+  db.jobs.filter(j => j.status !== 'cancelled' && isDone(j)).forEach(j => { const F = finOf(j); if (F.unbilled > 0.009) put(addDays(today, adverse && j.financing && j.financing.mode !== 'cash' ? 35 : 21), 'in', F.unbilled * prob, drillRow(`${j.number} · not invoiced yet`, `${cust(j.customerId).name} · assumed 3 weeks after invoicing`, money(F.unbilled * prob), '#/job/' + j.id)); });
   apRows().forEach(r => { const d = parseLocal(r.due), row = drillRow(`${r.vendor} ${r.num || ''}`, `bill due ${fDate(d)}${r.projects ? ' · ' + r.projects : ''}`, money(r.bal), r.href), bl = r.src === 'Tasquill' && (db.bills || []).find(b => !b.paidAt && b.vendor === r.vendor && (b.number || '') === (r.num || ''));
     if (!bl) { put(d, 'out', r.bal, row, ''); return; } const w = W[idx(d)]; if (!w) return; w.out += r.bal; w.outR.push(row); (bl.lines || []).forEach(l => { if (l.projectId) w.byProj[l.projectId] = num(w.byProj[l.projectId]) + num(l.amount); }); });
   (db.pos || []).filter(p => p.status === 'approved').forEach(p => {
@@ -8939,11 +9057,12 @@ function cash13(adverse) {
     const d = p.expected ? addDays(parseLocal(p.expected), 30) : addDays(today, 30), j = db.jobs.find(x => x.id === p.projectId);
     put(d, 'out', rem, drillRow(`${p.number || 'PO'} · ${p.vendor || ''}`, `${j ? j.number + ' · ' : ''}${p.category || ''} · committed, paid ~30 d after delivery${adverse && mat ? ' · +5%' : ''}`, money(rem), '#/purchasing'), p.projectId);
   });
-  if (canRates()) ccJobs().forEach(j => commsOf(j).filter(c => c.status === 'approved').forEach(c => put(addDays(today, 7), 'out', num(c.amount), drillRow(`Commission · ${c.rep}`, j.number, money(c.amount), '#/job/' + j.id), j.id)));
-  cp.entries.forEach(e => { const d = parseLocal(e.date); if (d < today && !e.done) return; put(d, e.dir === 'in' ? 'in' : 'out', num(e.amount), drillRow(e.note || (e.dir === 'in' ? 'Planned inflow' : 'Planned outflow'), `manual · ${fDate(d)}`, money(e.amount), '#/command'), ''); });
+  if (canRates()) db.jobs.filter(j => j.status !== 'cancelled').forEach(j => commsOf(j).filter(c => c.status === 'approved').forEach(c => put(addDays(today, 7), 'out', num(c.amount), drillRow(`Commission · ${c.rep}`, j.number, money(c.amount), '#/job/' + j.id), j.id)));
+  cp.entries.forEach(e => { const d = parseLocal(e.date); if (e.done || d < today) return; put(d, e.dir === 'in' ? 'in' : 'out', num(e.amount), drillRow(e.note || (e.dir === 'in' ? 'Planned inflow' : 'Planned outflow'), `manual · ${fDate(d)}`, money(e.amount), '#/command'), ''); });
   let bal = num(cp.opening); W.forEach(w => { bal += w.in - w.out; w.bal = bal; });
   const neg = W.find(w => w.bal < 0), low = Math.min(...W.map(w => w.bal));
-  return { W, opening: num(cp.opening), asOf: cp.asOf, neg, need: low < 0 ? -low : 0, low, stale: !cp.asOf || daysSince(cp.asOf) > 7 };
+  const reserve = Math.max(0, num(cp.reserve)), breach = W.find(w => w.bal < reserve);
+  return { W, reserve, breach, opening: num(cp.opening), asOf: cp.asOf, neg, need: low < 0 ? -low : 0, low, stale: !cp.asOf || daysSince(cp.asOf) > 7 };
 }
 
 // Trabajo sin facturar: listo para facturar vs. le falta firma, fotos o inspección.
@@ -9027,10 +9146,11 @@ ROUTES.command = () => {
     ${tile('Aggregate margin', pct2(tRev ? tGross / tRev : 0), `${money(tGross)} profit ÷ ${money(tRev)} sales`, 'cc-t6', pj.map(j => pRow({ j, F: finOf(j) })))}
   </div>
 
-  <div class="card mb" id="cc-cash"><div class="card-h"><h3>Cash · 13 weeks</h3><div class="row">
+  <div class="card mb" id="cc-cash"><div class="card-h"><h3>Company cash · 13 weeks</h3><div class="row">
     <label class="check small"><input type="checkbox" data-act-input="ccAdv" ${adverse ? 'checked' : ''}> Adverse scenario <span class="muted">(financier pays 14 d late · materials +5%)</span></label>
     ${priv ? `<button class="btn sm" data-act="ccOpening">Opening balance</button><button class="btn sm" data-act="ccEntry">＋ Planned in/out</button>` : ''}</div></div>
     <div class="card-b small ${C.stale ? 'cc-stale' : 'muted'}">${priv ? `Opening balance <b>${money(C.opening)}</b>${C.asOf ? ` as of ${fDate(parseLocal(C.asOf))}${cp.by ? ' by ' + esc(cp.by) : ''}` : ''}. ${C.stale ? '⚠ Finance updates it every Friday — it is out of date.' : ''} Overdue invoices count at ${num(cp.probOverdue)}%.` : 'Opening balance and planned entries are visible to owner and finance only; this view starts at $0.'}
+    ${priv && C.reserve > 0 ? `<div class="${C.breach ? 'cc-alert' : 'card-b small'}">Reserve target <b>${money2(C.reserve)}</b> · ${C.breach ? `Below target from ${fDate(C.breach.s)} · maximum shortfall ${money2(C.reserve - C.low)}` : 'All 13 weekly closing balances meet the target.'}</div>` : ''}
     ${C.neg ? `<div class="cc-alert">First negative week: <b>${fDate(C.neg.s)}</b> · minimum needed to cover it: <b>${money(C.need)}</b>${(() => { const top = Object.entries(C.neg.byProj).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([id, v]) => { const j = db.jobs.find(x => x.id === id); return j ? `<a href="#/job/${j.id}">${esc(j.number)}</a> ${money(v)}` : ''; }).filter(Boolean); return top.length ? ` · largest outflows that week: ${top.join(', ')}` : ''; })()}</div>` : ''}</div>
     <div class="table-wrap"><table class="cc-cash"><thead><tr><th>Week of</th><th class="right">Probable in</th><th class="right">Out</th><th class="right">Net</th><th class="right">Balance</th></tr></thead><tbody>
     ${C.W.map((w, i) => `<tr class="${w === C.neg ? 'neg' : ''}"><td>${fDate(w.s)}${i === 0 ? ' <span class="small muted">(+ overdue)</span>' : ''}</td><td class="right">${w.inR.length ? drillLink('cci' + i, 'Probable in · week of ' + fDate(w.s), w.inR, money(w.in)) : money(0)}</td><td class="right">${w.outR.length ? drillLink('cco' + i, 'Out · week of ' + fDate(w.s), w.outR, money(w.out)) : money(0)}</td><td class="right ${w.in - w.out < 0 ? 'down' : ''}">${money(w.in - w.out)}</td><td class="right b ${w.bal < 0 ? 'down' : ''}">${money(w.bal)}</td></tr>`).join('')}
@@ -9066,7 +9186,7 @@ ROUTES.command = () => {
 };
 Object.assign(ACT, {
   ccScroll: el => { const t = document.getElementById(el.dataset.k); if (t) t.scrollIntoView({ behavior: 'smooth' }); },
-  ccOpening: () => { const cp = cashPlan(); form({ title: 'Opening cash balance', fields: [{ k: 'opening', label: 'Bank balance today ($)', type: 'number', step: '0.01', value: cp.opening ?? '', required: true }, { k: 'asOf', label: 'As of', type: 'date', value: ymd(new Date()) }, { k: 'probOverdue', label: 'Chance of collecting overdue invoices (%)', type: 'number', value: cp.probOverdue }], onSave(v) { Object.assign(cp, { opening: num(v.opening), asOf: v.asOf || ymd(new Date()), by: me(), probOverdue: Math.max(0, Math.min(100, num(v.probOverdue))) }); log(`Cash opening balance ${money(v.opening)}`); } }); },
+  ccOpening: () => { const cp = cashPlan(); form({ title: 'Opening cash balance', fields: [{ k: 'opening', label: 'Bank balance today ($)', type: 'number', step: '0.01', value: cp.opening ?? '', required: true }, { k: 'asOf', label: 'As of', type: 'date', value: ymd(new Date()) }, { k: 'reserve', label: 'Minimum cash reserve ($)', type: 'number', step: '0.01', min: 0, value: cp.reserve || 0 }, { k: 'probOverdue', label: 'Chance of collecting overdue invoices (%)', type: 'number', value: cp.probOverdue }], onSave(v) { Object.assign(cp, { opening: num(v.opening), reserve: Math.max(0, num(v.reserve)), asOf: v.asOf || ymd(new Date()), by: me(), probOverdue: Math.max(0, Math.min(100, num(v.probOverdue))) }); log(`Cash opening balance ${money(v.opening)}`); } }); },
   ccEntry: () => { const cp = cashPlan(); form({ title: 'Planned cash entry', fields: [{ k: 'dir', label: 'Type', type: 'select', options: [['out', 'Money out (payroll, rent, loan, taxes…)'], ['in', 'Money in (loan, deposit, refund…)']] }, { k: 'amount', label: 'Amount ($)', type: 'number', step: '0.01', required: true }, { k: 'date', label: 'Date', type: 'date', value: ymd(addDays(new Date(), 7)), required: true }, { k: 'note', label: 'Description', full: true, required: true }], onSave(v) { cp.entries.push({ id: uid(), ...v, amount: Math.abs(num(v.amount)), by: me() }); } }); },
   ccEntryDel: el => { const cp = cashPlan(); confirmDlg('Delete this planned entry?', () => { cp.entries = cp.entries.filter(e => e.id !== el.dataset.id); }); },
   ccContact: el => { const ids = el.dataset.ids.split(','), invs = ids.map(id => db.invoices.find(i => i.id === id)).filter(Boolean); if (!invs.length) return; const c0 = invs[0].collect || {};
