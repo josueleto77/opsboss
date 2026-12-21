@@ -1061,7 +1061,7 @@ const PHOTO_DEFAULTS = {
 };
 const pslug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
 function photoReqs(division, job) {
-  const lines = job && maintenanceVisit(job) && division === 'hvac' && !db.settings.photoReqs?.hvac ? ['? Equipment condition', '? Service completed'] : (db.settings.photoReqs && db.settings.photoReqs[division]) || PHOTO_DEFAULTS[division] || [];
+  const lines = job && serviceVisit(job) && division === job.division && !db.settings.photoReqs?.[division] ? ['? Equipment condition', '? Service completed'] : (db.settings.photoReqs && db.settings.photoReqs[division]) || PHOTO_DEFAULTS[division] || [];
   const seen = new Set();
   return lines.map(l => { const t = String(l).trim(), opt = t.startsWith('?'), label = t.replace(/^\?\s*/, ''); return { id: pslug(label), label, required: !opt }; })
     .filter(r => r.label && !seen.has(r.id) && seen.add(r.id));
@@ -1240,13 +1240,40 @@ const maintenanceFlow = [
   ['maintenance', 'Maintenance', ['Complete service checklist and record findings']],
   ['handoff', 'Handoff', ['Review findings and next visit with customer']]
 ];
+const repairFlow = [
+  ['diagnosis', 'Diagnosis', ['Document symptoms and findings']],
+  ['authorization', 'Authorization', ['Confirm approved scope and cost']],
+  ['repair', 'Service', ['Record work performed and testing']],
+  ['handoff', 'Handoff', ['Review results and next steps']]
+];
+const repairTypes = {
+  hvac: ['AC repair', 'Heating repair', 'No heat / no cool (emergency)'],
+  roofing: ['Roof repair / leak repair', 'Storm / insurance damage repair', 'Flashing repair', 'Chimney flashing / repair'],
+  solar: ['Monitoring setup / repair', 'Production issue / troubleshooting']
+};
+const serviceVisit = j => maintenanceVisit(j) || j.workflowTemplate === 'service-repair' || j.workflowTemplate === 'plan-visit';
+const visitSerials = j => {
+  const req = db.settings.serialReqs?.[j.division] || [];
+  return serviceVisit(j) && JSON.stringify(req) === JSON.stringify(SERIAL_DEFAULTS[j.division]) ? [] : req;
+};
 function setVisitTemplate(job) {
+  if (job.ticketId || (job.jobTypes?.length && job.jobTypes.every(t => repairTypes[job.division]?.includes(t)))) {
+    job.workflowTemplate = 'service-repair';
+    job.checklist = ['Document issue', 'Confirm authorization', 'Record work performed', 'Test and review with customer'].map(t => ({ id: uid(), t, done: false }));
+    return;
+  }
+  if (job.planId && !job.jobTypes?.length) {
+    job.workflowTemplate = 'plan-visit';
+    job.checklist = ['Review plan coverage', 'Complete scheduled service', 'Record findings', 'Review next visit'].map(t => ({ id: uid(), t, done: false }));
+    return;
+  }
   if (job.division !== 'hvac' || !job.jobTypes?.length || !job.jobTypes.every(t => maintenanceTypes.has(t))) return;
   job.workflowTemplate = 'hvac-maintenance';
   job.checklist = ['Inspect equipment', 'Check filters and drainage', 'Verify operation', 'Document findings'].map(t => ({ id: uid(), t, done: false }));
 }
 const maintenanceVisit = j => j.division === 'hvac' && j.workflowTemplate === 'hvac-maintenance';
-const flowOf = j => maintenanceVisit(j) ? maintenanceFlow : SERVICE_FLOW[j.division] || [];
+const flowOf = j => j.workflowTemplate === 'service-repair' ? repairFlow :
+  serviceVisit(j) ? maintenanceFlow : SERVICE_FLOW[j.division] || [];
 
 function projInit(j) {
   if (!j.ops) { const f = flowOf(j); j.ops = { stage: f.length ? f[0][0] : '', tasks: {}, exceptions: [] }; }
@@ -1423,12 +1450,44 @@ ROUTES.mywork = () => {
 
 /* ───────────── PURCHASING: POs & vendor bills ───────────── */
 const projOptions = () => db.jobs.filter(j => j.status !== 'cancelled').map(j => [j.id, `${j.number} · ${j.title} (${cust(j.customerId).name})`]);
+function materialDemand() {
+  const rows = [];
+  for (const job of db.jobs.filter(divOK)) {
+    if (job.status === 'cancelled' || isDone(job)) continue;
+    const buckets = new Map();
+    for (const [items, key] of [[job.items, 'planned'], [job.materials, 'used']]) {
+      for (const item of items || []) {
+        if (key === 'planned' && itemGroup(item) !== 'materials') continue;
+        const product = item.pbId && db.pricebook.find(p => p.id === item.pbId);
+        const name = String(product?.name || item.name || '').trim();
+        const unit = String(item.unit || product?.unit || '').trim();
+        const id = JSON.stringify([name.toLowerCase(), unit.toLowerCase()]);
+        if (!buckets.has(id)) buckets.set(id, { job, name, unit, planned: 0, used: 0 });
+        buckets.get(id)[key] += num(item.qty);
+      }
+    }
+    for (const row of buckets.values()) {
+      row.remaining = Math.round((row.planned - row.used) * 10000) / 10000;
+      if (row.remaining) rows.push(row);
+    }
+  }
+  return rows.sort((a,b) => (a.job.start || 'z').localeCompare(b.job.start || 'z'));
+}
+function materialDemandView() {
+  const rows = materialDemand();
+  return `<section class="card"><div class="card-h"><h3>Materials · active jobs</h3></div>
+    <div class="card-b small muted">Scope less field usage by job, name and unit. Check stock and open orders before purchasing.</div>
+    <div class="table-wrap"><table><thead><tr><th>Job</th><th>Material</th><th>Planned</th><th>Used</th><th>Difference</th></tr></thead>
+    <tbody>${rows.map(r => `<tr><td><a href="#/job/${esc(r.job.id)}">${esc(r.job.number)}</a></td><td>${esc(r.name)} · ${esc(r.unit)}</td>
+      <td>${r.planned}</td><td>${r.used}</td><td>${r.remaining > 0 ? r.remaining + ' remaining' : '<b class="down">' + Math.abs(r.remaining) + ' over plan</b>'}</td></tr>`).join('') ||
+      '<tr><td colspan="5">No open material differences in this view.</td></tr>'}</tbody></table></div></section>`;
+}
 ROUTES.purchasing = () => {
   const tab = state.tabs.purch || 'pos', pos = db.pos || [], bills = db.bills || [];
   const unassigned = bills.flatMap(b => (b.lines || []).filter(l => !l.projectId).map(l => ({ ...l, bill: b })));
   return head('Purchasing & Vendor Bills', 'Commitments (POs / subcontracts) and vendor bills split across projects', `<button class="btn" data-act="newPO">＋ PO</button><button class="btn primary" data-act="newBill">＋ Vendor bill</button>`) +
-  `<div class="tabs">${[['pos', `Purchase orders (${pos.length})`], ['bills', `Vendor bills (${bills.length})`], ['unassigned', `Costs without project (${unassigned.length})`]].map(([k, v]) => `<button data-act="tab" data-t="purch" data-v="${k}" class="${tab === k ? 'on' : ''}">${v}</button>`).join('')}</div>` +
-  (tab === 'pos' ? `<div class="card"><div class="table-wrap"><table><thead><tr><th>#</th><th>Vendor</th><th>Project</th><th>Category</th><th class="right">Amount</th><th class="right">Billed</th><th class="right">Open</th><th>Status</th><th></th></tr></thead><tbody>${pos.map(p => { const j = db.jobs.find(x => x.id === p.projectId); return `<tr><td class="b">${esc(p.number)}</td><td>${esc(p.vendor)}<div class="small muted">${esc(p.desc || '')}</div><div class="small">${p.receivedAt ? `<span class="up">✓ Received ${fDate(p.receivedAt)}</span>` : p.expected ? `<span class="${p.expected < ymd(new Date()) && p.status === 'approved' ? 'down b' : 'muted'}">Expected ${fDate(parseLocal(p.expected))}</span>` : ''}${!p.receivedAt && p.status === 'approved' ? ` <button class="btn sm ghost" data-act="poRecv" data-id="${p.id}">Mark received</button>` : ''}</div>${poMatchTag(p)}</td><td>${j ? `<a href="#/job/${j.id}">${j.number}</a>` : '—'}</td><td>${esc(p.category)}</td><td class="right">${money2(p.amount)}</td><td class="right">${money2(poBilled(p))}</td><td class="right b">${money2(Math.max(0, num(p.amount) - poBilled(p)))}</td><td><span class="pill ${p.status === 'approved' ? 'ok' : p.status === 'pending' ? 'warn' : ''}">${p.status}</span>${p.approvedBy ? `<div class="small muted">${esc(p.approvedBy)}</div>` : ''}</td><td class="right">${p.status === 'pending' && canApprove() ? `<button class="btn sm ok" data-act="poSet" data-id="${p.id}" data-s="approved">Approve</button>` : ''}${p.status !== 'cancelled' ? `<button class="btn sm ghost" data-act="poSet" data-id="${p.id}" data-s="cancelled">Cancel</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="9" class="empty">No purchase orders.</td></tr>'}</tbody></table></div></div>`
+  `<div class="tabs">${[['pos', `Purchase orders (${pos.length})`], ['bills', `Vendor bills (${bills.length})`], ['unassigned', `Costs without project (${unassigned.length})`], ['demand', 'Material needs']].map(([k, v]) => `<button data-act="tab" data-t="purch" data-v="${k}" class="${tab === k ? 'on' : ''}">${v}</button>`).join('')}</div>` +
+  (tab === 'demand' ? materialDemandView() : tab === 'pos' ? `<div class="card"><div class="table-wrap"><table><thead><tr><th>#</th><th>Vendor</th><th>Project</th><th>Category</th><th class="right">Amount</th><th class="right">Billed</th><th class="right">Open</th><th>Status</th><th></th></tr></thead><tbody>${pos.map(p => { const j = db.jobs.find(x => x.id === p.projectId); return `<tr><td class="b">${esc(p.number)}</td><td>${esc(p.vendor)}<div class="small muted">${esc(p.desc || '')}</div><div class="small">${p.receivedAt ? `<span class="up">✓ Received ${fDate(p.receivedAt)}</span>` : p.expected ? `<span class="${p.expected < ymd(new Date()) && p.status === 'approved' ? 'down b' : 'muted'}">Expected ${fDate(parseLocal(p.expected))}</span>` : ''}${!p.receivedAt && p.status === 'approved' ? ` <button class="btn sm ghost" data-act="poRecv" data-id="${p.id}">Mark received</button>` : ''}</div>${poMatchTag(p)}</td><td>${j ? `<a href="#/job/${j.id}">${j.number}</a>` : '—'}</td><td>${esc(p.category)}</td><td class="right">${money2(p.amount)}</td><td class="right">${money2(poBilled(p))}</td><td class="right b">${money2(Math.max(0, num(p.amount) - poBilled(p)))}</td><td><span class="pill ${p.status === 'approved' ? 'ok' : p.status === 'pending' ? 'warn' : ''}">${p.status}</span>${p.approvedBy ? `<div class="small muted">${esc(p.approvedBy)}</div>` : ''}</td><td class="right">${p.status === 'pending' && canApprove() ? `<button class="btn sm ok" data-act="poSet" data-id="${p.id}" data-s="approved">Approve</button>` : ''}${p.status !== 'cancelled' ? `<button class="btn sm ghost" data-act="poSet" data-id="${p.id}" data-s="cancelled">Cancel</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="9" class="empty">No purchase orders.</td></tr>'}</tbody></table></div></div>`
   : tab === 'bills' ? `<div class="card"><div class="table-wrap"><table><thead><tr><th>Vendor</th><th>Bill #</th><th>Date</th><th>Split</th><th class="right">Total</th><th>Paid</th><th></th></tr></thead><tbody>${bills.map(b => `<tr><td class="b">${esc(b.vendor)}</td><td>${esc(b.number || '')}${b.attachment ? `<div class="small"><a href="${esc(b.attachment)}" target="_blank" rel="noopener">receipt ↗</a></div>` : ''}</td><td>${fDate(parseLocal(b.date))}</td><td class="small">${(b.lines || []).map(l => { const j = db.jobs.find(x => x.id === l.projectId); return `${j ? j.number : '<span class="down">No project</span>'} · ${esc(l.category)} · ${money2(l.amount)}`; }).join('<br>')}</td><td class="right b">${money2(sumBy(b.lines, l => l.amount))}</td><td>${b.paidAt ? `<span class="pill ok">Paid ${fDate(b.paidAt)}</span>` : `<button class="btn sm" data-act="billPaid" data-id="${b.id}">Mark paid</button>`}</td><td><button class="btn ghost sm danger" data-act="delBill" data-id="${b.id}">✕</button></td></tr>`).join('') || '<tr><td colspan="7" class="empty">No vendor bills.</td></tr>'}</tbody></table></div></div>`
   : `<div class="card"><div class="card-b">${unassigned.map(l => `<div class="list-item"><span class="pill warn">Exception</span><div style="flex:1">${esc(l.bill.vendor)} ${esc(l.bill.number || '')} · ${esc(l.category)}</div><b>${money2(l.amount)}</b><button class="btn sm" data-act="editBill" data-id="${l.bill.id}">Assign</button></div>`).join('') || '<div class="empty">Every cost is assigned to a project ✓</div>'}</div></div>`);
 };
@@ -1553,6 +1612,16 @@ const JOB_TYPES = {
 };
 const jobTypesOf = d => (db.settings.jobTypes && db.settings.jobTypes[d]) || JOB_TYPES[d] || [];
 const jtChips = (d, sel = []) => `<div class="jt-chips">${jobTypesOf(d).map(([n]) => `<button type="button" class="jt ${sel.includes(n) ? 'on' : ''}" data-jt="${esc(n)}">${sel.includes(n) ? '✓ ' : ''}${esc(n)}</button>`).join('')}</div>`;
+function savePlanVisit(job, preset) {
+  const plan = db.plans.find(p => p.id === preset.planId);
+  if (!plan || plan.status !== 'active' || plan.customerId !== job.customerId ||
+      plan.division !== job.division || plan.nextVisit !== preset.date || !job.start) return false;
+  const interval = Math.round(365 / Math.max(1, num(plan.visitsPerYear)));
+  job.planId = plan.id;
+  job.planDue = preset.date;
+  plan.nextVisit = ymd(addDays(parseLocal(preset.date), interval));
+  return true;
+}
 function jobModal(j, preset = {}) {
   const isNew = !j; j = j || {};
   const st = j.start ? new Date(j.start) : null;
@@ -1584,7 +1653,12 @@ function jobModal(j, preset = {}) {
       const jobTypes = $$('#jtBox .jt.on', bg).map(b => b.dataset.jt);
       const data = { customerId: v.customerId, division: v.division, title: v.title, jobTypes, duration: v.duration, techIds, start, notes: v.notes };
       if (isNew) {
-        const nj = { id: uid(), number: nextNum('job'), ...data, status: start ? 'scheduled' : 'unscheduled', items: preset.items || [], checklist: CHECKLISTS[v.division].map(t => ({ id: uid(), t, done: false })), photos: [], estimateId: preset.estimateId || null, createdAt: iso(new Date()) };
+        const nj = { id: uid(), ...data, status: start ? 'scheduled' : 'unscheduled', items: preset.items || [], checklist: CHECKLISTS[v.division].map(t => ({ id: uid(), t, done: false })), photos: [], estimateId: preset.estimateId || null, createdAt: iso(new Date()) };
+        if (preset.planId && !savePlanVisit(nj, preset)) {
+          toast('Check the date, customer and plan. Reopen the membership if it was updated.');
+          return false;
+        }
+        nj.number = nextNum('job');
         setVisitTemplate(nj);
         db.jobs.unshift(nj); log(`Job ${nj.number} created: ${nj.title}`); toast('Job created'); emit('job.created', 'job', nj); setTimeout(() => location.hash = '#/job/' + nj.id);
       } else { if (j.start && start && j.start !== start) { projInit(j); hist(j, `Rescheduled from ${fDay(j.start)} ${fTime(j.start)} to ${fDay(start)} ${fTime(start)}`); j.reschedules = (j.reschedules || 0) + 1; } Object.assign(j, data); if (!start) j.status = 'unscheduled'; else if (j.status === 'unscheduled') j.status = 'scheduled'; }
@@ -2181,7 +2255,7 @@ const ACT = {
   previewInv: el => { const i = byId('invoices', el.dataset.id); const paid = invPaid(i); modal({ title: 'Invoice ' + i.number, wide: true, body: docHTML({ kind: i.kind === 'deposit' ? 'DEPOSIT INVOICE' : 'INVOICE', number: i.number, date: 'Issued: ' + fDate(i.createdAt), extraMeta: `<br>Due: ${fDate(parseLocal(i.due))}`, customerId: i.customerId, items: i.items, notes: i.notes, footer: paid ? `<div style="text-align:right;margin-top:8px">Paid: <b>${money2(paid)}</b><br><span style="font-size:18px">Balance: <b>${money2(invBal(i))}</b></span></div>` : '' }), foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" onclick="window.print()">⎙ Print / PDF</button>` }); },
   newPlan: el => form({ title: 'New membership', fields: [{ k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: el.dataset.cust }, { k: 'name', label: 'Plan', type: 'select', options: ['HVAC Comfort Annual', 'HVAC Comfort Premium', 'Solar Care (cleaning + monitoring)', 'Roof Shield (annual inspection)'] }, { k: 'price', label: 'Price ($)', type: 'number', value: 19 }, { k: 'interval', label: 'Billing', type: 'select', options: [['month', 'Monthly'], ['year', 'Yearly']] }, { k: 'visitsPerYear', label: 'Visits per year', type: 'number', value: 2 }, { k: 'nextVisit', label: 'First visit', type: 'date', value: ymd(addDays(new Date(), 14)) }], onSave(v) { db.plans.unshift({ id: uid(), ...v, division: v.name.includes('HVAC') ? 'hvac' : v.name.includes('Solar') ? 'solar' : 'roofing', status: 'active', startDate: ymd(new Date()) }); log(`New membership: ${cust(v.customerId).name} — ${v.name}`); } }),
   togglePlan: el => { const p = byId('plans', el.dataset.id); p.status = p.status === 'active' ? 'cancelled' : 'active'; save(); render(); },
-  planVisit: el => { const p = byId('plans', el.dataset.id); const pb = db.pricebook.find(x => x.division === p.division && /maintenance|cleaning|repair|Mantenimiento|Limpieza|Reparación/i.test(x.name)); jobModal(null, { customerId: p.customerId, division: p.division, title: 'Membership visit — ' + p.name, date: p.nextVisit, items: pb ? [{ id: uid(), name: pb.name + ' (included in membership)', qty: 1, price: 0, cost: pb.cost }] : [] }); p.nextVisit = ymd(addDays(parseLocal(p.nextVisit), Math.round(365 / Math.max(1, p.visitsPerYear)))); save(); },
+  planVisit: el => { const p = byId('plans', el.dataset.id); const pb = db.pricebook.find(x => x.division === p.division && /maintenance|cleaning|repair|Mantenimiento|Limpieza|Reparación/i.test(x.name)); jobModal(null, { customerId: p.customerId, division: p.division, title: 'Membership visit — ' + p.name, planId: p.id, date: p.nextVisit, items: pb ? [{ id: uid(), name: pb.name + ' (included in membership)', qty: 1, price: 0, cost: pb.cost }] : [] }); },
   newPermit: el => permitModal(null, el.dataset.job),
   editPermit: el => permitModal(byId('permits', el.dataset.id)),
   calcEst: el => {
@@ -3215,7 +3289,7 @@ window.addEventListener('online', () => setTimeout(() => uqFlush(), 1500));
 function handoverStatus(j) {
   projInit(j);
   const st = photoStatus(j), pend = (j.reqPhotos || []).filter(s => s.pending).length;
-  const reqSerials = (db.settings.serialReqs || {})[j.division] || [], eq = j.installedEquip || [];
+  const reqSerials = visitSerials(j), eq = j.installedEquip || [];
   const missingSerials = reqSerials.filter(t => !eq.some(e => e.type === t && String(e.serial || '').trim()));
   const permits = db.permits.filter(p => p.jobId === j.id), openPermits = permits.filter(p => !['passed', 'approved'].includes(p.status));
   const F = finOf(j);
@@ -3231,8 +3305,8 @@ function handoverStatus(j) {
 function onCompleted(j) {
   p4Init(); projInit(j);
   const c = cust(j.customerId), today = ymd(new Date()), items = handoverStatus(j); let tasks = 0, wn = 0;
-  items.filter(i => !i.ok && i.key !== 'invoice').forEach(i => { const dedupe = 'ho:' + j.id + ':' + i.key; if (db.tasks.some(t => t.dedupe === dedupe && !t.done)) return; db.tasks.unshift({ id: uid(), title: `Handover ${j.number}: ${i.label} — ${i.detail}`, due: today, assignee: (j.techIds || [])[0] || '', done: false, customerId: j.customerId, link: { kind: 'job', id: j.id }, wf: 'Installation complete', createdAt: iso(new Date()), dedupe }); tasks++; });
-  if (!db.warranties.some(w => w.jobId === j.id) && !j.ticketId) {
+  items.filter(i => !i.ok && i.key !== 'invoice').forEach(i => { const dedupe = 'ho:' + j.id + ':' + i.key; if (db.tasks.some(t => t.dedupe === dedupe && !t.done)) return; db.tasks.unshift({ id: uid(), title: `Handover ${j.number}: ${i.label} — ${i.detail}`, due: today, assignee: (j.techIds || [])[0] || '', done: false, customerId: j.customerId, link: { kind: 'job', id: j.id }, wf: serviceVisit(j) ? 'Service complete' : 'Installation complete', createdAt: iso(new Date()), dedupe }); tasks++; });
+  if (!db.warranties.some(w => w.jobId === j.id) && !j.ticketId && !serviceVisit(j)) {
     for (const [type, provider, years, reg] of ((db.settings.warrantyDefaults || {})[j.division] || [])) {
       const eqm = (j.installedEquip || []).find(e => type.toLowerCase().includes(String(e.type).split(' ')[0].toLowerCase()));
       db.warranties.push({ id: uid(), jobId: j.id, customerId: j.customerId, division: j.division, type, provider, item: eqm ? [eqm.brand, eqm.model].filter(Boolean).join(' ') : '', serial: eqm ? eqm.serial : '', start: today, end: dl(today, Math.round(num(years) * 365.25)), years: num(years), needsRegistration: !!reg, registered: !reg, registerBy: reg ? dl(today, 60) : '', createdAt: iso(new Date()) });
@@ -3242,7 +3316,7 @@ function onCompleted(j) {
   }
   (j.installedEquip || []).forEach(e => { c.equipment = c.equipment || []; if (c.equipment.some(x => x.fromJob === j.id && x.serial === e.serial && x.type === e.type)) return; const w = db.warranties.filter(x => x.jobId === j.id).sort((a, b) => b.end.localeCompare(a.end))[0]; c.equipment.push({ id: uid(), type: e.type, brand: e.brand || '', model: e.model || '', serial: e.serial || '', installed: today, warranty: w ? w.end : '', fromJob: j.id }); });
   j.handover = { ...(j.handover || {}), completedAt: iso(new Date()), ready: items.every(i => i.ok) };
-  hist(j, `Installation complete: ${wn} warranties registered, ${tasks} handover task${tasks === 1 ? '' : 's'} created`);
+  hist(j, `${serviceVisit(j) ? 'Service' : 'Installation'} complete: ${wn} warranties registered, ${tasks} handover task${tasks === 1 ? '' : 's'} created`);
   runLog('job.completed', `${j.number}: handover ${items.filter(i => i.ok).length}/${items.length} ready · ${wn} warranties started · ${tasks} tasks`, { key: 'complete:' + j.id });
 }
 async function handoverPdf(j) {
@@ -3271,7 +3345,7 @@ ROUTES.wo = id => {
   const stage = j.ops.stage, tasks = (j.ops.tasks[stage] || []);
   const clockOn = mt && j.clock && j.clock[mt.id];
   const hoursToday = sumBy(j.fin.labor.filter(l => l.date === today), l => l.hours);
-  const reqSerials = (db.settings.serialReqs || {})[j.division] || [];
+  const reqSerials = visitSerials(j);
   const next = { scheduled: ['enroute', '🚐 On my way'], unscheduled: ['enroute', '🚐 On my way'], enroute: ['inprogress', '▶ Start work'], inprogress: ['completed', '✓ Complete job'] }[j.status];
   const ho = handoverStatus(j), permits = db.permits.filter(p => p.jobId === j.id);
   const sec = (title, body, extra = '') => `<div class="card mb"><div class="card-h"><h3>${title}</h3>${extra}</div><div class="card-b">${body}</div></div>`;
@@ -3434,7 +3508,8 @@ Object.assign(ACT, {
   } }); },
   woMat: el => { const j = projInit(byId('jobs', el.dataset.id)); form({ title: 'Material used', fields: [{ k: 'pb', label: 'From price book', type: 'select', options: pbOpts(j.division), full: true }, { k: 'name', label: 'Or name', full: true }, { k: 'qty', label: 'Quantity', type: 'number', step: 'any', value: 1, required: true }, { k: 'serial', label: 'Serial # (if any)' }], onSave(v) {
     const p = v.pb && db.pricebook.find(x => x.id === v.pb), name = p ? p.name : v.name; if (!name) { toast('Choose an item or type its name'); return false; }
-    const m = { id: uid(), name, qty: num(v.qty), unit: p ? p.unit : '', serial: v.serial, cost: p ? num(p.cost) : 0, by: me(), ts: iso(new Date()) }; (j.materials = j.materials || []).push(m);
+    if (!(num(v.qty) > 0) || !Number.isFinite(num(v.qty))) { toast('Enter a positive quantity'); return false; }
+    const m = { id: uid(), pbId: p?.id || '', name, qty: num(v.qty), unit: p ? p.unit : '', serial: v.serial, cost: p ? num(p.cost) : 0, by: me(), ts: iso(new Date()) }; (j.materials = j.materials || []).push(m);
     if (m.cost) j.fin.costs.push({ id: uid(), category: 'Materials', amount: Math.round(m.cost * m.qty * 100) / 100, vendor: 'Field stock', note: `${name} × ${m.qty}`, date: ymd(new Date()), by: me(), paid: true, materialId: m.id, receipt: 'field' });
     hist(j, `Material used: ${name} × ${m.qty}`);
   } }); },
@@ -3447,7 +3522,7 @@ Object.assign(ACT, {
   tkEdit: el => ticketModal(db.tickets.find(t => t.id === el.dataset.id)),
   tkStatus: el => { const t = db.tickets.find(x => x.id === el.dataset.id); tkHist(t, `Status ${t.status} → ${el.dataset.s}`); t.status = el.dataset.s; if (el.dataset.s === 'inprogress') { t.resolvedAt = ''; } save(); render(); },
   tkResolve: el => { const t = db.tickets.find(x => x.id === el.dataset.id); form({ title: 'Resolve ' + t.number, fields: [{ k: 'resolution', label: 'What was done?', type: 'textarea', full: true, required: true }], onSave(v) { t.resolution = v.resolution; t.status = 'resolved'; t.resolvedAt = iso(new Date()); tkPostCost(t); tkHist(t, 'Resolved: ' + v.resolution); runLog('ticket.resolved', `${t.number} resolved in ${((new Date(t.resolvedAt) - new Date(t.createdAt)) / DAY).toFixed(1)} days · cost ${money2(tkCost(t))}${t.warranty ? ' (warranty)' : ''}`); } }); },
-  tkVisit: el => { const t = db.tickets.find(x => x.id === el.dataset.id); const j = { id: uid(), number: nextNum('job'), customerId: t.customerId, division: t.division || 'hvac', title: `Service ${t.number}: ${t.title}`, techIds: t.assignee ? [t.assignee] : [], start: null, duration: 2, status: 'unscheduled', items: [], checklist: [], photos: [], ticketId: t.id, notes: t.description || '', propertyId: ((db.jobs.find(x => x.id === t.jobId)) || {}).propertyId, createdAt: iso(new Date()) }; db.jobs.unshift(j); t.visitJobId = j.id; t.status = 'scheduled'; tkHist(t, `Service visit ${j.number} created`); save(); jobModal(j); },
+  tkVisit: el => { const t = db.tickets.find(x => x.id === el.dataset.id); const j = { id: uid(), number: nextNum('job'), customerId: t.customerId, division: t.division || 'hvac', title: `Service ${t.number}: ${t.title}`, techIds: t.assignee ? [t.assignee] : [], start: null, duration: 2, status: 'unscheduled', items: [], checklist: [], photos: [], ticketId: t.id, notes: t.description || '', propertyId: ((db.jobs.find(x => x.id === t.jobId)) || {}).propertyId, createdAt: iso(new Date()) }; setVisitTemplate(j); db.jobs.unshift(j); t.visitJobId = j.id; t.status = 'scheduled'; tkHist(t, `Service visit ${j.number} created`); save(); jobModal(j); },
   tkTime: el => { const t = db.tickets.find(x => x.id === el.dataset.id); form({ title: 'Log time · ' + t.number, fields: [{ k: 'techId', label: 'Technician', type: 'select', options: techOptions(), value: t.assignee }, { k: 'hours', label: 'Hours', type: 'number', step: '0.25', required: true }, { k: 'date', label: 'Date', type: 'date', value: ymd(new Date()) }], onSave(v) { if (!v.techId) { toast('Choose the technician'); return false; } t.time.push({ id: uid(), techId: v.techId, hours: num(v.hours), date: v.date, by: me() }); tkHist(t, `Time: ${tech(v.techId).name} ${v.hours} h`); if (t.status === 'resolved') tkPostCost(t); } }); },
   tkPart: el => { const t = db.tickets.find(x => x.id === el.dataset.id); form({ title: 'Part used · ' + t.number, fields: [{ k: 'pb', label: 'From price book', type: 'select', options: pbOpts(t.division), full: true }, { k: 'name', label: 'Or name', full: true }, { k: 'qty', label: 'Quantity', type: 'number', step: 'any', value: 1 }, ...(canMoney() ? [{ k: 'cost', label: 'Unit cost ($, blank = price book)', type: 'number', step: '0.01' }] : [])], onSave(v) { const p = v.pb && db.pricebook.find(x => x.id === v.pb), name = p ? p.name : v.name; if (!name) { toast('Choose a part or type its name'); return false; } t.parts.push({ id: uid(), name, qty: num(v.qty) || 1, cost: num(v.cost) || (p ? num(p.cost) : 0), price: p ? num(p.price) : 0, by: me() }); tkHist(t, `Part: ${name} × ${num(v.qty) || 1}`); if (t.status === 'resolved') tkPostCost(t); } }); },
   tkInvoice: el => { const t = db.tickets.find(x => x.id === el.dataset.id), s = db.settings; const hrs = sumBy(t.time, x => x.hours); const items = [...(hrs ? [{ id: uid(), name: `Service labor — ${t.number} ${t.title}`, qty: hrs, price: num(s.serviceRate), cost: 0 }] : []), ...t.parts.map(p => ({ id: uid(), name: p.name, qty: p.qty, price: p.price || Math.round(num(p.cost) * (1 + num(s.partsMarkup) / 100) * 100) / 100, cost: p.cost }))]; if (!items.length) { toast('Log time or parts first'); return; } const inv = createInvoice({ customerId: t.customerId, jobId: t.visitJobId || null, division: t.division, items, note: `Service ticket ${t.number}` }); t.invoiceId = inv.id; tkHist(t, `Invoice ${inv.number} created`); save(); location.hash = '#/invoice/' + inv.id; },
@@ -4872,10 +4947,10 @@ const photoPacksFor = j => Object.keys(PHOTO_PACKS).filter(k =>
   (j.reqPhotos || []).some(s => shotPack(j, s) === k));
 const photoPackOf = j => { const p = (state.tabs.ppack || {})[j.id]; return p && photoPacksFor(j).includes(p) ? p : (PHOTO_PACKS[j.division] ? j.division : 'survey'); };
 function photoPackTabs(j, cur) {
-  return `<div class="tabs mb">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<button data-act="photoPack" data-id="${j.id}" data-v="${k}" class="${k === cur ? 'on' : ''}">${k === 'survey' ? '🏠' : k === 'hvac' ? '❄' : k === 'roofing' ? '🏚' : '☀'} ${maintenanceVisit(j) && k === 'hvac' ? 'HVAC maintenance' : PHOTO_PACKS[k]} <span class="muted">${st.shots.length ? `${st.done}/${st.total}` : '—'}</span></button>`; }).join('')}</div>`;
+  return `<div class="tabs mb">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<button data-act="photoPack" data-id="${j.id}" data-v="${k}" class="${k === cur ? 'on' : ''}">${k === 'survey' ? '🏠' : k === 'hvac' ? '❄' : k === 'roofing' ? '🏚' : '☀'} ${serviceVisit(j) && k === j.division ? 'Service photos' : PHOTO_PACKS[k]} <span class="muted">${st.shots.length ? `${st.done}/${st.total}` : '—'}</span></button>`; }).join('')}</div>`;
 }
 function photoPackSummary(j) {
-  return `<div class="row mt" style="flex-wrap:wrap;gap:6px">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<a class="pill ${st.shots.length ? (st.missing.length ? 'warn' : 'ok') : ''}" href="#/photos/${j.id}" data-act="photoPack" data-id="${j.id}" data-v="${k}" data-go="1">${maintenanceVisit(j) && k === 'hvac' ? 'HVAC maintenance' : PHOTO_PACKS[k]} · ${st.shots.length} photo${st.shots.length === 1 ? '' : 's'}${st.shots.length && st.missing.length ? ` · ${st.missing.length} missing` : ''}</a>`; }).join('')}</div>`;
+  return `<div class="row mt" style="flex-wrap:wrap;gap:6px">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<a class="pill ${st.shots.length ? (st.missing.length ? 'warn' : 'ok') : ''}" href="#/photos/${j.id}" data-act="photoPack" data-id="${j.id}" data-v="${k}" data-go="1">${serviceVisit(j) && k === j.division ? 'Service photos' : PHOTO_PACKS[k]} · ${st.shots.length} photo${st.shots.length === 1 ? '' : 's'}${st.shots.length && st.missing.length ? ` · ${st.missing.length} missing` : ''}</a>`; }).join('')}</div>`;
 }
 Object.assign(ACT, {
   photoPack: el => { state.tabs.ppack = state.tabs.ppack || {}; state.tabs.ppack[el.dataset.id] = el.dataset.v; if (el.dataset.go) location.hash = '#/photos/' + el.dataset.id; else render(); },
@@ -6310,18 +6385,37 @@ function calcHvac(h, P) {
   const price = heads ? Math.round(cogs / (1 - m - c)) : 0, k = cogs ? price / cogs : 0;
   const btu = rows.reduce((a, r) => a + r.unit.btu, 0), tons = btu / 12000;
   const rebate = h.scope === 'none' || !heads ? 0 : Math.min(H.rebateCap, tons * (h.scope === 'partial' ? H.partialTon : H.wholeTon));
+  const pricedAdders = adders.map(a => ({ name: a.name, qty: 1, price: Math.round(a.amt * k), cost: a.amt }));
   const eqName = `${h.brand} heat pump system — ${heads} indoor unit${heads === 1 ? '' : 's'} / ${conds} outdoor unit${conds === 1 ? '' : 's'}`;
   return { div: 'hvac', rows, out, heads, conds, prem, indoor, outdoor, acc, tax, labor, adders, cogs, price, cost: cogs, comm: price * c, margin: price * m, btu, tons, rebate, warn, deposit: H.deposit,
-    items: [{ name: eqName + ' (equipment, materials & installation)', qty: 1, price: Math.round((cogs - addCost) * k), cost: cogs - addCost }, ...adders.map(a => ({ name: a.name, qty: 1, price: Math.round(a.amt * k), cost: a.amt }))] };
+    items: [{ name: eqName + ' (equipment, materials & installation)', qty: 1, price: price - sumBy(pricedAdders, a => a.price), cost: cogs - addCost }, ...pricedAdders] };
+}
+function pricedExtras(q) {
+  return ['ev', 'electric'].filter(k => q.extras?.includes(k)).map(k => {
+    const entry = q.extraPrices?.[k] || {};
+    return { k, name: QB_EXTRA_LABEL[k], qty: 1,
+      price: Math.round(num(entry.price) * 100) / 100, cost: Math.round(num(entry.cost) * 100) / 100 };
+  });
+}
+function qbExtrasCard(q) {
+  const lines = pricedExtras(q);
+  if (!lines.length) return '';
+  return `<section class="card mb qb-svc"><div class="card-h"><h3>Additional work</h3></div>
+    <div class="card-b"><p class="small muted">Enter separate amounts only for work outside the selected equipment and adders. Unselect any duplicate scope.</p>
+    ${lines.map(x => `<div class="qb-h">${esc(x.name)}</div><div class="qb-grid">
+      <label class="f">Customer price ($)${qNum('extraPrices.' + x.k + '.price', q.extraPrices?.[x.k]?.price, 'min="0"')}</label>
+      <label class="f">Internal cost ($)${qNum('extraPrices.' + x.k + '.cost', q.extraPrices?.[x.k]?.cost, 'min="0"')}</label>
+    </div>`).join('')}</div></section>`;
 }
 function qbCalc(q) {
   const P = PR(), sv = [];
   if (q.svc.solar) sv.push(calcSolar(q.solar, P)); if (q.svc.roofing) sv.push(calcRoof(q.roofing, P)); if (q.svc.hvac) sv.push(calcHvac(q.hvac, P));
-  const sub = sv.reduce((a, s) => a + s.price, 0), bundle = Math.min(P.bundle.max, Math.max(0, sv.length - 1) * P.bundle.per), extra = num(q.discount);
+  const extras = pricedExtras(q);
+  const sub = sv.reduce((a, s) => a + s.price, 0) + sumBy(extras, x => x.price), bundle = Math.min(P.bundle.max, Math.max(0, sv.length - 1) * P.bundle.per), extra = num(q.discount);
   const total = Math.max(0, sub - bundle - extra), rebate = sv.reduce((a, s) => a + (s.rebate || 0), 0), warn = sv.flatMap(s => s.warn);
   if (extra && sub && extra > sub * P.discountCapPct / 100) warn.push(`Extra discount is over the ${P.discountCapPct}% cap — needs manager approval.`);
   const deposit = Math.min(total, sv.reduce((a, s) => Math.max(a, s.deposit || 0), 0));
-  return { P, sv, sub, bundle, extra, total, rebate, net: Math.max(0, total - rebate), deposit, comm: sv.reduce((a, s) => a + s.comm, 0), cost: sv.reduce((a, s) => a + s.cost, 0), warn };
+  return { P, sv, extras, sub, bundle, extra, total, rebate, net: Math.max(0, total - rebate), deposit, comm: sv.reduce((a, s) => a + s.comm, 0), cost: sv.reduce((a, s) => a + s.cost, 0) + sumBy(extras, x => x.cost), warn };
 }
 // Lo que ve el cliente (sin costos ni comisiones).
 function qbPub(q, c) {
@@ -6340,8 +6434,9 @@ function qbPub(q, c) {
       included: [...coSwap(PR_INC).hvac, ...s.adders.map(a => a.name)], warranty: P.hvac.warranty, lines: s.items.map((it, i) => [i ? it.name : 'Heat pump system — equipment & installation', it.price]),
       rebate: s.rebate ? { label: `Mass Save heat pump rebate (${q.hvac.scope === 'partial' ? 'partial' : 'whole'}-home)`, amount: s.rebate } : null });
   }
+  if (pub.services.length) for (const x of c.extras) pub.services[0].lines.push([x.name, x.price]);
   const apr = num(db.settings.apr), term = num(db.settings.term), net = c.net;
-  pub.payments.push({ title: 'Pay in full', big: money(c.total), sub: c.deposit ? `${money(c.deposit)} deposit to start, balance at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` : `Due at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` });
+  pub.payments.push({ title: 'Pay in full', big: money2(c.total), sub: c.deposit ? `${money(c.deposit)} deposit to start, balance at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` : `Due at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` });
   if (q.svc.hvac && c.sv.find(s => s.div === 'hvac')?.price) { const h = c.sv.find(s => s.div === 'hvac'); const amt = Math.max(0, Math.min(h.price - num(h.rebate), net, P.hvac.heatMax)); if (amt && num(P.hvac.heatTerm) > 0) pub.payments.push({ title: 'Mass Save HEAT Loan · 0% APR', big: `${money(amt / P.hvac.heatTerm)}/mo`, sub: `0% interest for ${P.hvac.heatTerm / 12} years on the heat pump portion (up to ${money(P.hvac.heatMax)}), subject to approval.`, rec: true }); }
   if (apr && term && c.total) { const mo = monthly(c.total, apr, term); pub.payments.push({ title: `Finance · ${term / 12} years`, big: `${money(mo)}/mo`, sub: `Estimated at ${apr}% APR for ${term} months, subject to credit approval.`, rec: !q.svc.hvac }); pub.payFrom = { amount: mo, label: 'financing' }; }
   if (q.svc.solar && !q.svc.hvac && c.sv[0]) { const s = c.sv.find(x => x.div === 'solar'); if (s && s.y1) pub.payments.push({ title: 'Value of your solar power', big: `${money(s.y1 / 12)}/mo`, sub: 'Estimated electricity your system makes each month, at today’s utility rates.' }); }
@@ -6426,9 +6521,16 @@ function qbReview(q, c) {
   const issues = [];
   if (!db.customers.some(x => x.id === q.customerId)) issues.push('Select a customer.');
   if (!c.sv.length) issues.push('Choose a service.');
+  if (q.svc.solar && (!Number.isInteger(num(q.solar.panels)) || num(q.solar.panels) <= 0)) issues.push('Enter a positive whole panel count.');
+  if (q.svc.solar && (!Number.isInteger(num(q.solar.batteries)) || num(q.solar.batteries) < 0)) issues.push('Check battery quantity.');
   for (const item of c.sv) {
     if (!(item.price > 0)) issues.push('Complete pricing for ' + DIV[item.div].name + '.');
   }
+  for (const line of c.extras) {
+    const raw = q.extraPrices?.[line.k]?.cost;
+    if (line.price <= 0 || line.cost < 0 || raw == null || raw === '') issues.push('Enter price and cost for ' + line.name + '.');
+  }
+  if (q.extras?.includes('battery') && (!q.svc.solar || num(q.solar.batteries) < 1)) issues.push('Select solar and enter battery quantity or remove Battery.');
   if (c.extra < 0 || c.total <= 0 || !Number.isFinite(c.total)) issues.push('Check the discount and total.');
   if (c.rebate > c.total) issues.push('Estimated rebates exceed the contract. Review eligibility.');
   return issues;
@@ -6439,14 +6541,15 @@ function qbNums(q, c) {
   const status = `<div class="qb-status" role="status">${count ? count + ' to review' : 'Inputs complete'} · ${c.sv.length} service${c.sv.length === 1 ? '' : 's'}</div>`;
 
   const rep = c.sv.length ? `<details class="qb-int"><summary>Internal · margin &amp; commission</summary>
-    ${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name} ${s.div === 'roofing' ? `· ${s.tier}% tier (${s.netM.toFixed(0)}% net)` : s.div === 'hvac' ? `· ${s.prem ? 'premium' : 'standard'} · cost ${money(s.cogs)}` : `· floor ${money2(c.P.solar.floor)}/W`}</span><b>${money2(s.comm)}</b></div>`).join('')}
+    ${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name} ${s.div === 'roofing' ? `· ${s.tier}% tier (${s.netM.toFixed(0)}% net)` : s.div === 'hvac' ? `· ${s.prem ? 'premium' : 'standard'} · cost ${money2(s.cogs)}` : `· floor ${money2(c.P.solar.floor)}/W`}</span><b>${money2(s.comm)}</b></div>`).join('')}
     <div class="qb-l"><span>Your commission (est.)</span><b class="up">${money2(c.comm)}</b></div><div class="qb-l"><span>Gross margin</span><b>${c.total ? Math.round((c.total - c.cost) / c.total * 100) + '%' : '—'}</b></div></details>` : '';
-  return `${status}${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name}</span><b>${money(s.price)}</b></div>`).join('') || '<div class="small muted">Pick at least one service.</div>'}
-    ${c.bundle ? `<div class="qb-l up"><span>Bundle savings</span><b>−${money(c.bundle)}</b></div>` : ''}
-    ${c.extra ? `<div class="qb-l up"><span>Extra discount</span><b>−${money(c.extra)}</b></div>` : ''}
+  return `${status}${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name}</span><b>${money2(s.price)}</b></div>`).join('') || '<div class="small muted">Pick at least one service.</div>'}
+    ${c.extras.map(x => `<div class="qb-l"><span>${esc(x.name)}</span><b>${money2(x.price)}</b></div>`).join('')}
+    ${c.bundle ? `<div class="qb-l up"><span>Bundle savings</span><b>−${money2(c.bundle)}</b></div>` : ''}
+    ${c.extra ? `<div class="qb-l up"><span>Extra discount</span><b>−${money2(c.extra)}</b></div>` : ''}
     <div class="qb-tot"><span>Contract total</span><b>${money2(c.total)}</b></div>
-    ${c.rebate ? `<div class="qb-l up"><span>Est. rebates</span><b>−${money(c.rebate)}</b></div><div class="qb-l b"><span>Estimated net</span><b>${money2(c.net)}</b></div>` : ''}
-    ${c.deposit ? `<div class="qb-l small muted"><span>Deposit to start</span><span>${money(c.deposit)}</span></div>` : ''}
+    ${c.rebate ? `<div class="qb-l up"><span>Est. rebates</span><b>−${money2(c.rebate)}</b></div><div class="qb-l b"><span>Estimated net</span><b>${money2(c.net)}</b></div>` : ''}
+    ${c.deposit ? `<div class="qb-l small muted"><span>Deposit to start</span><span>${money2(c.deposit)}</span></div>` : ''}
     ${[...issues, ...c.warn].map(w => `<div class="qb-warn">⚠ ${esc(w)}</div>`).join('')}
     <div class="qb-private">${qbCompare(q, c)}</div>
     ${rep}`;
@@ -6481,7 +6584,7 @@ ROUTES.quote = id => {
     <button class="btn qb-jump" data-act="qbJump">Review pricing ↓</button><div class="qb-wrap"><div class="qb-config">
       ${qbNeedsCopy(q) ? '<div class="qb-warn mb">Separate draft. Verify equipment and pricing. Original options are preserved and are not imported.</div>' : ''}
       ${!c.sv.length ? '<div class="card card-b">Select Solar, Roofing or HVAC to configure this proposal.</div>' : ''}
-      ${q.svc.solar ? qbSolarCard(q, c) : ''}${q.svc.roofing ? qbRoofCard(q, c) : ''}${q.svc.hvac ? qbHvacCard(q, c) : ''}</div><div id="qbSum" tabindex="-1">${qbSummary(q, c)}</div></div>`;
+      ${q.svc.solar ? qbSolarCard(q, c) : ''}${q.svc.roofing ? qbRoofCard(q, c) : ''}${q.svc.hvac ? qbHvacCard(q, c) : ''}${qbExtrasCard(q)}</div><div id="qbSum" tabindex="-1">${qbSummary(q, c)}</div></div>`;
 };
 const qbHead = q => head(q.id ? `Proposal · ${esc((db.estimates.find(e => e.id === q.id) || {}).number || '')}` : 'New proposal', '1. Select customer and services   /   2. Configure equipment   /   3. Review customer view',
   `${q.id ? `<a class="btn" href="#/estimate/${q.id}">Open estimate</a>` : ''}<button class="btn" data-act="qbNew">＋ Start over</button>${canPricing() ? `<button class="btn ${q.tab === 'pricing' ? 'primary' : ''}" data-act="qbTab" data-t="${q.tab === 'pricing' ? 'build' : 'pricing'}">${q.tab === 'pricing' ? '← Back to builder' : '⚙ Pricing'}</button>` : ''}`);
@@ -6516,6 +6619,7 @@ function qbSave(go) {
   const issues = qbReview(q, c);
   if (issues.length) { toast(issues[0]); return null; }
   const pub = qbPub(q, c), items = c.sv.flatMap(s => s.items).map(it => ({ id: uid(), ...it, price: Math.round(it.price * 100) / 100, cost: Math.round(it.cost * 100) / 100 }));
+  for (const x of c.extras) items.push({ id: uid(), name: x.name, price: x.price, cost: x.cost, qty: 1 });
   if (c.bundle) items.push({ id: uid(), name: 'Bundle savings (multiple services)', qty: 1, price: -c.bundle, cost: 0 });
   if (c.extra) items.push({ id: uid(), name: 'Special savings', qty: 1, price: -c.extra, cost: 0 });
   const title = c.sv.map(s => s.div === 'solar' ? `Solar ${kw(s.W)} kW` : s.div === 'roofing' ? `Roof replacement ${s.sq} sq` : `Heat pumps ${s.heads} zone${s.heads === 1 ? '' : 's'}`).concat((q.extras || []).filter(x => !(x === 'battery' && c.sv.some(s => s.div === 'solar' && num(q.solar && q.solar.batteries)))).map(x => QB_EXTRA_LABEL[x] || x)).join(' + ');
@@ -6588,7 +6692,10 @@ Object.assign(ACT, {
   qbNew: () => confirmDlg('Discard unsaved changes and start a new proposal?', () => { QB = qbNew(); location.hash = '#/quote'; render(); }),
   qbTab: el => { QB.tab = el.dataset.t; render(); },
   qbSave: qbCommit,
-  qbPreview: () => { const c = qbCalc(QB); if (!c.sv.length) { toast('Pick a service first'); return; } const fake = { number: 'DRAFT', createdAt: iso(new Date()), validUntil: ymd(addDays(new Date(), 30)), customerId: QB.customerId, proposal: { by: '' } };
+  qbPreview: () => { const c = qbCalc(QB); if (!c.sv.length) { toast('Pick a service first'); return; }
+    const priceIssues = qbReview(QB, c).filter(x => x !== 'Select a customer.');
+    if (priceIssues.length) return toast(priceIssues[0]);
+    const fake = { number: 'DRAFT', createdAt: iso(new Date()), validUntil: ymd(addDays(new Date(), 30)), customerId: QB.customerId, proposal: { by: '' } };
     modal({ title: 'Customer view (draft)', wide: true, body: `<div class="qb-doc">${window.NexisProposal.html(qbPub(QB, c), propCtx(fake))}</div>`, foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" id="qbPvSave">${qbNeedsCopy(QB) ? 'Save as new' : 'Save proposal'}</button>`, onMount(bg, close) { $('#qbPvSave', bg).onclick = () => { close(); qbCommit(); }; } }); },
   prMat: () => { const s = prStore(); s.roofing = s.roofing || {}; s.roofing.materials = [...JSON.parse(JSON.stringify(PR().roofing.materials)), ['New material', 700, 643]]; save(); render(); },
   prMatDel: el => { const s = prStore(); s.roofing = s.roofing || {}; const m = JSON.parse(JSON.stringify(PR().roofing.materials)); m.splice(+el.dataset.i, 1); s.roofing.materials = m; save(); render(); },
