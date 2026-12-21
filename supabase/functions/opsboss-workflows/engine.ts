@@ -51,7 +51,7 @@ export class Engine {
     for (const c of colls) this.db[c] = [];
     for (const r of rows) { if (r.coll === 'settings') { if (r.id === 'main') this.settings = r.data || {}; continue; } (this.db[r.coll] = this.db[r.coll] || []).push(r.data); }
     if (this.settings.tz) this.tz = this.settings.tz;
-    this.events = (await rest(`opsboss_records?company_id=eq.${this.cid}&coll=eq.wfevents&data->>done=eq.false&select=data&order=id&limit=500`).catch(() => [])).map((r: Rec) => r.data);
+    this.events = (await rest(`opsboss_records?company_id=eq.${this.cid}&coll=eq.wfevents&data->>done=eq.false&select=data&order=id&limit=500`)).map((r: Rec) => r.data);
     const [g] = await rest(`opsboss_integrations?company_id=eq.${this.cid}&key=eq.ghl&select=value`).catch(() => []);
     this.ghl = g?.value || {};
   }
@@ -405,6 +405,15 @@ export class Engine {
     return out.filter(([, at]) => at >= Date.now() - 3 * DAY);
   }
   // Events written by webhooks (customer replied, form submitted, appointments, inbound webhook).
+  matchesReply(en: Rec, ev: Rec) {
+    if (ev.type !== 'customer.replied' || ev.kind !== 'customer' || en.status !== 'waiting' ||
+        !String(en.waitKey || '').endsWith('#r')) return false;
+    const at = Date.parse(ev.ts);
+    if (!Number.isFinite(at) || !(at <= Date.parse(en.waitUntil)) ||
+        (en.replyAfter && !(at >= Date.parse(en.replyAfter)))) return false;
+    const record = this.recOf(en.kind, en.recId);
+    return !!record && !!ev.recId && (en.kind === 'customer' ? record.id : record.customerId) === ev.recId;
+  }
   async processEvents() {
     for (const ev of this.events) {
       if (!(await this.lock(`wfev:${ev.id}`))) continue;
@@ -412,8 +421,13 @@ export class Engine {
         const rec = this.recOf(ev.kind, ev.recId);
         if (rec) {
           if (ev.type === 'customer.replied') {
-            for (const en of this.db.enrollments.filter(e => e.status === 'waiting' && String(e.waitKey || '').endsWith('#r') && (!e.replyAfter || e.replyAfter <= ev.ts))) {
-              const r2 = this.recOf(en.kind, en.recId); if (!r2 || (this.info(en.kind, r2).c || {}).id !== rec.id) continue;
+            for (const en of this.db.enrollments.filter(e => this.matchesReply(e, ev))) {
+              if (!this.db.workflows.some(w => w.id === en.wfId && w.active)) {
+                en.replied = true;
+                this.mark('enrollments', en);
+                continue;
+              }
+              if (!(await this.lock(`enr:${en.id}:${en.waitKey}:${en.waitUntil}`))) continue;
               en.replied = true; this.stats.resumed++; this.advance(en);
             }
           }
@@ -456,14 +470,17 @@ export class Engine {
 
   async run() {
     await this.load();
-    if (!this.db.workflows.some(w => w.active)) { for (const ev of this.events) { ev.done = true; ev.doneAt = iso(new Date()); this.mark('wfevents', ev); } if (this.events.length) await this.flush(); return { skipped: 'no active workflows' }; }
+    // Honor the reply timestamp, not the time the worker woke up.
+    await this.processEvents();
     // 1) Resume enrollments whose wait is over (same lock key as the app, so they never run twice).
     for (const en of this.db.enrollments.filter(e => e.status === 'waiting' && e.waitUntil && new Date(e.waitUntil).getTime() <= Date.now())) {
+      if (!this.db.workflows.some(w => w.id === en.wfId && w.active)) continue;
+      // A full batch may leave qualifying replies in the queue.
+      if (String(en.waitKey || '').endsWith('#r') &&
+          (this.events.length >= 500 || this.events.some(ev => !ev.done && this.matchesReply(en, ev)))) continue;
       if (!(await this.lock(`enr:${en.id}:${en.waitKey}:${en.waitUntil}`))) continue;
       this.stats.resumed++; this.advance(en);
     }
-    // 1b) Events from webhooks (replies resume "wait for a reply" steps, then their own triggers run).
-    await this.processEvents();
     // 2) New enrollments from time, criteria and "created outside the app" triggers.
     for (const [wf, kind, rec, lockKey, mark] of [...this.timers(), ...this.criteria(), ...this.created()] as [Rec, string, Rec, string, string?][]) {
       if (!(await this.lock(lockKey))) continue;
