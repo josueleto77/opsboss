@@ -10489,20 +10489,43 @@ ACT.pinsEdit = () => {
 };
 
 // Home móvil: bienvenida, métricas, apps fijadas y acciones rápidas.
-function mHomeMetrics() {
+function mobileAgenda(today = ymd(new Date())) {
+  const rows = [], own = ownCalOnly(), rep = cloud.techId;
+  if (!navOK('schedule') || (own && !rep)) return rows;
+  const onDay = start => start && Number.isFinite(Date.parse(start)) && ymd(new Date(start)) === today;
+  const route = own && navOK('wo') ? 'wo' : navOK('job') ? 'job' : '';
+  for (const j of db.jobs) {
+    if (!onDay(j.start) || j.status === 'cancelled' || !divOK(j) || (own && !j.techIds?.includes(rep))) continue;
+    rows.push({start:j.start, label:j.title || j.number || 'Work order', href:route ? '#/'+route+'/'+encodeURIComponent(j.id) : '#/schedule'});
+  }
+  const leads = new Map(db.leads.map(l => [l.id,l]));
+  for (const a of db.appts || []) {
+    if (a.status !== 'booked' || !onDay(a.start)) continue;
+    const lead = leads.get(a.leadId);
+    if (state.div !== 'all' && (!lead || !divOK(lead))) continue;
+    if (own && (a.techId || (cloud.role === 'sales' && lead?.owner)) !== rep) continue;
+    const deal = lead && navOK('deal') && (!own || lead.owner === rep);
+    rows.push({start:a.start, label:a.title || (deal && lead.title) || 'Visit', href:deal ? '#/deal/'+encodeURIComponent(lead.id) : '#/schedule'});
+  }
+  return rows.sort((a,b) => Date.parse(a.start)-Date.parse(b.start));
+}
+function mHomeMetrics(agenda = mobileAgenda()) {
   const today = ymd(new Date()), since = Date.now() - 30 * DAY, out = [];
   if (navOK('tasks')) { const t = (db.tasks || []).filter(x => !x.archived && (x.due === today || (x.done && String(x.doneAt || '').slice(0, 10) === today && x.due <= today))); out.push(['tasks', 'Tasks', `${t.filter(x => x.done).length}/${t.length}`, 'done today', 'checkSquare']); }
   if (navOK('pipeline') || navOK('leads')) { const v = db.leads.filter(l => typeof divOK !== 'function' || divOK(l)).filter(l => !CLOSED.includes(l.stage) && new Date(l.createdAt || 0).getTime() >= since).reduce((s, l) => s + num(l.value), 0); out.push([navOK('pipeline') ? 'pipeline' : 'leads', 'Pipeline Value', money(v), 'last 30 days', 'pipeline']); }
   if (chatAllowed()) out.push(['@chats', 'Unread Messages', String(chatUnread()), 'unread conversations', 'chat']);
-  if (navOK('schedule')) { const n = db.jobs.filter(j => j.start && ymd(new Date(j.start)) === today && j.status !== 'cancelled' && divOK(j) && (!ownCalOnly() || (!!cloud.techId && j.techIds?.includes(cloud.techId)))).length + (db.appts || []).filter(a => a.status === 'booked' && a.start && ymd(new Date(a.start)) === today && (!ownCalOnly() || (!!cloud.techId && a.techId === cloud.techId)) && (state.div === 'all' || db.leads.some(l => l.id === a.leadId && divOK(l)))).length; out.push(['schedule', 'Appointments', String(n), 'today', 'calendar']); }
+  if (navOK('schedule')) out.push(['schedule', 'Appointments', String(agenda.length), 'today', 'calendar']);
   return out;
 }
 function mHome() {
+  const agenda = mobileAgenda();
   const nm = myName() || (cloud.on ? ((cloud.user && cloud.user.email) || '').split('@')[0] : 'there'), pins = pinsGet(), qa = quickList();
   const card = ([k, l, v, s, ic]) => { const inner = `<span class="mh-ic">${ico(ic)}</span><span class="mh-l">${l}</span><span class="mh-v">${esc(v)}</span><span class="mh-s">${s}</span>`; return k[0] === '@' ? `<button type="button" class="mh-card" data-app="${k}">${inner}</button>` : `<a class="mh-card" href="#/${k}">${inner}</a>`; };
   return `<div class="m-home m-only">
     <div class="mh-top"><h1>Welcome, ${esc(String(nm).split(' ')[0])}</h1><button class="icon-btn" data-act="mRefresh" aria-label="Refresh">${ico('clock')}</button></div>
-    <div class="mh-grid">${mHomeMetrics().map(card).join('')}</div>
+    <div class="mh-grid">${mHomeMetrics(agenda).map(card).join('')}</div>
+    ${agenda.length ? `<section class="mh-sec"><div class="mh-h"><h2>Today’s agenda</h2><a href="#/schedule">Full calendar</a></div>
+      ${agenda.map(a => `<a class="mh-agenda" href="${esc(a.href)}"><time>${esc(fTime(a.start))}</time><span>${esc(String(a.label))}</span>›</a>`).join('')}</section>` : ''}
     <div class="mh-sec"><div class="mh-h"><h2>Pinned Apps</h2><button class="btn sm ghost" data-act="pinsEdit">Edit</button></div><div class="app-grid">${pins.map(appTile).join('') || '<p class="small muted">No pinned apps — tap Edit.</p>'}</div></div>
     <div class="mh-sec"><div class="mh-h"><h2>Quick Actions</h2></div><div class="qa-list">${qa.map(q => `<button type="button" class="qa-it" data-qa="${q.k}">${ico(q.ic)}<span>${esc(q.label)}</span></button>`).join('')}</div></div>
   </div>`;
