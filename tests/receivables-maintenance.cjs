@@ -239,6 +239,27 @@ assert.equal(qbFinance(nowCredit).rate,0);
 assert.equal(qbFinance({...nowCredit,eligible:80000,net:80000,total:80000}).principal,25000);
 assert.match(proposalHTML(qbPub(heat,nowCredit),{}),/Enhanced · applied once/);
 assert.match(qbBoard([qbOption(heat,nowCredit)]),/HEAT Loan · 0% APR/);
+{
+  const demo=JSON.parse(JSON.stringify(heat));
+  demo.hvac.brand='Mitsubishi';
+  demo.hvac.rows=[{room:'Office',type:'w',btu:9000},{room:'Kitchen',type:'w',btu:12000}];
+  const preview=qbPub(demo,qbCalc(demo));
+  const indoor=preview.equipment.filter(x=>x.label.startsWith('Indoor'));
+  assert.equal(indoor.length,2);
+  assert.match(indoor[0].spec,/Office/);
+  assert.doesNotMatch(indoor[0].spec,/Kitchen/);
+  const saved=db.settings.pricing;
+  db.settings.pricing={...saved,lib:{_custom:[{match:indoor[0].name,div:'hvac',photo:'https://example.org/model.jpg',angle:'https://example.org/side.jpg'}]}};
+  const out=qbPub(demo,qbCalc(demo));
+  db.settings.pricing=saved;
+  const markup=proposalHTML(out,{});
+  assert.match(markup,/Selected brands/);
+  assert.match(markup,/data-step="tour"/);
+  assert.match(markup,/data-photo/);
+  assert.match(markup,/side.jpg/);
+  assert.equal(out.equipment[0].img,'https://example.org/model.jpg');
+  assert.equal(out.equipment[1].gallery.length,0);
+}
 assert.match(qbPub(heat,nowCredit).hero,/cover-hvac-v3/);
 assert.ok(seriesPhoto('Mitsubishi MSZ-GX12NL'));
 assert.equal(seriesPhoto('Midea MSZ-GX12NL'),'');

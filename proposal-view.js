@@ -388,7 +388,29 @@
   function html(p, o) {
     css(); p = p || {}; o = o || {};
     if (!document.getElementById('nxd-font')) { const l = document.createElement('link'); l.id = 'nxd-font'; l.rel = 'stylesheet'; l.href = 'https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&family=Source+Sans+3:wght@400;600;700&display=swap'; document.head.appendChild(l); }
-    if (!document.getElementById('nxd-css')) { const s = document.createElement('style'); s.id = 'nxd-css'; s.textContent = CSS3; document.head.appendChild(s); }
+    if (!document.getElementById('nxd-css')) { const s = document.createElement('style'); s.id = 'nxd-css'; s.textContent = CSS3 + `
+.nxd-brands{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin:16px 0 0;padding:12px 0;border-block:1px solid #e6ebef}
+.nxd-brands img,.nxd-model header img{width:auto;height:32px;max-width:108px;object-fit:contain}
+.nxd-model{display:grid;grid-template-columns:42% 1fr;gap:22px;align-items:center;border:1px solid #dfe6eb;padding:16px;margin:12px 0;border-radius:18px;break-inside:avoid;overflow-wrap:anywhere}
+.nxd-model header{display:flex;align-items:center;flex-wrap:wrap;gap:12px;color:var(--mut)}
+.nxd-model strong{display:block;font-size:20px;line-height:1.25;color:var(--dk);margin:10px 0}
+.nxd button[data-photo]{display:block;background:white;border:0;padding:0;cursor:zoom-in;width:100%;border-radius:10px;overflow:hidden}
+.nxd [data-photo] img{display:block;object-fit:contain;width:100%;height:170px}
+.nxd-extra{display:flex;gap:8px;margin-top:10px}
+.nxd-extra button[data-photo]{width:80px;border:1px solid #dee5ea}
+.nxd-extra [data-photo] img{height:54px}
+.nxd-nav{position:sticky;top:6px;align-self:center;background:var(--dk);color:white;display:flex;align-items:center;gap:8px;padding:6px;border-radius:15px;z-index:8;box-shadow:0 5px 18px #10233928;font:600 13px system-ui}
+.nxd-nav button{cursor:pointer;color:white;border:0;padding:10px;background:#ffffff20;border-radius:10px;font:inherit}
+.nxd-nav button:disabled{opacity:.4}
+.nxd-nav [hidden]{display:none}
+.nxd-light{border:none;border-radius:20px;padding:16px;max-width:90vw;background:white;color:#102339}
+.nxd-light::backdrop{background:#061529db}
+.nxd-light img{display:block;width:min(82vw,900px);height:70vh;object-fit:contain}
+.nxd-light button{float:right;padding:10px 16px;cursor:pointer}
+@media screen{.nxd.tour>.nxd-pg:not(.current){display:none}.nxd:fullscreen{display:block;overflow:auto;background:#edf1f6;padding:12px;max-width:none}.nxd:fullscreen>*{margin:0 auto 12px;max-width:860px}.nxd:fullscreen nav{width:fit-content}}
+@media(max-width:560px){.nxd-model{grid-template-columns:1fr;gap:10px}.nxd-nav{gap:4px}.nxd-nav button{padding:10px 7px}.nxd-brands{gap:10px}}
+@media print{.nxd-nav,.nxd-light{display:none!important}.nxd-model{grid-template-columns:36% 1fr;padding:10px}.nxd-model [data-photo] img{height:130px}.nxd-extra [data-photo] img{height:42px}.nxd-brands{margin:6px 0;padding:6px 0}.nxd-brands img{height:24px}}
+`; document.head.appendChild(s); }
     const co = o.company || {}, cu = o.customer || {}, th = p.theme || {}, b = p.brand || {}, C = p.co || {};
     const svcs = p.services || [], one = svcs.length === 1 ? svcs[0] : null;
     const ac = th.accent || b.color, dk = th.dark;
@@ -409,9 +431,15 @@
     const glance = one && (one.glance || []).length ? one.glance : [['Your project', svcs.map(s => s.short || s.title).join(' + ') || '—', `${svcs.length} service${svcs.length === 1 ? '' : 's'}`], ...(n(p.rebate) ? [['After incentives', m0(net), `est. ${m0(p.rebate)} in rebates`]] : [['Deposit', m0(p.deposit), 'to get started']]), ['Your price', m0(p.total), 'installed']];
     const tagline = one ? `Your custom ${(DIVL[one.div] || '').toLowerCase()} proposal${one.product && one.product.brand ? ' · ' + [one.product.brand, one.product.name].filter(Boolean).join(' ') : ''}` : `Your custom proposal · ${svcs.map(s => s.short || s.title).join(' · ')}`;
     const inside = ['why ' + coName, ...svcs.map(s => 'your ' + (s.noun || (s.short || '').toLowerCase())), ...svcs.filter(s => s.why).map(s => 'why ' + (s.product && s.product.brand || 'the brand')), 'your investment', 'your warranties', 'everything included', 'what happens next and the fine print'];
+    const brands = new Map();
+    for (const x of [...svcs.map(s=>s.product),...(p.equipment||[])]) {
+      if (x && safeUrl(x.logo) && !brands.has(x.logo)) brands.set(x.logo,x.brand || x.name);
+    }
+    const photo = (url,name) => safeUrl(url) ? `<button type="button" data-photo aria-label="Enlarge ${esc(name)}"><img alt="${esc(name)}" referrerpolicy="no-referrer" src="${esc(safeUrl(url))}"></button>` : '';
     pages.push(`<div class="nxd-pg nxd-cover"><div class="ph" style="${bg(p.hero)}"><div class="nxd-hd">${logo}<span class="nxd-mono">${esc(kind)}</span></div></div><div class="bd">
       <div class="nxd-bar"></div><div class="nxd-mono nxd-kick">${esc(one ? (one.coverKick || one.title) : 'Home upgrade')} · Proposal ${esc(ref)}</div>
       <h1>${esc(cu.name || 'Your proposal')}</h1><div class="addr">${esc(addr)}</div><div class="tag">${esc(tagline)}</div>
+      ${brands.size ? `<div class="nxd-brands"><span class="nxd-mono">Selected brands</span>${[...brands].map(([url,name])=>`<img alt="${esc(name)}" referrerpolicy="no-referrer" src="${esc(safeUrl(url))}">`).join('')}</div>` : ''}
       <div class="nxd-sum">${glance.slice(0, 3).map(([l, v, s]) => `<div><div class="nxd-mono">${esc(l)}</div><b>${esc(v)}</b><small>${esc(s || '')}</small></div>`).join('')}</div>
       <div class="nxd-meta"><div><div class="nxd-mono">Prepared by</div><b>${esc(repName)}</b><br>${esc(coName)}${rep.email || co.email ? `<br>${esc(rep.email || co.email)}` : ''}${rep.phone || co.phone ? `<br>${esc(rep.phone || co.phone)}` : ''}</div><div><div class="nxd-mono">Date</div><b>${fD(o.date) || '—'}</b></div><div><div class="nxd-mono">Valid until</div><b>${fD(o.validUntil) || '—'}</b></div></div>
       <div class="nxd-inside">Inside: ${esc(inside.join(', '))}. Questions? Reply to your proposal email or contact ${esc(repName)} directly.</div></div></div>`);
@@ -429,11 +457,22 @@
       const pr = s.product || {}, eq = eqAll.filter(x => x.div === s.div && x.name);
       pages.push(`<div class="nxd-pg">${H1('Your ' + (s.noun || (s.short || '').toLowerCase()), s.pageTitle || s.title, addr)}
         ${pr.name ? `<div class="nxd-prod"><div class="lg">${safeUrl(pr.logo) ? `<img src="${safeUrl(pr.logo)}" alt="${esc(pr.brand || '')}">` : ''}<div><div class="nxd-mono">${esc(pr.kind || '')}</div>${safeUrl(pr.logo) ? '' : `<div>${esc(pr.brand || '')}</div>`}</div></div><div><h4>${esc([pr.brand, pr.name].filter(Boolean).join(' '))}</h4>${pr.desc ? `<p>${esc(pr.desc)}</p>` : ''}</div></div>` : `<p>${esc(s.headline || '')}</p>`}
-        ${safeUrl(pr.photo) && safeUrl(pr.photo) !== safeUrl(p.hero) ? `<div class="nxd-prodph"><img src="${safeUrl(pr.photo)}" alt="${esc(pr.name || '')}"></div>` : ''}
+        ${safeUrl(pr.photo) && safeUrl(pr.photo) !== safeUrl(p.hero) ? `<div class="nxd-prodph">${photo(pr.photo,pr.name)}</div>` : ''}
+        ${pr.gallery?.length ? `<div class="nxd-extra">${pr.gallery.map(u=>photo(u,pr.name)).join('')}</div>` : ''}
         ${(s.stats || []).length ? `<div class="nxd-tiles ${s.stats.length === 4 ? 'nxd-4' : 'nxd-3'}">${s.stats.slice(0, 6).map(tile).join('')}</div>` : (s.specs || []).length ? `<div class="nxd-tiles nxd-3">${s.specs.map(([l, v]) => tile([l, v])).join('')}</div>` : ''}
-        ${eq.length ? `<h3>Your equipment</h3>${eq.some(x=>x.img) ? '<small>Series photos for reference. Actual configuration may vary.</small>' : ''}<div class="nxd-eq">${eq.map(x => `<div><div class="im" style="${safeUrl(x.img)?bg(x.img):'display:none'}">${safeUrl(x.logo) ? `<span class="lg"><img src="${safeUrl(x.logo)}" alt=""></span>` : ''}</div><div class="b"><div class="nxd-mono">${esc(x.label || '')}</div><strong>${esc(x.name)}</strong>${x.spec ? `<span style="color:var(--mut)">${esc(x.spec)}</span>` : ''}</div></div>`).join('')}</div>` : ''}
         ${(s.layers || []).length ? `<h3>${esc(s.layersTitle || 'How it’s built')}</h3><div class="nxd-layers">${s.layers.map(([t, d], i) => `<div><span class="nxd-mono n">${String(i + 1).padStart(2, '0')}</span><b>${esc(t)}</b><span>${esc(d)}</span></div>`).join('')}</div>${s.layersNote ? `<div class="nxd-note">${esc(s.layersNote)}</div>` : ''}` : ''}
         ${s.savings ? `<div class="nxd-save">${s.savings.map(([l, v]) => `<div><div class="nxd-mono">${esc(l)}</div><b>${esc(v)}</b></div>`).join('')}</div>` : ''}</div>`);
+      for (let offset=0;offset<eq.length;offset+=3) {
+        const group=eq.slice(offset,offset+3);
+        pages.push(`<div class="nxd-pg">${H1(s.short || s.title,'Your equipment',addr)}
+          ${group.map(x=>`<article class="nxd-model">
+            <div>${photo(x.img,x.name) || `<span class="nxd-mono">${esc(x.label)}</span>`}</div>
+            <div><header>${safeUrl(x.logo)?`<img src="${esc(safeUrl(x.logo))}" referrerpolicy="no-referrer" alt="">`:''}<span class="nxd-mono">${esc(x.label)}</span></header>
+            <strong>${esc(x.name)}</strong>${esc(x.spec||'')}
+            ${x.gallery?.length?`<div class="nxd-extra">${x.gallery.map(u=>photo(u,x.name)).join('')}</div>`:''}</div>
+          </article>`).join('')}
+          ${group.some(x=>x.img||x.gallery?.length)?'<small>Series photos for reference. Actual configuration may vary.</small>':''}</div>`);
+      }
       const w = s.why;
       if (w && (w.head || (w.tiles || []).length)) pages.push(`<div class="nxd-pg">${H1('Why ' + (pr.brand || w.brand || ''), w.title || ('Why ' + (pr.name || pr.brand || '')), w.sub)}
         ${w.head ? `<div class="nxd-dark"><div>${w.kicker ? `<div class="nxd-mono">${esc(w.kicker)}</div>` : ''}<h4>${esc(w.head)}</h4>${w.body ? `<p>${esc(w.body)}</p>` : ''}${(w.bullets || []).length ? `<ul>${w.bullets.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>${safeUrl(pr.logo) ? `<img src="${safeUrl(pr.logo)}" alt="">` : ''}</div>` : ''}
@@ -479,9 +518,64 @@
       <div class="nxd-cta"><div><h4>Ready to move forward?</h4><p>Review and e-sign your agreement online${n(p.deposit) ? '; your deposit holds your install date and pricing' : ''}. Questions? Contact ${esc(repName)}.</p></div>${o.validUntil ? `<div><div class="nxd-mono">Price held until</div><b>${fD(o.validUntil)}</b></div>` : ''}</div>
       <div class="nxd-fine">${(p.fine || []).map(esc).join(' ')}${co.terms ? ' ' + esc(co.terms) : ''}</div></div>`);
     const N = pages.length;
-    return `<div class="nxd" style="${style}">${pages.map((pg, i) => i ? pg.replace('<div class="nxd-pg">', `<div class="nxd-pg"><div class="nxd-hd">${logo}<span class="nxd-mono">${esc(kind)}${ref ? ' · ' + esc(ref) : ''}</span></div>`).replace(/<\/div>$/, `<div class="nxd-ft nxd-mono"><span>Ref ${esc(ref)} · ${esc(coName)}</span><span>${String(i + 1).padStart(2, '0')} / ${String(N).padStart(2, '0')}</span></div></div>`) : pg.replace(/<\/div><\/div>$/, `<div class="nxd-ft nxd-mono"><span>Ref ${esc(ref)} · ${esc(coName)}</span><span>01 / ${String(N).padStart(2, '0')}</span></div></div></div>`)).join('')}</div>`;
+    return `<div class="nxd" style="${style}"><nav class="nxd-nav" aria-label="Presentation"><button type="button" data-step="tour">Present</button><button type="button" hidden data-step="-1" aria-label="Previous page">←</button><span hidden aria-live="polite"></span><button type="button" hidden data-step="1" aria-label="Next page">→</button><button type="button" data-step="full">Full screen</button></nav>${pages.map((pg, i) => i ? pg.replace('<div class="nxd-pg">', `<div class="nxd-pg"><div class="nxd-hd">${logo}<span class="nxd-mono">${esc(kind)}${ref ? ' · ' + esc(ref) : ''}</span></div>`).replace(/<\/div>$/, `<div class="nxd-ft nxd-mono"><span>Ref ${esc(ref)} · ${esc(coName)}</span><span>${String(i + 1).padStart(2, '0')} / ${String(N).padStart(2, '0')}</span></div></div>`) : pg.replace(/<\/div><\/div>$/, `<div class="nxd-ft nxd-mono"><span>Ref ${esc(ref)} · ${esc(coName)}</span><span>01 / ${String(N).padStart(2, '0')}</span></div></div></div>`)).join('')}</div>`;
   }
   const s1noun = s => s ? (s.noun || (s.short || '').toLowerCase()) : 'project';
 
+  function advance(root,delta) {
+    const pages=[...root.querySelectorAll(':scope > .nxd-pg')];
+    const i=Math.max(0,Math.min(pages.length-1,pages.findIndex(p=>p.classList.contains('current'))+delta));
+    pages.forEach((p,j)=>p.classList.toggle('current',j===i));
+    const nav=root.querySelector('.nxd-nav');
+    nav.querySelector('span').textContent=`${i+1} / ${pages.length}`;
+    nav.querySelector('[data-step="-1"]').disabled=i===0;
+    nav.querySelector('[data-step="1"]').disabled=i===pages.length-1;
+    root.scrollTop=0;
+    root.scrollIntoView({block:'start'});
+  }
+  document.addEventListener?.('click',event=>{
+    const button=event.target.closest('.nxd [data-step],.nxd [data-photo]');
+    if(!button)return;
+    const root=button.closest('.nxd'), action=button.dataset.step;
+    if(!action){
+      const modal=document.createElement('dialog');
+      modal.className='nxd-light';
+      modal.innerHTML='<form method="dialog"><button>Close ×</button></form>';
+      modal.append(button.querySelector('img').cloneNode());
+      root.append(modal);
+      modal.onclose=()=>modal.remove();
+      modal.showModal();
+    } else if(action==='tour'){
+      const on=root.classList.toggle('tour');
+      button.textContent=on?'All pages':'Present';
+      button.parentElement.querySelectorAll('span,[data-step="-1"],[data-step="1"]').forEach(el=>el.hidden=!on);
+      if(on)advance(root,0);
+    } else if(action==='full'){
+      if(document.fullscreenElement)document.exitFullscreen();
+      else if(root.requestFullscreen)root.requestFullscreen().catch(()=>button.hidden=true);
+      else button.hidden=true;
+    } else advance(root,Number(action));
+  });
+  document.addEventListener?.('keydown',e=>{
+    const root=e.target.closest?.('.nxd.tour');
+    if(root && !root.querySelector('dialog[open]') && ['ArrowLeft','ArrowRight'].includes(e.key)){
+      e.preventDefault();advance(root,e.key==='ArrowLeft'?-1:1);
+    }
+  });
+  let start;
+  document.addEventListener?.('touchstart',e=>{
+    start=e.touches.length===1 && e.target.closest('.nxd.tour .nxd-pg')?e.touches[0]:null;
+  },{passive:true});
+  document.addEventListener?.('touchend',e=>{
+    if(!start)return;
+    const dx=e.changedTouches[0].clientX-start.clientX,dy=e.changedTouches[0].clientY-start.clientY;
+    start=null;
+    const root=e.target.closest('.nxd.tour');
+    if(root && Math.abs(dx)>Math.max(70,2*Math.abs(dy)))advance(root,dx<0?1:-1);
+  },{passive:true});
+  document.addEventListener?.('error',e=>{
+    if(e.target.matches?.('.nxd [data-photo] img'))e.target.parentElement.replaceWith(e.target.alt);
+    if(e.target.matches?.('.nxd-model header img'))e.target.remove();
+  },true);
   window.NexisProposal = { html, htmlV1, agreement, money: m0, money2: m2 };
 })();

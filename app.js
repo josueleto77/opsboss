@@ -7134,7 +7134,7 @@ function qbOption(q,c) {
   const preview = qbPub(q,c);
   const services = preview.services.map(({title,headline,lines,specs,warranty,savings}) =>
     ({title,headline,lines:lines.map(([name])=>name),specs,warranty:warranty||'',savings:(savings||[]).slice(0,2)}));
-  const option={ services, hero:preview.hero || '', photos:(preview.equipment||[]).filter(x=>/^https:\/\//i.test(x.img)).map(x=>[x.name,x.img]), total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit, credit:c.credit, rebateName:c.rebateName, finance:qbFinance(c) };
+  const option={ services, logos:[...new Set([...preview.services.map(s=>s.product?.logo),...preview.equipment.map(x=>x.logo)].filter(v=>/^https:\/\//i.test(v)))], hero:preview.hero || '', photos:(preview.equipment||[]).flatMap(x=>[x,...(x.gallery||[]).map(img=>({name:x.name,img}))]).filter(x=>/^https:\/\//i.test(x.img)).map(x=>[x.name,x.img]), total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit, credit:c.credit, rebateName:c.rebateName, finance:qbFinance(c) };
   qbInputs.set(option,JSON.parse(JSON.stringify(q)));
   return option;
 }
@@ -7163,6 +7163,7 @@ function qbBoard(options) {
       return `<article data-card="${i}">
       ${/^https?:\/\//i.test(o.hero)?`<img class="qo-cover" alt="" referrerpolicy="no-referrer" src="${esc(o.hero)}">`:''}
       <small>OPTION ${'ABC'[i]}</small>
+      <div>${(o.logos||[]).map(url=>`<img src="${esc(url)}" alt="" referrerpolicy="no-referrer" style="max-width:112px;height:36px;object-fit:contain;background:white;padding:5px;border-radius:6px;margin:6px 6px 0 0">`).join('')}</div>
       ${o.services.map(s=>`<h3>${esc(s.title)}</h3><p>${esc(s.headline)}</p>`).join('')}
       <div data-pane="0">
         <strong>${money2(o.net)}</strong> Estimated net
@@ -7674,6 +7675,9 @@ const phGet = (P,k) => {
   return phAbs(/^img\/proposal\/(?:eq-(?:panel|inverter|battery|indoor|outdoor)|solar-cover|hero-roofing|hvac-cover)\.jpg$/.test(url) ? PR_DEF.photos[k] : url);
 };
 const seriesPhotos = {
+  'Mitsubishi MXZ-3D30NLHZ': 'https://www.mitsubishicomfort.com/_next/image?q=90&url=https%3A%2F%2Fdw2p0k56b2hr9.cloudfront.net%2FME_MXZ_3_D30_NLHZ_U1_individual_ea89ba3eaa.png&w=384',
+  'Fujitsu ASUH09KPAS': 'https://skipthewarehouse.com/wp-content/uploads/2025/03/fujitsu-asuh09kpas-075-ton-r-32-ductless-mini-split-indoor-wall-mounted-unit.webp',
+  'Midea MO1HE-H24B-2A': 'https://cdn11.bigcommerce.com/s-p59otkdku4/images/stencil/500x500/products/179/621/Midea_MO1HE-H24B-2A_Extreme_AHU_Heat_Pump_-_2_Ton__60135.1758471631.png?c=1',
   'Fujitsu ASUH12KPAS': 'https://hirschcontent.com/images/Fujitsu_ASUH12KPAS.jpg',
   'Mitsubishi MSZ-FX12NL': 'https://www.acunitsforless.com/cdn/shop/files/mitsubishi-msz-fx12nl-muz-fx12nlhz-12000-btu-299-seer2-wall-mounted-hyper-heating-heat-pump-systemmitsubishiacunitsforless-9508376.png?v=1768335135&width=1214',
   'JA Solar JAM54D41 440': 'https://solarscouts.de/media/image/product/6142/lg/ja-solar-440w-jam54d41-bifazial-fullblack-n-type-glas-glas.png',
@@ -7708,8 +7712,9 @@ function phEquipment(q, c) {
       const b = q.hvac.brand, bk = `hvac.${b}.`;
       hero = hero || phGet(P, bk + 'hero') || phGet(P, 'hero.hvac');
       const byType = {};
-      s.rows.forEach(r => { (byType[r.type] = byType[r.type] || []).push(r); });
-      for (const [t, rs] of Object.entries(byType)) {
+      s.rows.forEach(r => { const key = r.type + '|' + r.unit.m; (byType[key] ||= []).push(r); });
+      for (const rs of Object.values(byType)) {
+        const t = rs[0].type;
         const models = [...new Set(rs.map(r => r.unit.m))];
         eq.push({ div: 'hvac', label: `Indoor · ${HV_TYPE[t] || t}${rs.length > 1 ? ` × ${rs.length}` : ''}`, name: `${b} ${models.join(' / ')}`, spec: rs.map(r => `${(r.unit.btu / 1000).toFixed(0)}K BTU${r.room ? ' · ' + r.room : ''}`).join(', '), img: phGet(P, bk + t) || (models.every(m=>seriesPhoto(b+' '+m)===seriesPhoto(b+' '+models[0])) ? seriesPhoto(b+' '+models[0]) : '') });
       }
@@ -7812,7 +7817,7 @@ const LIB_DEF = [
       tiles: [['Cold climate', 'Winter heating', 'Cold-climate outdoor units are designed for New England winters.'], ['Room by room', 'Zoned comfort', 'Each indoor unit has its own controls and setpoint.']],
       foot: 'Performance varies by model, installation and conditions. Source: fujitsugeneral.com. See Fujitsu General’s limited warranty for coverage and registration requirements.' } },
 ];
-const BRAND_LOGOS = [[/Enphase/i, 'img/proposal/logo-enphase.png'], [/Mitsubishi/i, 'img/proposal/logo-mitsubishi.png'], [/Midea/i, 'img/proposal/logo-midea.png'], [/Fujitsu/i, 'img/proposal/logo-fujitsu.png'], [/GAF|Timberline/i, 'img/proposal/logo-gaf.png']];
+const BRAND_LOGOS = [[/JA Solar/i, 'https://images.seeklogo.com/logo-png/37/1/ja-solar-logo-png_seeklogo-371198.png'], [/Quilt/i, 'https://cdn.prod.website-files.com/6703e8bdc6de90af81588659/68082c7beddfab3ab44fe125_Quilt.png'], [/Enphase/i, 'img/proposal/logo-enphase.png'], [/Mitsubishi/i, 'img/proposal/logo-mitsubishi.png'], [/Midea/i, 'img/proposal/logo-midea.png'], [/Fujitsu/i, 'img/proposal/logo-fujitsu.png'], [/GAF|Timberline/i, 'img/proposal/logo-gaf.png']];
 const brandLogo = name => { const t = String(name || ''); const L = libAll().find(x => x.logo && x.match && t.toLowerCase().includes(String(x.match).toLowerCase())); if (L) return phAbs(L.logo); const m = BRAND_LOGOS.find(([re]) => re.test(t)); return m ? phAbs(m[1]) : ''; };
 const ROOF_LAYERS = m => [['Tear-off', 'Old shingles and underlayment removed to the deck and hauled away'], ['Deck check', 'Deck inspected; any rotted wood replaced at your agreement’s unit prices'], ['Leak barrier', 'Ice & water barrier along the eaves and in the valleys'], ['Underlayment', 'Synthetic roof deck protection over the rest of the roof'], ['Starter strip', 'Starter shingles at the eaves and rakes for a sealed first course'], ['Shingles', `${m}, nailed to the manufacturer’s instructions`], ['Ridge & flashing', 'Ridge cap shingles, new drip edge, step and headwall flashing']];
 const INCL = {
@@ -7826,7 +7831,7 @@ const lines2 = t => String(t || '').split('\n').map(l => l.split('|').map(x => x
 const brandTheme = () => ({ ...THEME_DEF, ...((db.settings.pricing || {}).theme || {}) });
 const coProfile = () => ({ ...CO_DEF, ...((db.settings.pricing || {}).profile || {}) });
 const libAll = () => { const o = (db.settings.pricing || {}).lib || {}, custom = Array.isArray(o._custom) ? o._custom : []; return [...LIB_DEF.map(x => ({ ...x, ...(o[x.key] || {}) })), ...custom]; };
-const libFind = (div, text) => { const t = String(text || '').toLowerCase(); return libAll().find(x => x.match && (!x.div || x.div === div) && t.includes(String(x.match).toLowerCase())) || null; };
+const libFind = (div, text) => { const t = String(text || '').toLowerCase(); return libAll().reverse().sort((a,b)=>String(b.match||"").length-String(a.match||"").length).find(x => x.match && (!x.div || x.div === div) && t.includes(String(x.match).toLowerCase())) || null; };
 const fillCo = (v, co) => typeof v === 'string' ? v.replace(/\{company\}/g, co) : Array.isArray(v) ? v.map(x => fillCo(x, co)) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fillCo(x, co)])) : v;
 function propV2(q, c, pub) {
   const P = c.P, coName = db.settings.company || 'Our company', C = coProfile(), T = brandTheme();
@@ -7834,7 +7839,7 @@ function propV2(q, c, pub) {
   pub.co = fillCo({ headline: C.headline, place: C.place, intro: C.intro, stats: lines2(C.stats), creds: C.creds, lic: C.lic, photo: phAbs(C.photo), photoCap: C.photoCap, reviews: lines2(C.reviews) }, coName);
   const rn = repName(); pub.rep = { name: rn, email: cloud.on && cloud.user ? cloud.user.email : '', phone: ((db.techs.find(t => t.id === cloud.techId) || {}).phone) || '' };
   const work = d => { const y = { roofing: C.workRoofing, solar: C.workSolar, hvac: C.workHvac }[d]; return { years: y || '', title: 'If our installation fails, we fix it', body: y ? `Every ${d === 'roofing' ? 'roof' : d === 'solar' ? 'system' : 'system'} we install is backed by a ${y}-year workmanship warranty from the date of completion. It covers defects in the installation, on top of the manufacturer’s warranty on the materials.` : 'Your installation is backed by our workmanship warranty, as set out in your agreement, on top of the manufacturer’s warranty on the materials.', bullets: [...(y ? [`${y} years from completion`] : []), 'Covers installation defects', 'One local team to call, no runaround', 'Manufacturer claims coordinated by ' + coName], fine: 'Workmanship warranty terms are set out in your agreement. It doesn’t cover damage from storms, hail, falling objects, foot traffic, alterations by others or lack of maintenance. Manufacturer warranties cover manufacturing defects and are governed by the manufacturer’s written warranty.' }; };
-  const prodOf = (L, fb) => L ? { brand: L.brand, name: L.name, kind: L.kind, logo: phAbs(L.logo), photo: phAbs(L.photo), desc: L.desc } : fb;
+  const prodOf = (L, fb) => L ? { brand: L.brand, name: L.name, kind: L.kind, logo: phAbs(L.logo), photo: phAbs(L.photo), gallery: [L.angle,L.installed].filter(Boolean).map(v=>phAbs(v)), desc: L.desc } : fb;
   let hero = '';
   for (const s of pub.services) {
     const sv = c.sv.find(x => x.div === s.div) || {};
@@ -7885,7 +7890,17 @@ function propV2(q, c, pub) {
   else if (pub.services[0].div === 'roofing') pub.hero = hero;
   { const d0 = pub.services[0] && pub.services[0].div, k = d0 === 'solar' ? 'photoSolar' : d0 === 'hvac' ? 'photoHvac' : '';
     if (k && phAbs(C[k])) { pub.co.photo = phAbs(C[k]); pub.co.photoCap = fillCo(C[k + 'Cap'] || '', coName); } }
-  pub.equipment = (pub.equipment || []).filter(x => x.div !== 'roofing').map(x => ({ ...x, logo: x.logo || brandLogo(x.name) }));
+  for (const s of pub.services) {
+    if (s.product && !s.product.logo) s.product.logo = brandLogo([s.product.brand,s.product.name].join(' '));
+  }
+  pub.equipment = (pub.equipment || []).filter(x => x.div !== 'roofing').map(x => {
+    const item = libFind(x.div, x.name) || {};
+    const specific = item.match && (x.div !== 'hvac' || item.match.toLowerCase() !== q.hvac.brand.toLowerCase());
+    const custom = (db.settings.pricing?.lib || {})[item.key];
+    const img = (specific && phAbs(custom?.photo || (!item.key ? item.photo : ''))) || x.img || (specific && phAbs(item.photo)) || '';
+    const gallery = specific ? [...new Set([item.angle,item.installed].filter(Boolean).map(v=>phAbs(v)).filter(v=>v && v!==img))] : [];
+    return { ...x, img, gallery, logo: phAbs(item.logo) || x.logo || brandLogo(x.name) };
+  });
   pub.steps = pub.services.length === 1 ? STEPS2[pub.services[0].div] : [['Sign & schedule', 'E-sign your agreement; your deposit holds your dates and price.'], ['Site visit', 'We confirm measurements and placement for every part of the project.'], ['Permits & materials', 'We pull permits and order your materials.'], ['Install', 'One team installs each part of your project in the right order.'], ['Walkthrough', 'Final walkthrough, warranty documents and turn-on.']];
   pub.payNote = pub.deposit ? 'Pay the deposit by card or ACH when you sign; the balance is due when the job is complete. Financing is subject to credit approval.' : '';
   return pub;
@@ -7908,7 +7923,7 @@ qbPricing = () => { const T = brandTheme(), C = coProfile(), L = libAll();
     ${pf('profile.workRoofing', 'Workmanship warranty — roofing (years)', C.workRoofing)}${pf('profile.workSolar', 'Workmanship warranty — solar (years)', C.workSolar)}${pf('profile.workHvac', 'Workmanship warranty — HVAC (years)', C.workHvac)}</div></div></div>
   <div class="card mb"><div class="card-h"><h3>Product library</h3></div><div class="card-b"><p class="small muted" style="margin-top:0">Real product photos and brand logos for the materials you sell. A product is used when its “match” text appears in the roofing material, panel/inverter model or HVAC brand. Upload official photos from each manufacturer’s dealer marketing kit.</p>
     ${L.map((x, i) => { const base = x.custom ? `lib._custom.${i - LIB_DEF.length}` : `lib.${x.key}`; return `<details class="mt"><summary class="b">${esc([x.brand, x.name].filter(Boolean).join(' ') || x.match)} <span class="small muted">· ${esc(DIV[x.div] ? DIV[x.div].name : 'Any')} · matches “${esc(x.match)}”</span></summary><div class="qb-grid mt">
-      ${pf(base + '.match', 'Match text', x.match)}${pf(base + '.brand', 'Brand', x.brand)}${pf(base + '.name', 'Product name', x.name)}${pf(base + '.kind', 'Type label', x.kind)}${pf(base + '.desc', 'Description', x.desc, 'area')}${imgField(base + '.logo', 'Brand logo', x.logo)}${imgField(base + '.photo', 'Product photo (shown large)', x.photo)}</div></details>`; }).join('')}
+      ${pf(base + '.match', 'Match text', x.match)}${pf(base + '.brand', 'Brand', x.brand)}${pf(base + '.name', 'Product name', x.name)}${pf(base + '.kind', 'Type label', x.kind)}${pf(base + '.desc', 'Description', x.desc, 'area')}${imgField(base + '.logo', 'Brand logo', x.logo)}${imgField(base + '.photo', 'Product photo (shown large)', x.photo)}${imgField(base + '.angle', 'Second view', x.angle)}${imgField(base + '.installed', 'Installed example', x.installed)}</div></details>`; }).join('')}
     <div class="row mt"><button class="btn sm" data-act="libAdd" data-d="hvac">＋ HVAC brand</button><button class="btn sm" data-act="libAdd" data-d="roofing">＋ Roofing material</button><button class="btn sm" data-act="libAdd" data-d="solar">＋ Solar product</button></div></div></div>` + _qbPricingV2(); };
 Object.assign(INPUT, { propSet: el => { const p = el.dataset.p; if (/^lib\._custom\./.test(p)) { const s = prStore(); s.lib = s.lib || {}; s.lib._custom = s.lib._custom || []; const [, , i, f] = p.split('.'); s.lib._custom[+i] = { ...s.lib._custom[+i], [f]: el.value }; } else prSetPath(p, el.value); runLog('settings', `Proposal ${p} updated (${me()})`); save(); toast('Saved'); if (el.tagName !== 'TEXTAREA' && /logo|photo/.test(p)) render(); } });
 Object.assign(ACT, {
