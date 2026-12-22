@@ -1582,3 +1582,24 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
  .sch-bar .seg{display:flex;width:100%;overflow:auto}
  .sch-bar .seg button{min-height:44px;flex:1}
 }
+
+.qo-board{color-scheme:light;--text:#18334a;--panel:#fff;--border:#dce5ef;--brand:#126658;padding:clamp(14px,3vw,44px);overscroll-behavior:contain}
+.qo-board :is(h2,h3,h4){margin:12px 0 6px;color:#18334a}
+.qo-board .btn,.qo-switch button,.qo-pin,.qb-compare button{min-height:46px}
+.qo-switch{display:flex;gap:6px;background:#e2eaf1;padding:5px;border-radius:14px;margin-bottom:20px;width:fit-content;max-width:100%;overflow:auto}
+.qo-switch button{font:inherit;font-weight:600;color:#395268;border:0;background:none;padding:0 clamp(8px,2vw,22px);border-radius:10px;cursor:pointer}
+.qo-switch [aria-pressed=true]{background:white;color:#126658;box-shadow:0 2px 5px #17334a14}
+.qo-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr))}
+.qo-grid article{display:flex;flex-direction:column;min-width:0}
+.qo-grid article:has([data-prefer][aria-pressed=true]){border-color:#126658;box-shadow:0 0 0 2px #126658}
+.qo-grid [data-pane]{padding-bottom:18px}
+.qo-grid [data-prefer]{margin-top:auto;justify-content:center;border-color:#126658;color:#126658;background:white}
+.qo-grid [data-prefer][aria-pressed=true],.qo-board [data-apply]{background:#126658;color:white}
+.qo-line{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;padding:10px 0;border-bottom:1px solid #e5ebef;font-size:14px;font-variant-numeric:tabular-nums}
+.qo-loan{margin-top:15px;padding:12px;background:#edf7f4;border-radius:12px;font-size:13px;line-height:1.6}
+.qo-loan b{font-size:19px;color:#115949}
+.qo-board footer{position:sticky;bottom:0;background:#fff;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;border:1px solid #dce5ef;border-radius:14px;padding:12px 16px;box-shadow:0 -4px 20px #17334a0b}
+.qo-grid ul{padding-left:18px;line-height:1.6}
+.qo-board .qo-diff{font-size:13px;color:#126658;font-weight:600}
+.qb-compare .btn,.qo-pin{width:100%;justify-content:center;margin-bottom:6px}
+@media(max-width:680px){.qo-grid{grid-template-columns:1fr}.qo-switch{font-size:13px;gap:1px}.qo-board footer{font-size:13px}.qo-board header h2{font-size:21px}}
