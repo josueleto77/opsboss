@@ -305,6 +305,30 @@ policyTest.options[0].items[0].price=900;
 assert.match(marginState(policyTest).reasons.join(),/margin below 20/);
 assert.equal(serviceMargins([{div:'hvac',price:500,cost:360}],900,1000,{hvac:20})[0].below,false);
 assert.equal(canApproveMargin(policyTest),false);
+cloud.on=true; cloud.role='sales'; cloud.techId='rep';
+const scoreRows=[
+ {id:'won1',salesRepId:'rep',status:'approved',approvedAt:new Date(2026,11,31,23,55).toISOString(),selected:1,options:[{items:[]},{items:[{price:225,qty:2}]}],proposal:{internal:{cost:300,comm:20}}},
+ {id:'lost1',salesRepId:'rep',status:'declined',declinedAt:'2026-12-01'},
+ {id:'lost2',salesRepId:'rep',status:'declined'},
+ {id:'next',salesRepId:'rep',status:'declined',declinedAt:'2027-01-01'},
+ {id:'pending',number:'P1',salesRepId:'rep',status:'sent',sentAt:'2026-11-30',validUntil:'2026-12-01'},
+ {id:'other',salesRepId:'rep2',status:'approved',approvedAt:'2026-12-02',options:[{items:[{price:550,qty:1}]}]}
+];
+const myMonth=salesMonth(scoreRows,'2026-12',false,'2026-12-22');
+assert.equal(myMonth.ranking.length,1);
+assert.equal(myMonth.ranking[0].value,450);
+assert.equal(myMonth.ranking[0].profit,150);
+assert.equal(myMonth.ranking[0].commission,20);
+assert.equal(myMonth.ranking[0].lost,1);
+assert.equal(myMonth.undated,1);
+assert.equal(myMonth.pending[0].expired,true);
+const teamMonth=salesMonth(scoreRows,'2026-12',true);
+assert.equal(teamMonth.ranking[0].value,550);
+assert.equal(teamMonth.ranking[0].missingCost,1);
+assert.doesNotMatch(salesPanel(scoreRows),/gross profit|Set monthly target/);
+cloud.role='owner';
+assert.match(salesPanel(scoreRows),/Set monthly target/);
+assert.match(ROUTES.estimates(),/Team sales/);
 console.log('OK');
 `;
 vm.runInNewContext(src.slice(0,src.lastIndexOf('boot();'))+check+'})();',ctx,{timeout:5000});
