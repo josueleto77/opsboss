@@ -6879,8 +6879,8 @@ function qbSelect(q,options,index) {
   return true;
 }
 function qbOption(q,c) {
-  const services = qbPub(q,c).services.map(({title,headline,lines,specs}) =>
-    ({title,headline,lines:lines.map(([name])=>name),specs}));
+  const services = qbPub(q,c).services.map(({title,headline,lines,specs,warranty,savings}) =>
+    ({title,headline,lines:lines.map(([name])=>name),specs,warranty:warranty||'',savings:(savings||[]).slice(0,2)}));
   const option={ services, total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit, finance:qbFinance(c.total) };
   qbInputs.set(option,JSON.parse(JSON.stringify(q)));
   return option;
@@ -6893,28 +6893,66 @@ function qbChoices(q,c) {
   return options;
 }
 function qbBoard(options) {
-  const row = (name,value) => `<div class="qb-l"><span>${name}</span><b>${money2(value)}</b></div>`;
-  return `<header><h2>Compare your options</h2><form method="dialog"><button class="btn">Close</button></form></header>
-    <div class="qo-grid">${options.map((o,i)=>`<article>
+  const row=(label,v)=>`<div class="qo-line"><span>${esc(label)}</span><b>${esc(String(v))}</b></div>`;
+  return `<header><h2 id="qoTitle">Compare your options</h2><button class="btn" type="button" data-exit>Close</button></header>
+    <div class="qo-switch" role="group" aria-label="Compare by">${['Pricing','Equipment','Warranties'].map((name,i)=>`<button type="button" data-section="${i}" aria-pressed="${!i}">${name}</button>`).join('')}</div>
+    <div class="qo-grid">${options.map((o,i)=>{
+      const diff=Math.round((o.net-options[0].net)*100)/100;
+      return `<article>
       <small>OPTION ${'ABC'[i]}</small>
       ${o.services.map(s=>`<h3>${esc(s.title)}</h3><p>${esc(s.headline)}</p>`).join('')}
-      <strong>${money2(o.net)}</strong> Estimated net
-      ${o.discount ? row('Discount included',o.discount) : ''}
-      ${row('Contract total',o.total)}${row('Estimated rebates',o.rebate)}
-      ${o.deposit ? row('Deposit toward total',o.deposit) : ''}
-      ${o.finance ? `<p><b>${money2(o.finance.amount)}/mo</b> estimated on full contract · ${o.finance.rate}% APR · ${o.finance.months} months · subject to approval</p>` : ''}
-      <button type="button" class="btn primary" data-prefer="${i}">Choose ${'ABC'[i]} for review</button>
-      <details><summary>Equipment & scope</summary>${o.services.map(s=>`<h4>${esc(s.title)}</h4>${s.specs.map(pair=>`<p>${esc(pair.join(' · '))}</p>`).join('')}${s.lines.map(name=>`<p>${esc(name)}</p>`).join('')}`).join('')}</details>
-    </article>`).join('')}</div><p>Choosing an option updates the draft only. No signature or order is placed. Rebates depend on eligibility. Estimated net is the contract total less estimated rebates.</p>`;
+      <div data-pane="0">
+        <strong>${money2(o.net)}</strong> Estimated net
+        <p class="qo-diff">${!i?'Comparison baseline':diff===0?'Same net as A':money2(Math.abs(diff))+(diff>0?' more':' less')+' than A'}</p>
+        ${o.discount ? row('Discount included',money2(o.discount)) : ''}
+        ${row('Contract total',money2(o.total))}${row('Estimated rebates',money2(o.rebate))}
+        ${o.deposit ? row('Deposit toward total',money2(o.deposit)) : ''}
+        ${o.finance ? `<div class="qo-loan"><b>${money2(o.finance.amount)}/mo</b><br>${o.finance.rate}% APR · ${o.finance.months} months<br>Estimate on the full contract, subject to approval.</div>` : ''}
+        ${o.services.filter(s=>s.savings.length).map(s=>`<h4>Solar savings estimates</h4>${s.savings.map(pair=>row(...pair)).join('')}`).join('')}
+      </div>
+      <div data-pane="1" hidden>${o.services.map(s=>`<h4>${esc(s.title)}</h4>${s.specs.map(pair=>row(...pair)).join('')}<ul>${s.lines.map(name=>`<li>${esc(name)}</li>`).join('')}</ul>`).join('')}</div>
+      <div data-pane="2" hidden>${o.services.map(s=>`<h4>${esc(s.title)}</h4><p>${esc(s.warranty || 'Ask your representative for coverage details.')}</p>`).join('')}<p>Confirm coverage and registration requirements in the final agreement.</p></div>
+      <button type="button" class="btn" aria-pressed="false" data-prefer="${i}">Select option ${'ABC'[i]}</button>
+    </article>`;
+    }).join('')}</div>
+    <p>Estimated net equals the contract total less eligible rebates. Discounts are already included. Savings are estimates. Selecting an option does not sign an agreement or place an order.</p>
+    <footer><span role="status" id="qoChoice">Select an option to review.</span><button type="button" class="btn primary" data-apply disabled>Return to editor</button></footer>`;
+}
+function qbBoardControls(dialog,draft,options) {
+  let selected=-1;
+  dialog.querySelector('[data-exit]').onclick=()=>dialog.close();
+  const apply=dialog.querySelector('[data-apply]'), status=dialog.querySelector('#qoChoice');
+  const switches=dialog.querySelectorAll('[data-section]'), buttons=dialog.querySelectorAll('[data-prefer]');
+  switches.forEach(b=>b.onclick=()=>{
+    switches.forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
+    dialog.querySelectorAll('[data-pane]').forEach(x=>x.hidden=x.dataset.pane!==b.dataset.section);
+  });
+  buttons.forEach((b,i)=>b.onclick=()=>{
+    selected=i;
+    buttons.forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
+    status.textContent='Option '+'ABC'[i]+' · '+money2(options[i].net)+' estimated net';
+    apply.disabled=false;
+    apply.textContent='Use '+'ABC'[i]+' in editor';
+  });
+  apply.onclick=()=>{
+    if (selected<0) return;
+    if (draft!==QB || !qbSelect(draft,options,selected)) {
+      status.textContent='Pricing or customer changed. Close and review the options again.';
+      return;
+    }
+    dialog.close();
+    render();
+    toast('Draft updated. Review and save to keep this selection.');
+  };
 }
 function qbCompare(q, c) {
   const base = qbComparisons.get(q);
-  if (!base || base.customer !== q.customerId) return '<button class="linkbtn" data-act="qbPin">Compare with another configuration</button>';
+  if (!base || base.customer !== q.customerId) return '<button class="btn qo-pin" data-act="qbPin">Keep A and compare options</button>';
   const delta = Math.round((c.net - base.net) * 100) / 100;
-  return `<div class="qb-compare"><strong>Comparison baseline</strong><div>${esc(base.label)}</div>
+  return `<div class="qb-compare"><strong>Compare configurations</strong><div>${esc(base.label)}</div>
     <div class="qb-l">Original net <b>${money2(base.net)}</b></div>
     <div class="qb-l">Change in net <b>${delta > 0 ? '+' : ''}${money2(delta)}</b></div>
-    <p>Alternatives stay in the editor when saved. Only the active draft goes to the customer. Prices refresh on reopening.</p>
+    <p>Save to keep alternatives. Only the active option is shared. Prices refresh on reopening.</p>
     ${base.options?.length === 1 ? '<button class="btn" data-act="qbPin">Keep B and edit C</button>' : ''}
     <button class="btn primary" data-act="qbShowOptions">Present options</button>
     <button class="linkbtn" data-act="qbClear">End comparison</button></div>`;
@@ -7098,13 +7136,8 @@ Object.assign(ACT, {
     const dialog = document.createElement('dialog');
     dialog.className = 'qo-board';
     dialog.innerHTML = qbBoard(options);
-    const draft=QB;
-    dialog.querySelectorAll('[data-prefer]').forEach(button=>button.onclick=()=>{
-      const success = draft===QB && qbSelect(draft,options,Number(button.dataset.prefer));
-      dialog.close();
-      if (success) render();
-      toast(success ? 'Draft updated. Review and save to keep this selection.' : 'Pricing or customer changed. Review the options again.');
-    });
+    dialog.setAttribute('aria-labelledby','qoTitle');
+    qbBoardControls(dialog,QB,options);
     dialog.addEventListener('close',()=>dialog.remove(),{once:true});
     document.body.appendChild(dialog);
     dialog.showModal();
