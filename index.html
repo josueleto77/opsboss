@@ -17,7 +17,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=20261221-visits">
+<link rel="stylesheet" href="styles.css?v=20261222-navigation">
 </head>
 <body>
 <div id="app">
@@ -31,11 +31,13 @@
       <div class="dropdown" id="newMenu" role="menu">
         <button data-new="customer" role="menuitem"><span data-ico="users"></span>Customer</button>
         <button data-new="lead" role="menuitem"><span data-ico="userPlus"></span>Deal</button>
-        <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Estimate</button>
+        <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Proposal</button>
         <button data-new="job" role="menuitem"><span data-ico="briefcase"></span>Job</button>
         <button data-new="invoice" role="menuitem"><span data-ico="receipt"></span>Invoice</button>
       </div>
     </div>
+    <input id="navSearch" type="search" placeholder="Find a page" aria-label="Find a page" aria-controls="navMatches" autocomplete="off">
+    <nav id="navMatches" aria-label="Matching pages" hidden></nav>
     <nav id="nav"></nav>
     <div class="sidebar-foot">
       <button class="btn primary sm full" id="installBtn" hidden style="margin-bottom:8px">Install app</button>
@@ -64,7 +66,7 @@
 <div class="dropdown fab-menu" id="fabMenu" role="menu">
   <button data-new="customer" role="menuitem"><span data-ico="users"></span>Customer</button>
   <button data-new="lead" role="menuitem"><span data-ico="userPlus"></span>Deal</button>
-  <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Estimate</button>
+  <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Proposal</button>
   <button data-new="job" role="menuitem"><span data-ico="briefcase"></span>Job</button>
   <button data-new="invoice" role="menuitem"><span data-ico="receipt"></span>Invoice</button>
 </div>
@@ -75,6 +77,6 @@
 <script src="config.js?v=20261221c"></script>
 <script src="proposal-view.js?v=20261221-pr1"></script>
 <script src="cwo-view.js?v=20261221c"></script>
-<script src="app.js?v=20261221-visits"></script>
+<script src="app.js?v=20261222-navigation"></script>
 </body>
 </html>
