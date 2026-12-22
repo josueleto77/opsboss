@@ -27,7 +27,7 @@ function itemsTable(items) {
 }
 function header() {
   const c = data.company, cu = data.customer;
-  return `<div class="ptop"><div style="display:flex;gap:12px;align-items:center">${/^https:\/\/[^\s"'<>]+$/.test(c.logo || '') ? `<img src="${esc(c.logo)}" alt="${esc(c.name)}" style="max-height:48px;max-width:180px;display:block">` : `<div class="logo" style="width:44px;height:44px;font-size:22px${/^#[0-9a-f]{6}$/i.test(c.color || '') ? ';background:' + c.color : ''}">${esc(String(c.name || '').trim().charAt(0).toUpperCase())}</div>`}<div><div class="b" style="font-size:18px">${esc(c.name)}</div><div class="muted small">${esc(c.phone)} · ${esc(c.email)}</div></div></div><button class="btn sm noprint" onclick="window.print()">⎙ Print / PDF</button></div>
+  return `<div class="ptop"><div style="display:flex;gap:12px;align-items:center">${/^https:\/\/[^\s"'<>]+$/.test(c.logo || '') ? `<img src="${esc(c.logo)}" alt="${esc(c.name)}" style="max-height:48px;max-width:180px;display:block">` : `<div class="logo" style="width:44px;height:44px;font-size:22px${/^#[0-9a-f]{6}$/i.test(c.color || '') ? ';background:var(--brand)' : ''}">${esc(String(c.name || '').trim().charAt(0).toUpperCase())}</div>`}<div><div class="b" style="font-size:18px">${esc(c.name)}</div><div class="muted small">${esc(c.phone)} · ${esc(c.email)}</div></div></div><button class="btn sm noprint" onclick="window.print()">⎙ Print / PDF</button></div>
   <div class="pcard" style="padding:16px 24px"><div class="small muted">Prepared for</div><div class="b">${esc(cu.name)}</div><div class="small muted">${esc([cu.address, cu.city, cu.zip].filter(Boolean).join(', '))}</div></div>`;
 }
 function footer() { const c = data.company; return `<p class="small muted" style="text-align:center;margin-top:24px">${esc(c.name)} · ${esc(c.address || '')} · ${esc(c.license || '')}<br>${esc(c.terms || '')}</p>`; }
@@ -198,6 +198,7 @@ async function load() {
   if (error) { fail('We couldn’t load your document', 'Check your connection and try again.'); return; }
   if (d?.error) { fail('Invalid link', 'This link expired or was replaced. Ask the company that sent it for a new one.'); return; }
   data = d;
+  window.NexisProposal?.applyBrand?.(d.company.color || d.company.brandColor);
   document.title = `${d.kind === 'estimate' ? 'Estimate' : d.record.kind === 'deposit' ? 'Deposit' : 'Invoice'} ${d.record.number} — ${d.company.name || ''}`;
   if (d.kind === 'estimate') { if (d.record.selected != null) sel = d.record.selected; renderEstimate(); } else renderInvoice();
 }
@@ -357,7 +358,7 @@ function renderProject() {
     .map(a=>({t:a.title,at:a.start})).sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));
   const sec = (t,b,id='') => `<section class="pcard"${id?' id="'+id+'"':''}><h2 style="font-size:17px;margin-bottom:12px">${t}</h2>${b}</section>`;
   const status=cancelled?tr("Cancelled","Cancelado"):done?tr("Complete","Completado"):curStep?curStep[1]:tr("Awaiting update","Pendiente de actualización");
-  const brand=/^#[a-f0-9]{6}$/i.test(c.color||'')?c.color:'#4f46e5';
+  const brand=/^#[a-f0-9]{6}$/i.test(c.color||'')?c.color:'var(--brand)';
   const phone=String(c.phone||'').replace(/[^+0-9]/g,'');
   const email=String(c.email||'').trim();
   const top=spanish?header().replace('⎙ Print / PDF','⎙ Imprimir / PDF').replace('>Prepared for<','>Preparado para<'):header();
@@ -365,7 +366,7 @@ function renderProject() {
     <button class="btn" id="projectLang" lang="${tr('es','en')}">${tr('Español','English')}</button></div>` + top + `
     <div style="border-top:5px solid ${brand};margin-bottom:14px"></div>
   <div class="pcard"><div class="small muted">${tr("Your project","Tu proyecto")}</div><h2>${esc(p.title)}</h2><div class="muted small">${esc(spanish && p.division==='roofing'?'Techos':DIV[p.division] || '')} · ${esc(p.number)}</div>
-    ${p.portalNote ? `<div style="background:#eef2ff;border-radius:12px;padding:12px 14px;margin-top:14px"><b>${tr("Message from","Mensaje de")} ${esc(c.name)}:</b> ${esc(p.portalNote)}</div>` : ''}
+    ${p.portalNote ? `<div style="background:var(--brand-soft);border-radius:12px;padding:12px 14px;margin-top:14px"><b>${tr("Message from","Mensaje de")} ${esc(c.name)}:</b> ${esc(p.portalNote)}</div>` : ''}
     <div class="project-glance">
       <a href="#progress"><span>${tr("Current stage","Etapa actual")}</span><strong>${esc(status)}</strong>${curStep?tr('Step ','Paso ')+(cur+1)+tr(' of ',' de ')+steps.length:''}</a>
       <a href="#visits"><span>${tr("Next visit","Próxima visita")}</span><strong>${visits.length?fDT(visits[0].at):tr("None scheduled","Sin programar")}</strong>${visits.length?esc(visits[0].t || tr("Visit","Visita")):''}</a>
@@ -409,7 +410,8 @@ async function loadProject() {
   const { data: d, error } = await sb.rpc('opsboss_portal_project', { p_token: ptoken });
   if (error) { fail(tr("We couldn’t load your project","No pudimos cargar tu proyecto"), tr("Check your connection and try again.","Verifica tu conexión e inténtalo de nuevo.")); return; }
   if (d?.error) { fail(tr("Invalid link","Enlace no válido"), tr("This link expired or was replaced. Ask the company that sent it for a new one.","Este enlace caducó o fue reemplazado. Solicita otro a la empresa.")); return; }
-  data = d; document.title = `${d.project.title} — ${d.company.name || ''}`;
+  data = d;
+  window.NexisProposal?.applyBrand?.(d.company.color || d.company.brandColor); document.title = `${d.project.title} — ${d.company.name || ''}`;
   renderProject();
 }
 

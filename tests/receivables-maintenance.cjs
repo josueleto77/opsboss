@@ -10,6 +10,13 @@ const ctx={Date:DemoDate,console,document:mock,window:mock,navigator:mock,localS
 const renderer={window:{},document:{getElementById:()=>true}};
 vm.runInNewContext(fs.readFileSync('proposal-view.js','utf8'),renderer);
 ctx.proposalHTML=renderer.window.NexisProposal.html;
+const palette=new Map();
+renderer.document.documentElement={style:{setProperty:(k,v)=>palette.set(k,v),removeProperty:k=>palette.delete(k)}};
+renderer.window.NexisProposal.applyBrand('#FFA501');
+assert.equal(palette.get('--company-accent'),'#FFA501');
+assert.notEqual(palette.get('--brand'),'#FFA501');
+renderer.window.NexisProposal.applyBrand('invalid');
+assert.equal(palette.size,0);
 const check=String.raw`
 db=seed();
 const ac=db.jobs[2];
@@ -188,6 +195,18 @@ assert.equal(full.total,original.total+2350.75);
 assert.equal(full.cost,original.cost+1381.25);
 assert.equal(qbReview(bundle,full).length,0);
 const published=qbPub(bundle,full);
+{
+ const saved=db.settings;
+ db.settings={...saved,company:'Sample Company',logo:'https://example.org/company.png',brandColor:'#FFA501',pricing:{...saved.pricing,theme:{logo:'https://example.org/old.png'}}};
+ const branded=qbPub(bundle,full);
+ assert.equal(branded.theme.logo,db.settings.logo);
+ assert.equal(branded.brand.logo,db.settings.logo);
+ assert.equal(branded.theme.accent,'#FFA501');
+ assert.match(proposalHTML(branded,{}),/company.png/);
+ assert.match(proposalHTML(branded,{company:{logo:'https://example.org/new.png'}}),/new.png/);
+ assert.equal(qbPub({...bundle,color:'#112233'},full).theme.accent,'#112233');
+ db.settings=saved;
+}
 assert.equal(published.services[0].lines.filter(l=>l[0]==='EV Charger').length,1);
 assert.ok(!JSON.stringify(published).includes('631.25'));
 assert.equal(sumBy(published.services[0].lines,row=>row[1]),full.total);

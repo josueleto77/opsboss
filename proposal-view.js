@@ -138,7 +138,7 @@
   // p: propuesta pública · o: { company, customer, number, date, validUntil, preparedBy, signed }
   function htmlV1(p, o) {
     css(); p = p || {}; o = o || {};
-    const co = o.company || {}, cu = o.customer || {}, b = p.brand || {};
+    const co = o.company || {}, cu = o.customer || {}, b = {...p.brand,logo:(!o.signed && companyLogo(co)) || p.brand?.logo || p.theme?.logo};
     const svcs = p.services || [];
     const style = `${b.color ? `--nx:${esc(b.color)};` : ''}${b.accent ? `--nx2:${esc(b.accent)};` : ''}`;
     const logo = b.logo ? `<img src="${esc(b.logo)}" alt="${esc(co.name || 'Nexis Power')}">` : `<span class="nxp-mark">${ICON.solar}</span><span>${esc((co.name || 'Nexis Power').toUpperCase())}</span>`;
@@ -186,7 +186,7 @@
   // Contrato (Home Improvement Agreement) generado desde la propuesta. o.signed = { name, at, image? }
   function agreement(p, o) {
     css(); p = p || {}; o = o || {};
-    const co = o.company || {}, cu = o.customer || {}, b = p.brand || {}, a = p.agreement || {}, sg = o.signed, csg = o.contractorSigned;
+    const co = o.company || {}, cu = o.customer || {}, b = {...p.brand,logo:(!o.signed && companyLogo(co)) || p.brand?.logo || p.theme?.logo}, a = p.agreement || {}, sg = o.signed, csg = o.contractorSigned;
     const style = `${b.color ? `--nx:${esc(b.color)};` : ''}`;
     const addr = [cu.address, [cu.city, cu.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
     const svc = p.services || [], bal = Math.max(0, n(p.total) - n(p.deposit));
@@ -430,8 +430,8 @@
     const ac = th.accent || b.color, dk = th.dark;
     const style = `${ac ? `--ac:${esc(ac)};` : ''}${dk ? `--dk:${esc(dk)};` : ''}${th.highlight ? `--hl:${esc(th.highlight)};` : ''}`;
     const coName = co.name || th.name || 'Tasquill';
-    const tlogo = safeUrl(th.logo);
-    const logo = tlogo ? `<span class="nxd-logo"><img src="${tlogo}" alt="${esc(th.name || coName)}"></span>` : `<span class="nxd-logo"><span class="mk">${LOGO_MK}</span>${esc(th.name || 'Tasquill')}</span>`;
+    const tlogo = safeUrl((!o.signed && companyLogo(co)) || th.logo || b.logo);
+    const logo = tlogo ? `<span class="nxd-logo"><img src="${tlogo}" alt="${esc(th.name || coName)}"></span>` : `<span class="nxd-logo"><span class="mk">${LOGO_MK}</span>${esc(th.name || coName)}</span>`;
     const kind = one ? `${(DIVL[one.div] || 'Project').toUpperCase()} PROPOSAL` : 'HOME PROJECT PROPOSAL';
     const ref = o.number || '';
     const addr = [cu.address, [cu.city, cu.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
@@ -664,5 +664,25 @@
     if(e.target.matches?.('.nxd [data-photo] img'))e.target.parentElement.replaceWith(e.target.alt);
     if(e.target.matches?.('.nxd-model header img'))e.target.remove();
   },true);
-  window.NexisProposal = { html, htmlV1, agreement, money: m0, money2: m2 };
+  // Generate a readable action color while retaining the original company accent.
+  function applyBrand(value) {
+    const style=document.documentElement?.style;
+    if(!style)return;
+    const valid=/^#[0-9a-f]{6}$/i.test(value||'');
+    const keys=['--company-accent','--brand','--brand-2','--brand-ink','--brand-soft','--brand-line'];
+    if(!valid){keys.forEach(k=>style.removeProperty(k));return;}
+    const rgb=value.slice(1).match(/../g).map(x=>parseInt(x,16));
+    const luminance=a=>a.reduce((sum,v,i)=>{
+      const c=v/255;
+      return sum+[.2126,.7152,.0722][i]*(c<=.04045?c/12.92:((c+.055)/1.055)**2.4);
+    },0);
+    const hex=a=>'#'+a.map(x=>x.toString(16).padStart(2,'0')).join('');
+    const mix=(a,t,b)=>hex(a.map(x=>Math.round(x*(1-t)+b*t)));
+    let action=rgb;
+    while(luminance(action)>.18)action=action.map(x=>Math.floor(x*.94));
+    const colors=[value,hex(action),mix(action,.16,0),'color-mix(in srgb, '+hex(action)+' 64%, var(--text))','color-mix(in srgb, '+value+' 11%, var(--panel))','color-mix(in srgb, '+value+' 36%, var(--panel))'];
+    keys.forEach((k,i)=>style.setProperty(k,colors[i]));
+  }
+  const companyLogo=co=>/^https:\/\/[^\s"'<>]+$/i.test(co.logo||'')?co.logo:'';
+  window.NexisProposal = { applyBrand, html, htmlV1, agreement, money: m0, money2: m2 };
 })();
