@@ -1562,6 +1562,62 @@ function projectExposure(j,F) {
   const outstanding=Math.max(0,F.actual-F.paidOut)+F.committed;
   return {waiting,approved,received,unfiled,short,cash,outstanding,gap:Math.max(0,outstanding-cash),over:Math.max(0,F.projected-F.revisedCost)};
 }
+function cashWindows(events,opening,reserve,today=sod(new Date())) {
+  const daily=new Map();
+  for (const e of events) {
+    const key=ymd(e.date<today?today:e.date);
+    const day=daily.get(key)||{in:0,out:0};
+    day[e.dir]+=e.amount;
+    daily.set(key,day);
+  }
+  const dates=[...daily.keys()].sort();
+  return [30,60,90].map(days=>{
+    const end=ymd(addDays(today,days));
+    let incoming=0,outgoing=0,low=opening,breach=opening<reserve?ymd(today):'';
+    for (const date of dates) {
+      if (date>=end) break;
+      const row=daily.get(date);
+      incoming+=row.in; outgoing+=row.out;
+      const balance=opening+incoming-outgoing;
+      low=Math.min(low,balance);
+      if (!breach && balance<reserve-0.005) breach=date;
+    }
+    return {days,incoming,outgoing,low,breach,balance:opening+incoming-outgoing};
+  });
+}
+function divisionResults(projects) {
+  const groups=new Map();
+  for (const {j,F} of projects) {
+    const key=j.division||'other';
+    const r=groups.get(key)||{key,count:0,revenue:0,cost:0,gross:0,losses:[]};
+    r.count++; r.revenue+=F.revenue; r.cost+=F.projected; r.gross+=F.gross;
+    if (F.gross< -0.005) r.losses.push({j,F});
+    groups.set(key,r);
+  }
+  return [...groups.values()].sort((a,b)=>a.gross-b.gross);
+}
+function executiveFinance(projects) {
+  if (!canRates()) return '';
+  const normal=[],stress=[],plan=cash13(false,normal);
+  cash13(true,stress);
+  const windows=events=>cashWindows(events,plan.opening,plan.reserve);
+  const downside=windows(stress), groups=divisionResults(projects);
+  const losses=groups.flatMap(g=>g.losses).sort((a,b)=>a.F.gross-b.F.gross);
+  const ready=cashPlan().opening!=null && cashPlan().opening!=='' && !!plan.asOf;
+  const amount=n=>`<td class="right ${n<0?'down':''}">${money2(n)}</td>`;
+  return `<div class="card mb"><div class="card-h"><h3>Company cash outlook</h3><button class="btn sm" data-act="ccOpening">Update bank balance</button></div>
+  <div class="card-b">${ready?`Opening balance <b>${money2(plan.opening)}</b> · ${esc(plan.asOf)} · Reserve ${money2(plan.reserve)}`:'Enter a dated bank balance to see projected cash.'}
+  ${ready && plan.stale?'<p class="down">Balance is over seven days old. Refresh before using these projections.</p>':''}</div>
+  <div class="table-wrap"><table><thead><tr><th>From today</th><th>Expected in</th><th>Expected out</th><th>Closing cash</th><th>Downside cash</th><th>First reserve alert</th></tr></thead><tbody>
+  ${windows(normal).map((w,i)=>`<tr><td><b>${w.days} days</b></td>${amount(w.incoming)}${amount(w.outgoing)}${ready?amount(w.balance)+amount(downside[i].balance):'<td>—</td><td>—</td>'}
+  <td>${!ready?'—':w.breach?`<span class="pill bad">${w.breach}</span> · low ${money2(w.low)}`:downside[i].breach?'Downside only · '+downside[i].breach:'Above or at reserve'}</td></tr>`).join('')}</tbody></table></div>
+  <div class="card-b small muted">Company-wide cumulative estimates, including today. Downside assumes financing arrives 14 days later and open materials and equipment cost 5% more. Uses the cash plan and excludes disputed invoices.</div></div>
+  <div class="card mb"><div class="card-h"><h3>Projected profitability by service</h3><span class="pill ${losses.length?'bad':'ok'}">${losses.length} projected losses</span></div>
+  <div class="table-wrap"><table><thead><tr><th>Primary service</th><th>Projects</th><th>Contracts</th><th>Projected cost</th><th>Gross profit</th><th>Margin</th></tr></thead><tbody>
+  ${groups.map(g=>`<tr><td>${esc(DIV[g.key]?.name||g.key)}</td><td>${g.count}</td>${amount(g.revenue)}${amount(g.cost)}${amount(g.gross)}<td class="right">${g.revenue>0?pct2(g.gross/g.revenue):'—'}</td></tr>`).join('')||'<tr><td colspan="6">No projects in this view.</td></tr>'}</tbody></table></div>
+  <div class="card-b"><p class="small muted">Current service filter. Bundled projects count once under their primary service. Company rebates are tracked separately.</p>
+  ${losses.map(({j,F})=>`<a class="list-item" href="#/job/${encodeURIComponent(j.id)}"><b>${esc(j.number)} · ${esc(j.title)}</b><span class="down">${money2(F.gross)}</span></a>`).join('')}</div></div>`;
+}
 function fundingPanel(projects) {
   if (!canRates() || !projects.length) return '';
   const rows=projects.map(({j,F})=>({j,F,...projectExposure(j,F)})).sort((a,b)=>b.gap-a.gap || b.short-a.short || b.waiting-a.waiting);
@@ -1738,8 +1794,9 @@ ROUTES.finance = () => {
   const weeks = {}; for (let i = -4; i <= 4; i++) weeks[ymd(addDays(weekStart(new Date()), i * 7))] = { in: 0, out: 0 };
   pays.forEach(p => { const k = wk(p.date); if (weeks[k]) weeks[k].in += num(p.amount); });
   (db.bills || []).filter(b => b.paidAt).forEach(b => { const k = wk(b.paidAt); if (weeks[k]) weeks[k].out += sumBy(b.lines, l => l.amount); });
-  db.invoices.filter(i => !['void', 'draft'].includes(i.status) && invBal(i) > 0).forEach(i => { const k = wk(parseLocal(i.due)); if (weeks[k] && parseLocal(i.due) >= sod(new Date())) weeks[k].expected = num(weeks[k].expected) + invBal(i); });
+  db.invoices.filter(i => i.due && !i.disputed && !['void', 'draft'].includes(i.status) && invBal(i) > 0).forEach(i => { const k = wk(parseLocal(i.due)); if (weeks[k] && parseLocal(i.due) >= sod(new Date())) weeks[k].expected = num(weeks[k].expected) + invBal(i); });
   return head('Finance', 'Project profitability, receivables and cash. Open projects are provisional.') + `
+  ${executiveFinance(projects)}
   <div class="grid g4 mb">${kpi('Contract value (open + closed)', kmoney(tot('revenue')))}${kpi('Projected gross profit', kmoney(tot('gross')), pct(tot('gross') / Math.max(1, tot('revenue'))))}${kpi('Balance due (A/R)', money2(ar.total), `Listed projects: ${money2(ar.inside)} · Outside this list: ${money2(ar.outside)} · <a href="#/invoices">Invoices</a>`)}${kpi('Pending commitments', kmoney(tot('committed')))}</div>
   <div class="grid g2 mb">
     <div class="card"><div class="card-h"><h3>Needs attention</h3></div><div class="card-b">${[...losses.map(x => `<div class="list-item click" data-go="#/job/${x.j.id}" style="cursor:pointer"><span class="pill bad">Loss</span><div style="flex:1">${x.j.number} · ${esc(x.j.title)}</div><b class="down">${money(x.F.gross)}</b></div>`), ...doneUnbilled.map(x => `<div class="list-item click" data-go="#/job/${x.j.id}" style="cursor:pointer"><span class="pill warn">Done, not invoiced</span><div style="flex:1">${x.j.number} · ${esc(x.j.title)}</div><b>${money(x.F.unbilled)}</b></div>`)].join('') || '<div class="muted small">Nothing urgent ✓</div>'}</div></div>
@@ -9853,22 +9910,25 @@ function forecastWeek(start, day) {
   const calendarDay = d => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
   return Math.max(0, Math.floor((calendarDay(day) - calendarDay(start)) / (7 * DAY)));
 }
-function cash13(adverse) {
+function cash13(adverse,events=null) {
+  const record=(date,dir,amount)=>{
+    if (events && Number.isFinite(+date) && Number.isFinite(amount) && amount) events.push({date,dir,amount});
+  };
   const cp = cashPlan(), wk0 = weekStart(new Date()), W = [...Array(13)].map((_, i) => ({ s: addDays(wk0, i * 7), in: 0, out: 0, inR: [], outR: [], byProj: {} }));
   // Compare local calendar dates so a DST boundary never shifts Monday into Sunday.
   const idx = d => forecastWeek(wk0, d);
-  const put = (d, dir, amt, row, projId) => { const w = W[idx(d)]; if (!w || !amt) return; w[dir] += amt; w[dir + 'R'].push(row); if (dir === 'out' && projId) w.byProj[projId] = num(w.byProj[projId]) + amt; };
+  const put = (d, dir, amt, row, projId) => { record(d,dir,amt); const w = W[idx(d)]; if (!w || !amt) return; w[dir] += amt; w[dir + 'R'].push(row); if (dir === 'out' && projId) w.byProj[projId] = num(w.byProj[projId]) + amt; };
   const today = sod(new Date()), prob = num(cp.probOverdue) / 100;
   db.invoices.filter(i => !['void', 'draft'].includes(i.status) && invBal(i) > 0.009 && !i.disputed).forEach(i => {
-    let d = parseLocal(i.due), amt = invBal(i), note = '';
+    let d = parseLocal(i.due || ''), amt = invBal(i), note = '';
     if (d < today) { amt *= prob; note = ` · overdue, ${Math.round(prob * 100)}% likely`; }
     if (adverse && finPayer(i)) { d = addDays(d < today ? today : d, 14); note += ' · financier +14 d'; }
-    put(d, 'in', amt, drillRow(`${i.number} · ${cust(i.customerId).name}`, `due ${fDate(parseLocal(i.due))}${note}`, money(amt), '#/invoice/' + i.id));
+    put(d, 'in', amt, drillRow(`${i.number} · ${cust(i.customerId).name}`, `due ${fDate(parseLocal(i.due || ''))}${note}`, money(amt), '#/invoice/' + i.id));
   });
   // Trabajo terminado sin facturar: se espera cobrarlo ~3 semanas después de facturarlo.
   db.jobs.filter(j => j.status !== 'cancelled' && isDone(j)).forEach(j => { const F = finOf(j); if (F.unbilled > 0.009) put(addDays(today, adverse && j.financing && j.financing.mode !== 'cash' ? 35 : 21), 'in', F.unbilled * prob, drillRow(`${j.number} · not invoiced yet`, `${cust(j.customerId).name} · assumed 3 weeks after invoicing`, money(F.unbilled * prob), '#/job/' + j.id)); });
-  apRows().forEach(r => { const d = parseLocal(r.due), row = drillRow(`${r.vendor} ${r.num || ''}`, `bill due ${fDate(d)}${r.projects ? ' · ' + r.projects : ''}`, money(r.bal), r.href), bl = r.src === 'Tasquill' && (db.bills || []).find(b => !b.paidAt && b.vendor === r.vendor && (b.number || '') === (r.num || ''));
-    if (!bl) { put(d, 'out', r.bal, row, ''); return; } const w = W[idx(d)]; if (!w) return; w.out += r.bal; w.outR.push(row); (bl.lines || []).forEach(l => { if (l.projectId) w.byProj[l.projectId] = num(w.byProj[l.projectId]) + num(l.amount); }); });
+  apRows().forEach(r => { const d = parseLocal(r.due || ''), row = drillRow(`${r.vendor} ${r.num || ''}`, `bill due ${fDate(d)}${r.projects ? ' · ' + r.projects : ''}`, money(r.bal), r.href), bl = r.src === 'Tasquill' && (db.bills || []).find(b => !b.paidAt && b.vendor === r.vendor && (b.number || '') === (r.num || ''));
+    if (!bl) { put(d, 'out', r.bal, row, ''); return; } record(d,'out',num(r.bal)); const w = W[idx(d)]; if (!w) return; w.out += r.bal; w.outR.push(row); (bl.lines || []).forEach(l => { if (l.projectId) w.byProj[l.projectId] = num(w.byProj[l.projectId]) + num(l.amount); }); });
   (db.pos || []).filter(p => p.status === 'approved').forEach(p => {
     let rem = Math.max(0, num(p.amount) - poBilled(p)); if (rem < 0.01) return;
     const mat = ['Materials', 'Equipment'].includes(p.category); if (adverse && mat) rem *= 1.05;
@@ -9876,7 +9936,7 @@ function cash13(adverse) {
     put(d, 'out', rem, drillRow(`${p.number || 'PO'} · ${p.vendor || ''}`, `${j ? j.number + ' · ' : ''}${p.category || ''} · committed, paid ~30 d after delivery${adverse && mat ? ' · +5%' : ''}`, money(rem), '#/purchasing'), p.projectId);
   });
   if (canRates()) db.jobs.filter(j => j.status !== 'cancelled').forEach(j => commsOf(j).filter(c => c.status === 'approved').forEach(c => put(addDays(today, 7), 'out', num(c.amount), drillRow(`Commission · ${c.rep}`, j.number, money(c.amount), '#/job/' + j.id), j.id)));
-  cp.entries.forEach(e => { const d = parseLocal(e.date); if (e.done || d < today) return; put(d, e.dir === 'in' ? 'in' : 'out', num(e.amount), drillRow(e.note || (e.dir === 'in' ? 'Planned inflow' : 'Planned outflow'), `manual · ${fDate(d)}`, money(e.amount), '#/command'), ''); });
+  cp.entries.forEach(e => { const d = parseLocal(e.date || ''); if (e.done || d < today) return; put(d, e.dir === 'in' ? 'in' : 'out', num(e.amount), drillRow(e.note || (e.dir === 'in' ? 'Planned inflow' : 'Planned outflow'), `manual · ${fDate(d)}`, money(e.amount), '#/command'), ''); });
   let bal = num(cp.opening); W.forEach(w => { bal += w.in - w.out; w.bal = bal; });
   const neg = W.find(w => w.bal < 0), low = Math.min(...W.map(w => w.bal));
   const reserve = Math.max(0, num(cp.reserve)), breach = W.find(w => w.bal < reserve);

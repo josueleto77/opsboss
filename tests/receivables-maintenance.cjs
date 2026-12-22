@@ -122,6 +122,18 @@ db.settings.cashPlan={opening:1000,reserve:800,entries:[
  {date:'2026-12-29',dir:'out',amount:200,done:true}
 ]};
 const forecast=cash13(false);
+const dailyTest=[];cash13(false,dailyTest);assert.equal(cashWindows(dailyTest,1000,800)[0].balance,750);
+const startCash=new Date(2026,2,1);
+const cuts=cashWindows([[0,-500],[1,600],[29,10],[30,20],[59,30],[60,40],[89,50],[90,60]].map(([day,v])=>({date:addDays(startCash,day),dir:v<0?'out':'in',amount:Math.abs(v)})),1000,800,startCash);
+assert.deepEqual(cuts.map(x=>x.balance),[1110,1160,1250]);
+assert.equal(cuts[0].breach,'2026-03-01');
+assert.equal(cuts[0].low,500);
+const grouped=divisionResults([100,-50].map(gross=>({j:{division:'hvac'},F:{gross,revenue:200,projected:200-gross}})));
+assert.equal(grouped[0].gross,50);
+assert.equal(grouped[0].losses.length,1);
+assert.match(html,/Company cash outlook/);
+assert.match(executiveFinance([]),/Enter a dated bank balance/);
+cloud.on=true;cloud.role='sales';assert.equal(executiveFinance([]),'');cloud.on=false;
 assert.equal(forecast.W.length,13);
 assert.equal(forecast.W[1].bal,750);
 assert.equal(forecast.breach,forecast.W[1]);
