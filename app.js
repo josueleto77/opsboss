@@ -6870,6 +6870,7 @@ function heatTerms(f) {
   return money2(f.principal)+' for eligible HVAC after incentives · '+f.months+' months. '+money2(f.outside)+' outside loan after deposit. Subject to approval.';
 }
 function qbKeep(q,options,slot=options.length) {
+  if (!options.length) { qbComparisons.delete(q); return; }
   qbComparisons.set(q,{customer:q.customerId, options, slot, net:options[0].net,
     label:options[0].services.map(s=>s.title+' · '+s.headline).join(' / ')});
 }
@@ -6903,7 +6904,7 @@ function qbOption(q,c) {
   const preview = qbPub(q,c);
   const services = preview.services.map(({title,headline,lines,specs,warranty,savings}) =>
     ({title,headline,lines:lines.map(([name])=>name),specs,warranty:warranty||'',savings:(savings||[]).slice(0,2)}));
-  const option={ services, photos:(preview.equipment||[]).filter(x=>/^https:\/\//i.test(x.img)).map(x=>[x.name,x.img]), total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit, credit:c.credit, rebateName:c.rebateName, finance:qbFinance(c) };
+  const option={ services, hero:preview.hero || '', photos:(preview.equipment||[]).filter(x=>/^https:\/\//i.test(x.img)).map(x=>[x.name,x.img]), total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit, credit:c.credit, rebateName:c.rebateName, finance:qbFinance(c) };
   qbInputs.set(option,JSON.parse(JSON.stringify(q)));
   return option;
 }
@@ -6914,20 +6915,31 @@ function qbChoices(q,c) {
   if (!options.some(o => JSON.stringify(o) === JSON.stringify(current))) options.splice(base?.customer === q.customerId ? base.slot ?? options.length : options.length,0,current);
   return options;
 }
+function qbRebatePreview(option,mode) {
+  const source=qbInputs.get(option);
+  if (!source?.svc.hvac || !['yes','no'].includes(mode)) return null;
+  const input=JSON.parse(JSON.stringify(source));
+  input.hvac.applyRebate=mode;
+  const calc=qbCalc(input);
+  return qbReview(input,calc).length ? null : qbOption(input,calc);
+}
 function qbBoard(options) {
   const row=(label,v)=>`<div class="qo-line"><span>${esc(label)}</span><b>${esc(String(v))}</b></div>`;
-  return `<header><h2 id="qoTitle">Compare your options</h2><button class="btn" type="button" data-exit>Close</button></header>
+  return `<header><h2 id="qoTitle">${options.length===1?'Your proposal':'Compare your options'}</h2><button class="btn" type="button" data-exit>Close</button></header>
     <div class="qo-switch" role="group" aria-label="Compare by">${['Pricing','Equipment','Warranties'].map((name,i)=>`<button type="button" data-section="${i}" aria-pressed="${!i}">${name}</button>`).join('')}</div>
+    ${options.length>1 ? `<nav class="qo-focus" aria-label="View options"><button data-focus="all" aria-pressed="true">All options</button>${options.map((_,i)=>`<button data-focus="${i}" aria-pressed="false">Option ${'ABC'[i]}</button>`).join('')}</nav>` : ''}
     <div class="qo-grid">${options.map((o,i)=>{
       const diff=Math.round((o.net-options[0].net)*100)/100;
-      return `<article>
+      return `<article data-card="${i}">
+      ${/^https?:\/\//i.test(o.hero)?`<img class="qo-cover" alt="" referrerpolicy="no-referrer" src="${esc(o.hero)}">`:''}
       <small>OPTION ${'ABC'[i]}</small>
       ${o.services.map(s=>`<h3>${esc(s.title)}</h3><p>${esc(s.headline)}</p>`).join('')}
       <div data-pane="0">
         <strong>${money2(o.net)}</strong> Estimated net
-        <p class="qo-diff">${!i?'Comparison baseline':diff===0?'Same net as A':money2(Math.abs(diff))+(diff>0?' more':' less')+' than A'}</p>
+        <p class="qo-diff">${options.length===1?'':!i?'Comparison baseline':diff===0?'Same net as A':money2(Math.abs(diff))+(diff>0?' more':' less')+' than A'}</p>
         ${o.discount ? row('Discount included',money2(o.discount)) : ''}
         ${row('Contract total',money2(o.total))}${o.credit || o.rebate ? row(o.rebateName+(o.credit?' · already applied':' · separate'),money2(o.credit||o.rebate)) : ''}
+        ${o.credit||o.rebate ? `<label class="qo-mode">Rebate handling<select class="inp" data-mode="${i}"><option value="no">Claim separately</option><option value="yes" ${o.credit?'selected':''}>Apply to price</option></select></label>` : ''}
         ${o.deposit ? row('Deposit toward total',money2(o.deposit)) : ''}
         ${o.finance ? `<div class="qo-loan"><b>${money2(o.finance.amount)}/mo</b><br>Mass Save HEAT Loan · 0% APR · ${o.finance.months} months<br>${esc(heatTerms(o.finance))}</div>` : ''}
         ${o.services.filter(s=>s.savings.length).map(s=>`<h4>Solar savings estimates</h4>${s.savings.map(pair=>row(...pair)).join('')}`).join('')}
@@ -6949,6 +6961,28 @@ function qbBoardControls(dialog,draft,options) {
     switches.forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
     dialog.querySelectorAll('[data-pane]').forEach(x=>x.hidden=x.dataset.pane!==b.dataset.section);
   });
+  const focus=dialog.querySelectorAll('[data-focus]') || [];
+  focus.forEach(b=>b.onclick=()=>{
+    focus.forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
+    dialog.querySelectorAll('[data-card]').forEach(x=>x.hidden=b.dataset.focus!=='all' && x.dataset.card!==b.dataset.focus);
+  });
+  dialog.querySelectorAll('[data-mode]')?.forEach(el=>el.onchange=()=>{
+    const i=Number(el.dataset.mode), next=qbRebatePreview(options[i],el.value);
+    if (!next || draft!==QB || draft.customerId!==qbInputs.get(next).customerId) {
+      el.value=options[i].credit?'yes':'no';
+      status.textContent='Review the rebate and customer in the editor.';
+      return;
+    }
+    const revised=options.slice();
+    revised[i]=next;
+    const top=dialog.scrollTop, active=dialog.querySelector('[data-focus][aria-pressed=true]')?.dataset.focus;
+    dialog.innerHTML=qbBoard(revised);
+    qbBoardControls(dialog,draft,revised);
+    if (active) dialog.querySelector('[data-focus="'+active+'"]')?.click();
+    dialog.querySelector('[data-mode="'+i+'"]').focus({preventScroll:true});
+    dialog.scrollTop=top;
+    dialog.querySelector('#qoChoice').textContent='Preview updated. Select an option to keep it.';
+  });
   buttons.forEach((b,i)=>b.onclick=()=>{
     selected=i;
     buttons.forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
@@ -6969,7 +7003,7 @@ function qbBoardControls(dialog,draft,options) {
 }
 function qbCompare(q, c) {
   const base = qbComparisons.get(q);
-  if (!base || base.customer !== q.customerId) return '<button class="btn qo-pin" data-act="qbPin">Keep A and compare options</button>';
+  if (!base || base.customer !== q.customerId) return '<button class="btn primary qo-pin" data-act="qbShowOptions">Present proposal</button><button class="btn qo-pin" data-act="qbPin">Keep A and compare options</button>';
   const delta = Math.round((c.net - base.net) * 100) / 100;
   return `<div class="qb-compare"><strong>Compare configurations</strong><div>${esc(base.label)}</div>
     <div class="qb-l">Original net <b>${money2(base.net)}</b></div>
@@ -7162,7 +7196,7 @@ Object.assign(ACT, {
     const c = qbCalc(QB), issues = qbReview(QB,c);
     if (issues.length) return toast(issues[0]);
     const options = qbChoices(QB,c);
-    if (options.length < 2) return toast('Change equipment or pricing to compare.');
+    if (!options.length) return;
     const dialog = document.createElement('dialog');
     dialog.className = 'qo-board';
     dialog.innerHTML = qbBoard(options);

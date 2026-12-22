@@ -1603,3 +1603,12 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .qo-board .qo-diff{font-size:13px;color:#126658;font-weight:600}
 .qb-compare .btn,.qo-pin{width:100%;justify-content:center;margin-bottom:6px}
 @media(max-width:680px){.qo-grid{grid-template-columns:1fr}.qo-switch{font-size:13px;gap:1px}.qo-board footer{font-size:13px}.qo-board header h2{font-size:21px}}
+.qo-focus{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 16px}
+.qo-focus button{font:inherit;font-weight:600;min-height:44px;padding:6px 14px;border:1px solid #c7d7df;background:white;color:#18334a;border-radius:24px;cursor:pointer}
+.qo-focus button[aria-pressed=true]{background:#18334a;color:white}
+.qo-grid article[hidden],.qo-grid [data-pane][hidden]{display:none!important}
+.qo-grid article:only-child,.qo-grid:has(article[hidden]) article{width:100%;max-width:780px;box-sizing:border-box;justify-self:center}
+.qo-cover{width:100%;height:clamp(130px,19vw,246px);object-fit:cover;border-radius:12px;margin-bottom:16px}
+.qo-mode{display:block;margin:14px 0;font-weight:600;font-size:14px}
+.qo-mode select{display:block;width:100%;margin-top:6px;min-height:46px;font-size:16px;color:#18334a;background:white}
+.qo-grid article:has([data-prefer][aria-pressed=true]){outline:3px solid #126658}
