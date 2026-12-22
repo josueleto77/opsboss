@@ -791,6 +791,27 @@ ROUTES.customers = () => {
 };
 ROUTES['customers:after'] = () => { const i = $('#cq'); if (!i) return; i.oninput = () => { state.filters.cq = i.value; const pos = i.selectionStart; render(); const n = $('#cq'); n.focus(); n.setSelectionRange(pos, pos); }; };
 
+function customerFocus(c,leads,jobs) {
+  const open=leads.filter(l=>!l.archived && !CLOSED.includes(l.stage) && salesOwnerVisible(l.owner) && divOK(l));
+  const next=open.map(l=>({l,n:leadNext(l)})).filter(x=>x.n)
+    .sort((a,b)=>(a.n.due||'9999').localeCompare(b.n.due||'9999'))[0];
+  const active=jobs.filter(j=>divOK(j) && !j.archived && !j.ops?.closed && !['completed','cancelled'].includes(j.status)
+    && (!ownCalOnly() || (cloud.techId && j.techIds?.includes(cloud.techId))));
+  const visits=(db.appts||[]).filter(a=>{
+    const l=leads.find(x=>x.id===a.leadId);
+    return (a.customerId ? a.customerId===c.id : !!l) && a.status==='booked' && Date.parse(a.start)>=Date.now()
+      && (state.div==='all' || (l && divOK(l)))
+      && (!ownCalOnly() || (cloud.techId && (a.techId || (cloud.role==='sales' && l?.owner))===cloud.techId));
+  }).sort((a,b)=>Date.parse(a.start)-Date.parse(b.start));
+  const links=[];
+  function tile(route,label,value,sub,late=false){
+    if(navOK(route.split('/')[0])) links.push(`<a href="#/${route}"><small>${label}</small><strong class="${late?'down':''}">${esc(value)}</strong><span>${esc(sub)}</span></a>`);
+  }
+  if(next) tile('deal/'+encodeURIComponent(next.l.id),'Next follow-up',next.n.text,next.n.due?(next.n.late?'Overdue · ':'')+shortDay(next.n.due):'No date set',next.n.late);
+  if(visits.length) tile('schedule','Next visit',fDay(visits[0].start)+' · '+fTime(visits[0].start),visits[0].title||'Appointment');
+  if(active.length) tile('job/'+encodeURIComponent(active[0].id),'Active projects · '+active.length,active[0].title||active[0].number,'Open '+active[0].number);
+  return links.length?`<section class="customer-focus mb" aria-label="Customer activity">${links.join('')}</section>`:'';
+}
 ROUTES.customer = id => {
   const c = db.customers.find(x => x.id === id); if (!c) return '<div class="empty">Customer not found</div>';
   const tab = state.tabs.cust || 'overview';
@@ -818,8 +839,9 @@ ROUTES.customer = id => {
   if (tab === 'conv') body = `<div class="card"><div class="card-b" id="ghlConv"><span class="muted small">Loading conversation from HighLevel…</span></div></div>`;
   if (tab === 'notes') body = `<div class="card"><div class="card-b"><label class="f">Internal notes<textarea id="custNotes" style="min-height:200px">${esc(c.notes)}</textarea></label><div class="row mt"><button class="btn primary" data-act="saveNotes" data-id="${c.id}">Save notes</button></div></div></div>`;
   return `<div class="small muted mb"><a href="#/customers">Customers</a> / ${esc(c.name)}</div>` + head(esc(c.name), `${esc(c.address)}, ${esc(c.city)} ${esc(c.zip)} · Customer since ${fDate(c.createdAt)} · ${esc(srcEN(c.source))}`,
-    `<a class="btn" href="tel:${esc(c.phone)}">✆ Call</a><a class="btn" href="sms:${esc(c.phone)}">✉ SMS</a><a class="btn" href="mailto:${esc(c.email)}">@ Email</a><a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${addr}">⌖ Map</a><button class="btn" data-act="editCustomer" data-id="${c.id}">Edit</button><button class="btn primary" data-act="newEstimate" data-cust="${c.id}">＋ Estimate</button>`) + `
-  <div class="grid g4 mb">${kpi('Lifetime value', money(custLTV(id)))}${kpi('Balance due', money(custBal(id)))}${kpi('Jobs', jobs.length, jobs.filter(j => j.status === 'completed').length + ' completed')}${kpi('Contact', `<span style="font-size:15px">${esc(c.phone)}</span>`, esc(c.email))}</div>
+    `<a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${addr}">⌖ Map</a><button class="btn" data-act="editCustomer" data-id="${c.id}">Edit</button><button class="btn primary" data-act="newEstimate" data-cust="${c.id}">＋ Estimate</button>`) + `
+  ${contactBar(c)}${customerFocus(c,leads,jobs)}
+  <div class="grid g4 mb customer-metrics">${kpi('Lifetime value', money(custLTV(id)))}${kpi('Balance due', money(custBal(id)))}${kpi('Jobs', jobs.length, jobs.filter(j => j.status === 'completed').length + ' completed')}${kpi('Contact', `<span style="font-size:15px">${esc(c.phone)}</span>`, esc(c.email))}</div>
   <div class="tabs">${[['overview', 'Overview'], ['conv', '💬 Conversation'], ['property', 'Property & equipment'], ['notes', 'Notes']].map(([k, v]) => `<button data-act="tab" data-t="cust" data-v="${k}" class="${tab === k ? 'on' : ''}">${v}</button>`).join('')}</div>${body}`;
 };
 
@@ -1449,11 +1471,11 @@ function stageOverview(j) {
   if (!flowOf(j).some(x=>x[0]===k) || j.ops.closed || ['completed','cancelled'].includes(j.status)) return '';
   const s=stageStatus(j,k), blockers=blockersOf(j), missing=projMissing(j);
   const finance=canMoney()?finOf(j):null;
-  return `<section class="card mb"><div class="card-h"><h3>${esc(stageLabel(j))} · ${s.done}/${s.total} tasks</h3>
+  return `<section class="card mb stage-focus"><div class="card-h"><h3>${esc(stageLabel(j))} · ${s.done}/${s.total} tasks</h3>
     <button class="btn sm" data-act="tab" data-t="proj" data-v="workflow">Workflow</button></div><div class="card-b">
     ${stagePlanLine(j,k)}
     ${s.total?`<progress style="width:100%" aria-label="Stage tasks" max="${s.total}" value="${s.done}"></progress>`:''}
-    ${blockers.map(b=>`<div class="down">Blocked · ${esc(b.reason)}</div>`).join('')}
+    ${blockers.map(b=>`<div class="down stage-block">Blocked · ${esc(b.reason)}</div>`).join('')}
     ${s.left.length?`<p>Next checklist item · ${esc(s.left[0].t)}</p>`:''}
     ${missing.length?`<p class="small muted">To review · ${esc(missing.join(' · '))}</p>`:''}
     ${s.left.some(t=>t.pack)?`<details class="mb"><summary>Pending document checks (${s.left.filter(t=>t.pack).length})</summary><ul>${s.left.filter(t=>t.pack).map(t=>`<li>${esc(t.t)}</li>`).join('')}</ul></details>`:''}
@@ -4641,10 +4663,10 @@ function pvCard(l, P) {
   const close = (l.f && l.f.installDate) || l.closeDate || '';
   return `<div class="kcard${PV().open === l.id ? ' sel' : ''}${n && n.late ? ' late' : ''}" draggable="true" data-lead="${l.id}">
     <div class="kc-name"><a href="#/deal/${l.id}" data-act="dealOpen" data-id="${l.id}">${esc(l.title || c.name)}</a></div>
-    <div class="kc-row"><span>Amount:</span> <b>${money(l.value)}</b></div>
+    <div class="deal-value"><b>${money(l.value)}</b>${!closed && n?.due ? `<span class="pill ${n.late?'bad':n.due===ymd(new Date())?'warn':''}">${n.late?'Overdue':n.due===ymd(new Date())?'Today':shortDay(n.due)}</span>`:''}</div>
     ${close ? `<div class="kc-row"><span>${l.f && l.f.installDate ? 'Install date' : 'Close date'}:</span> ${shortDay(close)}</div>` : ''}
     <div class="kc-row kc-assoc" title="Contact">${ico('team')} ${esc(c.name)}</div>
-    ${n ? `<div class="kc-next ${n.late ? 'late' : ''}" title="${esc(n.text)}">${n.late ? '⚠' : '☐'} ${esc(n.text)}${n.due ? ' · ' + shortDay(n.due) : ''}</div>` : ''}
+    ${closed?'':n?`<div class="kc-next ${n.late?'late':''}" title="${esc(n.text)}">${esc(n.text)}${n.late?' · '+shortDay(n.due):''}</div>`:`<div class="kc-next muted">No follow-up set</div>`}
     ${(() => { const j = closed ? leadJob(l) : null; return j ? `<div class="kc-row"><span>Job:</span> <a href="#/job/${j.id}" onclick="event.stopPropagation()">${esc(j.number)}</a></div>` : ''; })()}
     <div class="kc-foot">${on ? `<span class="kc-own"><span class="avatar xs" title="Assigned to ${esc(on)}">${initials(on)}</span>${esc(on.split(' ')[0])}</span>` : '<span class="kc-own muted"><span class="avatar xs none" aria-hidden="true">?</span>Unassigned</span>'}${P.division ? '' : divPill(l.division)}${closed ? '' : `<span class="age ${ac}" title="${d} days in this stage (limit ${stageLimit(l)})">${d}d in stage</span>`}</div>
     <div class="kc-stagebar"><select class="kc-stage-sel" data-act-input="pvStageSel" data-id="${l.id}" aria-label="Stage for ${esc(l.title || c.name)}">${P.stages.map(([k, v]) => `<option value="${k}" ${l.stage === k ? 'selected' : ''}>${esc(v)}</option>`).join('')}${P.stages.some(x => x[0] === l.stage) ? '' : `<option selected>${esc(leadStageName(l))}</option>`}</select><span class="small muted">Status updated ${ago(l.stageAt || l.createdAt)} ago</span></div>
@@ -7950,11 +7972,11 @@ function homeMain() {
   const open = openInvoices(db.invoices.filter(divOK)), overdue = open.filter(i => invStatus(i) === 'overdue');
   const visits = (db.plans || []).filter(p => p.status === 'active' && divOK(p) && p.nextVisit && parseLocal(p.nextVisit) <= addDays(today, 30)), late = visits.filter(p => parseLocal(p.nextVisit) < today);
   const cards = money_ ? [
-    statCard('Estimates awaiting approval', awaiting.length, money(awaiting.reduce((s, e) => s + estMax(e), 0)) + ' in open estimates', '#/estimates', 'View estimates'),
+    statCard('Proposals awaiting approval', awaiting.length, money(awaiting.reduce((s, e) => s + estMax(e), 0)) + ' in open proposals', '#/estimates', 'View proposals'),
     statCard('Jobs unscheduled', unsched.length, unsched.length ? 'Waiting for a date and crew' : 'Everything is on the calendar', '#/schedule', 'Schedule jobs'),
     statCard('Invoices outstanding', money(open.reduce((s, i) => s + invBal(i), 0)), `${open.length} open · ${overdue.length} overdue`, '#/invoices', 'View invoices'),
     statCard('Service plan visits', visits.length, late.length ? `${late.length} past due · next 30 days` : 'Due in the next 30 days', '#/plans', 'View plans'),
-  ].join('') : todayKpis(todayItems()).join('');
+  ].join('') : todayKpis(todayItems().filter(x=>state.div==='all'||!x.div||x.div===state.div)).join('');
   // Period numbers (all from this company's data)
   const pays = db.invoices.filter(i => divOK(i) && !['void','draft'].includes(i.status)).flatMap(i => (i.payments || []).filter(p => inR(p.date, R)));
   const done = db.jobs.filter(j => divOK(j) && j.status === 'completed' && inR(j.completedAt, R)), newL = db.leads.filter(l => divOK(l) && inR(l.createdAt, R));
@@ -8002,7 +8024,7 @@ function hmMobile() {
 ACT.chatOpenM = () => chatsToggle(true);
 { const _homeV3 = ROUTES.home; ROUTES.home = () => {
   if (['tech', 'sub'].includes(myRole())) return _homeV3();
-  let todo = ''; try { const html = todayView(), i = html.indexOf('<div class="card mb"><div class="td-bar">'); const g = html.indexOf('<div class="grid g4 mb">'), kp = (canMoney() || myRole()==='sales') && g >= 0 && g < i ? `<div class="td-kpis" role="group" aria-label="Filter the to-do list">${html.slice(g + '<div class="grid g4 mb">'.length, i).replace(/<\/div>\s*$/, '')}</div>` : ''; todo = i > 0 ? `<h2 class="hm-h2">To do</h2>` + kp + html.slice(i) : ''; } catch (e) { todo = ''; }
+  let todo = ''; try { const html = todayView(), i = html.indexOf('<div class="card mb"><div class="td-bar">'); const g = html.indexOf('<div class="grid g4 mb">'), kp = canMoney() && g >= 0 && g < i ? `<div class="td-kpis" role="group" aria-label="Filter the to-do list">${html.slice(g + '<div class="grid g4 mb">'.length, i).replace(/<\/div>\s*$/, '')}</div>` : ''; todo = i > 0 ? `<h2 class="hm-h2">To do</h2>` + kp + html.slice(i) : ''; } catch (e) { todo = ''; }
   let brief = ''; try { brief = briefCard(); } catch (e) { brief = ''; }
   const hm = homeMain(), k = hm.indexOf('<div class="grid g4 mb hm-cards">');
   if (k < 0) return hm + todo + (brief ? `<div class="mt">${brief}</div>` : '');
@@ -8141,7 +8163,7 @@ function jobHeader(j) {
   <div class="page-head jd-head"><div><h1>${esc(j.title || 'Job')} <span class="chip ${chip[1]}">${chip[0]}</span></h1><p>${esc(j.number)} · ${custLink(j.customerId)} · ${divPill(j.division)}</p></div><div class="row">
     <button class="btn" data-act="jobMsg" data-id="${j.id}"${c.phone || c.email ? '' : ' disabled title="Add a phone or email to this customer"'}>${ico('chat')} Message customer</button>
     ${stepOk ? `<button class="btn primary" data-act="jobStep" data-id="${j.id}" data-s="${next[0]}">${next[2]}</button>` : ''}</div></div>
-  <div class="card mb"><div class="card-b">${tracker}</div></div>`;
+  <div class="card mb job-track"><div class="card-b">${tracker}</div></div>`;
 }
 function jobDetailBody(j) {
   const c = cust(j.customerId), inv = jobInvs(j), locked = inv.some(i => i.status !== 'draft');
@@ -8793,7 +8815,6 @@ ACT.ctText = el => {
       };
     } });
 };
-{ const _c = ROUTES.customer; ROUTES.customer = id => { const html = _c(id), c = byId('customers', id); if (!c) return html; const bar = contactBar(c); const i = html.indexOf('<div class="card'); return bar && i > 0 ? html.slice(0, i) + bar + html.slice(i) : html; }; }
 { const _d = ROUTES.deal; ROUTES.deal = id => { const html = _d(id), l = db.leads.find(x => x.id === id), c = l && byId('customers', l.customerId); if (!c) return html; const bar = contactBar(c); const i = html.indexOf('<div class="card'); return bar && i > 0 ? html.slice(0, i) + bar + html.slice(i) : html; }; }
 
 /* ── Ayuda: asistente que conoce el app (Tas.ai cuando la IA está conectada; guía integrada si no) ── */
