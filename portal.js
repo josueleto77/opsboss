@@ -48,11 +48,11 @@ function renderEstimate() {
     <h2>${esc(r.title)}</h2>
     ${r.validUntil ? `<div class="small ${expired ? '' : 'muted'}" style="${expired ? 'color:#dc2626;font-weight:600' : ''}">${expired ? 'This estimate expired on ' : 'Valid until '}${fDate(r.validUntil)}</div>` : ''}
     ${opts.length > 1 ? `<p class="muted" style="margin-bottom:0">Choose the option you prefer:</p>` : ''}
-    <div class="opts">${opts.map((o, i) => { const ot = total(o.items); return `<button class="opt ${i === sel ? 'on' : ''}" data-opt="${i}">${i === best ? '<span class="badge">Recommended</span>' : ''}<div class="b">${esc(o.name)}</div><div class="pr">${money(ot)}</div>${num(c.apr) && num(c.term) ? `<div class="small muted">or ${money(monthly(ot, num(c.apr), num(c.term)))}/mo financed*</div>` : ''}<div class="small muted">${o.items.length} items</div></button>`; }).join('')}</div>
+    <div class="opts">${opts.map((o, i) => { const ot = total(o.items); return `<button class="opt ${i === sel ? 'on' : ''}" data-opt="${i}">${i === best ? '<span class="badge">Recommended</span>' : ''}<div class="b">${esc(o.name)}</div><div class="pr">${money(ot)}</div><div class="small muted">${o.items.length} items</div></button>`; }).join('')}</div>
     ${prop ? '' : `<h3 style="margin:8px 0">Details — ${esc(opt.name)}</h3>
     ${itemsTable(opt.items)}`}
     ${r.notes ? `<p style="white-space:pre-wrap;background:#f8fafc;border-radius:10px;padding:12px">${esc(r.notes)}</p>` : ''}
-    ${num(c.apr) && num(c.term) ? `<p class="small muted">*Estimated monthly payment over ${c.term} months at ${c.apr}% APR, subject to credit approval.</p>` : ''}
+    
   </div>`}
   ${prop && !expired ? `<div class="pcard noprint" style="text-align:center"><h2 style="margin-top:0">Ready to move forward?</h2><p class="muted">Review your agreement and sign it online — it takes about a minute.</p><button class="btn ok bigbtn" id="toAgree" style="max-width:380px;margin:0 auto">✍ Sign Agreement</button><div style="margin-top:14px"><button class="btn ghost sm" id="declineBtn">Not interested / decline</button></div></div>` : expired ? `<div class="pcard"><p>This estimate has expired. Call us at <b>${esc(c.phone)}</b> and we’ll be glad to update it.</p></div>` : `
   <div class="pcard noprint" id="approveCard">

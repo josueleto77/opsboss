@@ -922,7 +922,7 @@ ROUTES.estimates = () => {
 ROUTES.estimate = id => {
   const e = db.estimates.find(x => x.id === id); if (!e) return '<div class="empty">Estimate not found</div>';
   const k = Math.min(state.tabs['opt' + id] ?? (e.selected ?? 0), e.options.length - 1), opt = e.options[k];
-  const tot = totalOf(opt.items), mo = monthly(tot, num(db.settings.apr), num(db.settings.term));
+  const tot = totalOf(opt.items);
   const editable = e.status !== 'approved';
   const c = cust(e.customerId);
   return `<div class="small muted mb"><a href="#/estimates">Estimates</a> / ${e.number}</div>` + head(`${e.number} · ${esc(e.title)}`, `${custLink(e.customerId)} · ${divPill(e.division)} · Created ${fDate(e.createdAt)} · Valid until ${fDate(parseLocal(e.validUntil))}`,
@@ -932,7 +932,6 @@ ROUTES.estimate = id => {
   <div class="grid g-2-1">
     <div class="card"><div class="card-h"><h3>${editable ? `<input class="inp" style="width:220px;padding:6px 9px" data-act-input="optName" data-id="${e.id}" data-k="${k}" value="${esc(opt.name)}">` : esc(opt.name)}</h3>${editable && e.options.length > 1 ? `<button class="btn sm danger" data-act="delOpt" data-id="${e.id}" data-k="${k}">Delete option</button>` : ''}</div><div class="card-b">${itemsTable(opt.items, editable, `est:${e.id}:${k}`)}</div></div>
     <div>
-      <div class="card"><div class="card-h"><h3>Financing</h3></div><div class="card-b"><div class="kpi" style="padding:0"><div class="l">Estimated monthly payment</div><div class="v">${money(mo)}<span class="small muted">/mo</span></div><div class="s">${db.settings.term} months · ${db.settings.apr}% APR · on ${money(tot)}</div></div><p class="small muted">Set rate and term in Settings. Subject to credit approval.</p></div></div>
       <div class="card mt"><div class="card-h"><h3>Terms</h3></div><div class="card-b form" style="grid-template-columns:1fr">
         <label class="f">Deposit on approval (%)<input type="number" class="inp" data-act-input="estDeposit" data-id="${e.id}" value="${e.deposit || 0}" ${editable ? '' : 'disabled'}></label>
         <label class="f">Valid until<input type="date" class="inp" data-act-input="estValid" data-id="${e.id}" value="${e.validUntil}" ${editable ? '' : 'disabled'}></label>
@@ -951,7 +950,7 @@ function docHTML({ kind, number, date, extraMeta = '', customerId, items, notes,
   ${bodyHTML ?? itemsTable(items, false)}${notes ? `<div style="margin-top:16px;font-size:12.5px;color:#475569;white-space:pre-wrap"><b>Notes:</b> ${esc(notes)}</div>` : ''}${footer}<div style="margin-top:24px;font-size:11.5px;color:#94a3b8">${esc(s.terms)}</div></div>`;
 }
 function previewEstimate(e) {
-  const blocks = e.options.map((o, i) => `<h3 style="margin:20px 0 8px">Option ${i + 1}: ${esc(o.name)} — ${money2(totalOf(o.items))} <span style="font-weight:400;color:#64748b;font-size:13px">· or ${money(monthly(totalOf(o.items), num(db.settings.apr), num(db.settings.term)))}/mo financed</span></h3>${itemsTable(o.items, false)}`).join('');
+  const blocks = e.options.map((o, i) => `<h3 style="margin:20px 0 8px">Option ${i + 1}: ${esc(o.name)} — ${money2(totalOf(o.items))}</h3>${itemsTable(o.items, false)}`).join('');
   const html = docHTML({ kind: 'ESTIMATE', number: e.number, date: 'Date: ' + fDate(e.createdAt), extraMeta: `<br>Valid until: ${fDate(parseLocal(e.validUntil))}`, customerId: e.customerId, items: [], notes: e.notes, bodyHTML: `<h2 style="margin:0">${esc(e.title)}</h2>${blocks}` });
   modal({ title: 'Customer view', wide: true, body: html + `<div style="margin-top:20px;display:flex;gap:40px;flex-wrap:wrap"><div style="flex:1;min-width:200px;border-top:1px solid #cbd5e1;padding-top:6px;font-size:12px;color:#64748b">Customer signature</div><div style="width:160px;border-top:1px solid #cbd5e1;padding-top:6px;font-size:12px;color:#64748b">Date</div></div>`, foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" onclick="window.print()">⎙ Print / PDF</button>` });
 }
@@ -2377,7 +2376,7 @@ const ACT = {
   optTab: el => { state.tabs['opt' + el.dataset.id] = +el.dataset.k; render(); },
   addOpt: el => { const e = byId('estimates', el.dataset.id); const k = state.tabs['opt' + e.id] ?? 0; const names = ['Good', 'Better', 'Best']; e.options.push({ id: uid(), name: names[e.options.length] || 'Option', items: e.options[k].items.map(x => ({ ...x, id: uid() })) }); state.tabs['opt' + e.id] = e.options.length - 1; save(); render(); },
   delOpt: el => { const e = byId('estimates', el.dataset.id); e.options.splice(+el.dataset.k, 1); state.tabs['opt' + e.id] = 0; save(); render(); },
-  sendEst: el => { const e = byId('estimates', el.dataset.id); e.status = 'sent'; e.sentAt = iso(new Date()); const c = cust(e.customerId); log(`Estimate ${e.number} sent to ${c.name}`); emit('estimate.sent', 'estimate', e); save(); render(); modal({ title: 'Estimate marked as sent', body: `<p>Send the estimate to the customer:</p><div class="row"><a class="btn" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(`Your estimate ${e.number} from ${db.settings.company}`)}&body=${encodeURIComponent(`Hi ${c.name},\n\nAttached is your estimate ${e.number} (${e.title}) for ${money(estMax(e))}.\nFinancing options start at ${money(monthly(Math.min(...e.options.map(o => totalOf(o.items))), num(db.settings.apr), num(db.settings.term)))}/mo.\n\nLet us know if you have any questions,\n${db.settings.company}\n${db.settings.phone}`)}">@ Email</a><a class="btn" href="sms:${esc(c.phone)}?body=${encodeURIComponent(`Hi ${c.name}, we just sent your estimate ${e.number} from ${db.settings.company} for ${money(estMax(e))}. Any questions?`)}">✉ SMS</a><button class="btn" data-act="previewEst" data-id="${e.id}">⎙ PDF</button></div>`, foot: '<button class="btn primary" data-dismiss>Done</button>' }); },
+  sendEst: el => { const e = byId('estimates', el.dataset.id); e.status = 'sent'; e.sentAt = iso(new Date()); const c = cust(e.customerId); log(`Estimate ${e.number} sent to ${c.name}`); emit('estimate.sent', 'estimate', e); save(); render(); modal({ title: 'Estimate marked as sent', body: `<p>Send the estimate to the customer:</p><div class="row"><a class="btn" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(`Your estimate ${e.number} from ${db.settings.company}`)}&body=${encodeURIComponent(`Hi ${c.name},\n\nAttached is your estimate ${e.number} (${e.title}) for ${money(estMax(e))}.\n\nLet us know if you have any questions,\n${db.settings.company}\n${db.settings.phone}`)}">@ Email</a><a class="btn" href="sms:${esc(c.phone)}?body=${encodeURIComponent(`Hi ${c.name}, we just sent your estimate ${e.number} from ${db.settings.company} for ${money(estMax(e))}. Any questions?`)}">✉ SMS</a><button class="btn" data-act="previewEst" data-id="${e.id}">⎙ PDF</button></div>`, foot: '<button class="btn primary" data-dismiss>Done</button>' }); },
   approveEst: el => {
     const e = byId('estimates', el.dataset.id), k = +el.dataset.k; e.status = 'approved'; e.selected = k; e.approvedAt = iso(new Date());
     const items = e.options[k].items.map(x => ({ ...x, id: uid() }));
@@ -6613,13 +6612,13 @@ const PR_DEF = {
   bundle: { per: 500, max: 1000 }, discountCapPct: 5,
   brand: { color: '#0b2545', accent: '#f5a524', logo: '', web: 'nexispower.com' },
   // Fotos del proposal: portada por servicio y equipos. Claves planas; las de marca son hvac.<Marca>.<tipo|out|hero>.
-  photos: { 'hero.solar': 'img/proposal/solar-cover.jpg', 'hero.roofing': 'img/proposal/hero-roofing.jpg', 'hero.hvac': 'img/proposal/hvac-cover.jpg', 'solar.panel': 'img/proposal/eq-panel.jpg', 'solar.inverter': 'img/proposal/eq-inverter.jpg', 'solar.battery': 'img/proposal/eq-battery.jpg', 'roofing.material': '', 'hvac.w': 'img/proposal/eq-indoor.jpg', 'hvac.out': 'img/proposal/eq-outdoor.jpg' },
+  photos: { 'hero.solar':'img/proposal/cover-solar-v3.jpg', 'hero.roofing':'img/proposal/cover-roofing-v3.jpg', 'hero.hvac':'img/proposal/cover-hvac-v3.jpg', 'solar.panel':'', 'solar.inverter':'', 'solar.battery':'', 'roofing.material':'', 'hvac.w':'', 'hvac.out':'' },
   solar: { floor: 3.10, ppw: 3.50, panelW: 440, panelModel: 'JA Solar JAM54D41 440 W all-black', inverter: 'Enphase IQ8+ microinverters', battery: 'Enphase IQ Battery 10C', batteryPrice: 15000, deposit: 2000, prodPerKw: 1150, rate: 0.30, escalation: 3, apr: 7.99, termYears: 25,
     warranty: '25-year Enphase microinverter warranty and 25-year panel product & performance warranty from the manufacturers, plus Nexis Power workmanship warranty.' },
   roofing: { waste: 10, cost: 450, band: 50, deposit: 1000, materials: [['GAF Timberline HDZ architectural shingles', 700, 643]], tiers: [[40, 13.5], [35, 10], [0, 8]],
     warranty: 'GAF manufacturer shingle warranty plus Nexis Power workmanship warranty.' },
   hvac: { marginStd: 35, marginPrem: 40, comm: 8, premBonus: 2, tax: 6.25, laborBase: 300, laborHead: 400, laborCond: 650, lineSet: 285.82, lineHide: 367, cable: 65, drain: 6.22, pump: 160,
-    wholeTon: 2650, partialTon: 1125, rebateCap: 8500, heatTerm: 84, heatMax: 50000, deposit: 0,
+    wholeTon: 2650, partialTon: 1125, rebateCap: 8500, heatTerm: 84, heatMax: 25000, deposit: 0,
     warranty: 'Manufacturer parts and compressor warranty (typically 10–12 years when registered), plus Nexis Power workmanship warranty.' },
 };
 // Adders: [clave, nombre, unidad, precio, nota]. Unidades: w ($/W), fix, ea (por unidad), ft (por pie), var (precio a mano), sq ($/square)
@@ -6716,7 +6715,12 @@ function calcHvac(h, P) {
   const cogs = materials + tax + labor + addCost, m = (prem ? H.marginPrem : H.marginStd) / 100, c = (H.comm + (prem ? H.premBonus : 0)) / 100;
   const price = heads ? Math.round(cogs / (1 - m - c)) : 0, k = cogs ? price / cogs : 0;
   const btu = rows.reduce((a, r) => a + r.unit.btu, 0), tons = btu / 12000;
-  const rebate = h.scope === 'none' || !heads ? 0 : Math.min(H.rebateCap, tons * (h.scope === 'partial' ? H.partialTon : H.wholeTon));
+  const rating = num(h.ahriCooling)>0 ? num(h.ahriCooling)/12000 : tons;
+  const nextYear = h.installYear==='2027';
+  const regular = nextYear ? Math.min(7500,rating*(h.scope==='partial'?1000:2350)) :
+    Math.min(H.rebateCap,8500,rating*(h.scope==='partial'?H.partialTon:H.wholeTon));
+  if (heads && ['whole','partial'].includes(h.scope) && !num(h.ahriCooling)) warn.push('Preliminary rebate based on indoor BTUs. Verify AHRI cooling capacity before quoting.');
+  const rebate = !heads || h.scope === 'none' ? 0 : Math.max(0, h.scope === 'enhanced' ? Math.min(16000,num(h.enhancedAmount ?? 16000)) : regular);
   const pricedAdders = adders.map(a => ({ name: a.name, qty: 1, price: Math.round(a.amt * k), cost: a.amt }));
   const eqName = `${h.brand} heat pump system — ${heads} indoor unit${heads === 1 ? '' : 's'} / ${conds} outdoor unit${conds === 1 ? '' : 's'}`;
   return { div: 'hvac', rows, out, heads, conds, prem, indoor, outdoor, acc, tax, labor, adders, cogs, price, cost: cogs, comm: price * c, margin: price * m, btu, tons, rebate, warn, deposit: H.deposit,
@@ -6744,14 +6748,21 @@ function qbCalc(q) {
   if (q.svc.solar) sv.push(calcSolar(q.solar, P)); if (q.svc.roofing) sv.push(calcRoof(q.roofing, P)); if (q.svc.hvac) sv.push(calcHvac(q.hvac, P));
   const extras = pricedExtras(q);
   const sub = sv.reduce((a, s) => a + s.price, 0) + sumBy(extras, x => x.price), bundle = Math.min(P.bundle.max, Math.max(0, sv.length - 1) * P.bundle.per), extra = num(q.discount);
-  const total = Math.max(0, sub - bundle - extra), rebate = sv.reduce((a, s) => a + (s.rebate || 0), 0), warn = sv.flatMap(s => s.warn);
+  const gross = Math.max(0, sub - bundle - extra), warn = sv.flatMap(s => s.warn);
+  const heat = sv.find(s=>s.div==='hvac');
+  const eligible = heat && sub ? Math.max(0,Math.round(heat.price * (gross/sub) * 100)/100) : 0;
+  const incentive = Math.round(Math.min(eligible,heat?.rebate || 0)*100)/100;
+  if (heat) heat.rebate = incentive;
+  const credit = q.hvac?.applyRebate==='yes' ? incentive : 0;
+  const rebate = incentive-credit, total = gross-credit;
+  const rebateName = 'Mass Save · ' + ({whole:'Regular whole-home',partial:'Regular partial-home',enhanced:'Enhanced'}[q.hvac?.scope] || 'Heat pump');
   if (extra && sub && extra > sub * P.discountCapPct / 100) warn.push(`Extra discount is over the ${P.discountCapPct}% cap — needs manager approval.`);
   const deposit = Math.min(total, sv.reduce((a, s) => Math.max(a, s.deposit || 0), 0));
-  return { P, sv, extras, sub, bundle, extra, total, rebate, net: Math.max(0, total - rebate), deposit, comm: sv.reduce((a, s) => a + s.comm, 0), cost: sv.reduce((a, s) => a + s.cost, 0) + sumBy(extras, x => x.cost), warn };
+  return { offerHeat:q.hvac?.payment!=='cash', gross, eligible, credit, rebateName, P, sv, extras, sub, bundle, extra, total, rebate, net: Math.max(0, total - rebate), deposit, comm: sv.reduce((a, s) => a + s.comm, 0), cost: sv.reduce((a, s) => a + s.cost, 0) + sumBy(extras, x => x.cost), warn };
 }
 // Lo que ve el cliente (sin costos ni comisiones).
 function qbPub(q, c) {
-  const P = c.P, pub = { brand: P.brand, services: [], discount: c.bundle + c.extra, discountLabel: c.extra && c.bundle ? 'Bundle & special savings' : c.extra ? 'Special savings' : 'Bundle savings (multiple services)', total: c.total, rebate: c.rebate, net: c.net, deposit: c.deposit, notes: q.notes || '', payments: [], fine: [] };
+  const P = c.P, pub = { credit:c.credit, rebateName:c.rebateName, brand: P.brand, services: [], discount: c.bundle + c.extra, discountLabel: c.extra && c.bundle ? 'Bundle & special savings' : c.extra ? 'Special savings' : 'Bundle savings (multiple services)', total: c.total, rebate: c.rebate, net: c.net, deposit: c.deposit, notes: q.notes || '', payments: [], fine: [] };
   for (const s of c.sv) {
     if (s.div === 'solar') pub.services.push({ div: 'solar', short: 'Solar', title: `${kw(s.W)} kW solar energy system`, headline: `${num(q.solar.panels)} × ${q.solar.panelModel || P.solar.panelModel} with ${P.solar.inverter}`, price: s.price,
       specs: [['System size', `${kw(s.W)} kW DC`], ['Solar panels', `${num(q.solar.panels)} panels`], ['Inverters', P.solar.inverter.replace(' microinverters', '')], ...(num(q.solar.batteries) ? [['Battery backup', `${num(q.solar.batteries)} × ${P.solar.battery}`]] : []), ['Est. production', `${Math.round(s.prod).toLocaleString('en-US')} kWh/yr`], ...(s.offset ? [['Covers your usage', `${Math.round(s.offset * 100)}%`]] : [])],
@@ -6764,27 +6775,28 @@ function qbPub(q, c) {
     if (s.div === 'hvac') pub.services.push({ div: 'hvac', short: 'Heat pumps', title: `${q.hvac.brand} heat pump system`, headline: `${s.heads} indoor unit${s.heads === 1 ? '' : 's'} · ${s.conds} outdoor unit${s.conds === 1 ? '' : 's'} · ${s.tons.toFixed(1)} tons`, price: s.price,
       specs: [...s.rows.map(r => [r.room || HV_TYPE[r.type], `${(r.unit.btu / 1000).toFixed(0)}K BTU ${HV_TYPE[r.type].toLowerCase()}`]), ...s.out.map((o, i) => [`Outdoor unit ${s.out.length > 1 ? i + 1 : ''}`.trim(), `${o.unit.m}${o.unit.hyper ? ' · cold-climate' : ''}`])],
       included: [...coSwap(PR_INC).hvac, ...s.adders.map(a => a.name)], warranty: P.hvac.warranty, lines: s.items.map((it, i) => [i ? it.name : 'Heat pump system — equipment & installation', it.price]),
-      rebate: s.rebate ? { label: `Mass Save heat pump rebate (${q.hvac.scope === 'partial' ? 'partial' : 'whole'}-home)`, amount: s.rebate } : null });
+      rebate: s.rebate ? {label:c.rebateName + (c.credit ? ' (already applied)' : ' (paid separately)'), amount:s.rebate} : null });
   }
   if (pub.services.length) for (const x of c.extras) pub.services[0].lines.push([x.name, x.price]);
-  const apr = num(db.settings.apr), term = num(db.settings.term), net = c.net;
-  pub.payments.push({ title: 'Pay in full', big: money2(c.total), sub: c.deposit ? `${money(c.deposit)} deposit to start, balance at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` : `Due at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` });
-  if (q.svc.hvac && c.sv.find(s => s.div === 'hvac')?.price) { const h = c.sv.find(s => s.div === 'hvac'); const amt = Math.max(0, Math.min(h.price - num(h.rebate), net, P.hvac.heatMax)); if (amt && num(P.hvac.heatTerm) > 0) pub.payments.push({ title: 'Mass Save HEAT Loan · 0% APR', big: `${money(amt / P.hvac.heatTerm)}/mo`, sub: `0% interest for ${P.hvac.heatTerm / 12} years on the heat pump portion (up to ${money(P.hvac.heatMax)}), subject to approval.`, rec: true }); }
-  const loan = qbFinance(c.total);
-  if (loan) { const mo = loan.amount; pub.payments.push({ title: `Finance · ${term / 12} years`, big: `${money2(mo)}/mo`, sub: `Estimated on the full contract at ${apr}% APR for ${term} months, subject to credit approval.`, rec: !q.svc.hvac }); pub.payFrom = { amount: mo, label: 'financing' }; }
+  const loan = qbFinance(c);
+  pub.payments.push({title:'Pay in full',big:money2(c.total),sub:(c.deposit ? money2(c.deposit)+' deposit, balance at completion.' : 'Due at completion.') + (c.credit ? ' Rebate already applied.' : c.rebate ? ' Rebate paid separately if approved.' : '')});
+  if (loan) pub.payments.push({ title:'Mass Save HEAT Loan · 0% APR', big:money2(loan.amount)+'/mo', sub:heatTerms(loan), rec:true });
+
+
   if (q.svc.solar && !q.svc.hvac && c.sv[0]) { const s = c.sv.find(x => x.div === 'solar'); if (s && s.y1) pub.payments.push({ title: 'Value of your solar power', big: `${money(s.y1 / 12)}/mo`, sub: 'Estimated electricity your system makes each month, at today’s utility rates.' }); }
   pub.steps = [['Sign your proposal', 'Approve online in a minute — your price is locked in.'], ...c.sv.map(s => PR_STEPS[s.div]), ['Permits', 'We handle the paperwork and approvals.'], ['Installation', 'Our crews install, clean up and walk you through it.'], ...(q.svc.solar ? [['Turn on & save', 'After utility approval your system goes live.']] : [])];
   pub.why = [['Licensed & insured', 'Massachusetts-licensed for solar, roofing and HVAC.'], ['One team, start to finish', 'Design, permits, installation and support in-house.'], ['Local service', 'A Massachusetts team you can call after the install.']];
   pub.headline = c.sv.length > 1 ? 'Your home energy upgrade' : { solar: 'Your solar energy proposal', roofing: 'Your new roof proposal', hvac: 'Your heat pump proposal' }[c.sv[0]?.div] || 'Your proposal';
   if (q.svc.solar) pub.fine.push(`Solar production and savings are estimates based on ${P.solar.prodPerKw.toLocaleString('en-US')} kWh per kW per year and a ${money2(P.solar.rate)}/kWh utility rate rising ${P.solar.escalation}% a year; actual results vary with weather, shading and utility rates.`);
-  if (c.rebate) pub.fine.push('Rebate amounts are estimates and subject to program approval and funding.');
+  if (c.credit || c.rebate) pub.fine.push(c.rebateName + (c.credit ? ' already deducted once. Do not subtract again.' : ' is not deducted from your contract.') + ' Subject to program eligibility, verification and funding.');
   if (q.svc.roofing) pub.fine.push('Decking or wood replacement beyond what is listed is billed at the listed unit rates after tear-off.');
-  pub.fine.push('Financing is subject to credit approval; monthly amounts are estimates.');
+  if (c.sv.some(x=>x.div==='hvac' && x.rebate) && q.hvac.scope!=='enhanced' && !num(q.hvac.ahriCooling)) pub.fine.push('Preliminary rebate based on indoor capacity. Final amount depends on certified AHRI cooling capacity.');
+  if (loan) pub.fine.push('Financing is subject to credit approval; monthly amounts are estimates.');
   return pub;
 }
 
 /* ---- Estado del cotizador ---- */
-const qbNew = () => { const P = PR(); return { id: null, customerId: '', leadId: '', svc: { solar: true, roofing: false, hvac: false }, solar: { panels: 20, panelW: P.solar.panelW, panelModel: P.solar.panelModel, ppw: P.solar.ppw, batteries: 0, batteryPrice: P.solar.batteryPrice, usage: '', adders: {} }, roofing: { sq: '', waste: P.roofing.waste, mat: 0, pps: '', adders: {} }, hvac: { brand: 'Mitsubishi', tier: 'auto', scope: 'whole', hyper: true, rows: [{ room: 'Living room', type: 'w', btu: 12000 }, { room: 'Primary bedroom', type: 'w', btu: 9000 }], od: [], pumps: 0, adders: {} }, discount: 0, notes: '', tab: 'build' }; };
+const qbNew = () => { const P = PR(); return { id: null, customerId: '', leadId: '', svc: { solar: true, roofing: false, hvac: false }, solar: { panels: 20, panelW: P.solar.panelW, panelModel: P.solar.panelModel, ppw: P.solar.ppw, batteries: 0, batteryPrice: P.solar.batteryPrice, usage: '', adders: {} }, roofing: { sq: '', waste: P.roofing.waste, mat: 0, pps: '', adders: {} }, hvac: { brand: 'Mitsubishi', tier: 'auto', scope: 'whole', applyRebate:'no', enhancedAmount:16000, payment:'heat', hyper: true, rows: [{ room: 'Living room', type: 'w', btu: 12000 }, { room: 'Primary bedroom', type: 'w', btu: 9000 }], od: [], pumps: 0, adders: {} }, discount: 0, notes: '', tab: 'build' }; };
 let QB = null;
 function qbLoad(id, params) {
   if (id) { const e = db.estimates.find(x => x.id === id); if (e && e.proposal && e.proposal.input && (!QB || QB.id !== id)) { QB = { ...qbNew(), ...JSON.parse(JSON.stringify(e.proposal.input)), id }; qbRestore(QB,e.proposal.internal?.alternatives); } else if (e && (!QB || QB.id !== id)) { QB = qbNew(); QB.id = id; QB.customerId = e.customerId; QB.svc = { solar: e.division === 'solar', roofing: e.division === 'roofing', hvac: e.division === 'hvac' }; } }
@@ -6828,7 +6840,13 @@ function qbHvacCard(q, c) {
   return `<div class="card mb qb-svc"><div class="card-h"><h3>❄ HVAC — heat pumps</h3><span class="small muted" id="qbP-hvac">${qbHeadTxt(x)}</span></div><div class="card-b">
     <div class="qb-grid"><label class="f">Brand<select class="inp" data-q="hvac.brand">${HV_BRANDS.map(b => `<option ${h.brand === b ? 'selected' : ''}>${b}</option>`).join('')}</select></label>
     <label class="f">Pricing tier<select class="inp" data-q="hvac.tier">${[['auto', 'Auto (Mitsubishi = premium)'], ['standard', 'Standard'], ['premium', 'Premium']].map(([k, v]) => `<option value="${k}" ${h.tier === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
-    <label class="f">Mass Save rebate<select class="inp" data-q="hvac.scope">${[['whole', 'Whole-home'], ['partial', 'Partial-home'], ['none', 'Not eligible']].map(([k, v]) => `<option value="${k}" ${h.scope === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+    <label class="f">Mass Save rebate<select class="inp" data-q="hvac.scope">${[['whole','Regular · Whole-home'],['partial','Regular · Partial-home'],['enhanced','Enhanced · up to $16,000'],['none','No rebate']].map(([k, v]) => `<option value="${k}" ${h.scope === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+    ${h.scope==='enhanced' ? `<label class="f">Enhanced amount · verify income eligibility<input class="inp" type="number" min="0" max="16000" step="0.01" data-q="hvac.enhancedAmount" value="${num(h.enhancedAmount ?? 16000)}"></label>` : ''}
+    ${h.scope!=='none' ? `<label class="f">Apply rebate to price?<select class="inp" data-q="hvac.applyRebate"><option value="no">No · customer claims separately</option><option value="yes" ${h.applyRebate==='yes'?'selected':''}>Yes · deduct once from price</option></select></label>` : ''}
+    <label class="f">Payment options<select class="inp" data-q="hvac.payment"><option value="heat">Cash + Mass Save HEAT Loan · 0%</option><option value="cash" ${h.payment==='cash'?'selected':''}>Cash only</option></select></label>
+    ${['whole','partial'].includes(h.scope) ? `<label class="f">Installation year<select class="inp" data-q="hvac.installYear"><option value="2026">2026</option><option value="2027" ${h.installYear==='2027'?'selected':''}>2027</option></select></label>
+    <label class="f">AHRI cooling capacity (BTU/h)<input type="number" class="inp" min="1" data-q="hvac.ahriCooling" placeholder="Estimate from indoor units" value="${num(h.ahriCooling)||''}"></label>` : ''}
+    <small>Verify eligible capacity and rebate approval. Enhanced terms shown for 2026 installations only.</small>
     <label class="f">Condensate pumps${qNum('hvac.pumps', h.pumps, 'min="0"')}</label><label class="check full"><input type="checkbox" data-q="hvac.hyper" ${h.hyper ? 'checked' : ''}><span>Prefer cold-climate (hyper-heat) outdoor units</span></label></div>
     <div class="qb-h">Indoor units — one per room/zone</div>
     <div class="qb-rows">${(h.rows || []).map((r, i) => { const u = x.rows.find(y => y.i === i); return `<div class="qb-row"><input class="inp" aria-label="Room for zone ${i+1}" data-q="hvac.rows.${i}.room" value="${esc(r.room || '')}" placeholder="Room">
@@ -6842,11 +6860,14 @@ function qbHvacCard(q, c) {
 // A comparison is private, ephemeral and scoped to the current draft and customer.
 const qbComparisons = new WeakMap();
 const qbInputs = new WeakMap();
-function qbFinance(total) {
-  const {apr,term} = db.settings, rate = Number(apr), months = Number(term);
-  if (apr == null || !String(apr).trim() || !Number.isFinite(rate) || rate < 0 || !Number.isInteger(months) || months <= 0 || !(total > 0)) return null;
-  const amount = monthly(total,rate,months);
-  return Number.isFinite(amount) ? {amount,rate,months} : null;
+function qbFinance(c) {
+  if (!c.offerHeat || !c.eligible) return null;
+  const months=Math.min(84,Math.floor(num(c.P.hvac.heatTerm)));
+  const principal=Math.max(0,Math.min(25000,num(c.P.hvac.heatMax),c.eligible-c.credit-c.rebate,c.net-c.deposit));
+  return principal>0 && months>0 ? {principal,amount:principal/months,months,rate:0,outside:c.total-c.deposit-principal} : null;
+}
+function heatTerms(f) {
+  return money2(f.principal)+' for eligible HVAC after incentives · '+f.months+' months. '+money2(f.outside)+' outside loan after deposit. Subject to approval.';
 }
 function qbKeep(q,options,slot=options.length) {
   qbComparisons.set(q,{customer:q.customerId, options, slot, net:options[0].net,
@@ -6879,9 +6900,10 @@ function qbSelect(q,options,index) {
   return true;
 }
 function qbOption(q,c) {
-  const services = qbPub(q,c).services.map(({title,headline,lines,specs,warranty,savings}) =>
+  const preview = qbPub(q,c);
+  const services = preview.services.map(({title,headline,lines,specs,warranty,savings}) =>
     ({title,headline,lines:lines.map(([name])=>name),specs,warranty:warranty||'',savings:(savings||[]).slice(0,2)}));
-  const option={ services, total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit, finance:qbFinance(c.total) };
+  const option={ services, photos:(preview.equipment||[]).filter(x=>/^https:\/\//i.test(x.img)).map(x=>[x.name,x.img]), total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit, credit:c.credit, rebateName:c.rebateName, finance:qbFinance(c) };
   qbInputs.set(option,JSON.parse(JSON.stringify(q)));
   return option;
 }
@@ -6905,17 +6927,17 @@ function qbBoard(options) {
         <strong>${money2(o.net)}</strong> Estimated net
         <p class="qo-diff">${!i?'Comparison baseline':diff===0?'Same net as A':money2(Math.abs(diff))+(diff>0?' more':' less')+' than A'}</p>
         ${o.discount ? row('Discount included',money2(o.discount)) : ''}
-        ${row('Contract total',money2(o.total))}${row('Estimated rebates',money2(o.rebate))}
+        ${row('Contract total',money2(o.total))}${o.credit || o.rebate ? row(o.rebateName+(o.credit?' · already applied':' · separate'),money2(o.credit||o.rebate)) : ''}
         ${o.deposit ? row('Deposit toward total',money2(o.deposit)) : ''}
-        ${o.finance ? `<div class="qo-loan"><b>${money2(o.finance.amount)}/mo</b><br>${o.finance.rate}% APR · ${o.finance.months} months<br>Estimate on the full contract, subject to approval.</div>` : ''}
+        ${o.finance ? `<div class="qo-loan"><b>${money2(o.finance.amount)}/mo</b><br>Mass Save HEAT Loan · 0% APR · ${o.finance.months} months<br>${esc(heatTerms(o.finance))}</div>` : ''}
         ${o.services.filter(s=>s.savings.length).map(s=>`<h4>Solar savings estimates</h4>${s.savings.map(pair=>row(...pair)).join('')}`).join('')}
       </div>
-      <div data-pane="1" hidden>${o.services.map(s=>`<h4>${esc(s.title)}</h4>${s.specs.map(pair=>row(...pair)).join('')}<ul>${s.lines.map(name=>`<li>${esc(name)}</li>`).join('')}</ul>`).join('')}</div>
+      <div data-pane="1" hidden>${(o.photos||[]).map(([name,url])=>`<img src="${esc(url)}" alt="${esc(name)}" referrerpolicy="no-referrer" loading="lazy" style="width:100%;height:130px;object-fit:contain"><small>${esc(name)} · series reference</small>`).join('')}${o.services.map(s=>`<h4>${esc(s.title)}</h4>${s.specs.map(pair=>row(...pair)).join('')}<ul>${s.lines.map(name=>`<li>${esc(name)}</li>`).join('')}</ul>`).join('')}</div>
       <div data-pane="2" hidden>${o.services.map(s=>`<h4>${esc(s.title)}</h4><p>${esc(s.warranty || 'Ask your representative for coverage details.')}</p>`).join('')}<p>Confirm coverage and registration requirements in the final agreement.</p></div>
       <button type="button" class="btn" aria-pressed="false" data-prefer="${i}">Select option ${'ABC'[i]}</button>
     </article>`;
     }).join('')}</div>
-    <p>Estimated net equals the contract total less eligible rebates. Discounts are already included. Savings are estimates. Selecting an option does not sign an agreement or place an order.</p>
+    <p>Estimated net equals the contract total less only rebates paid separately. Discounts are already included. Savings are estimates. Selecting an option does not sign an agreement or place an order.</p>
     <footer><span role="status" id="qoChoice">Select an option to review.</span><button type="button" class="btn primary" data-apply disabled>Return to editor</button></footer>`;
 }
 function qbBoardControls(dialog,draft,options) {
@@ -6972,6 +6994,10 @@ function qbReview(q, c) {
   }
   if (q.extras?.includes('battery') && (!q.svc.solar || num(q.solar.batteries) < 1)) issues.push('Select solar and enter battery quantity or remove Battery.');
   if (c.extra < 0 || c.total <= 0 || !Number.isFinite(c.total)) issues.push('Check the discount and total.');
+  if (q.svc.hvac && q.hvac.scope==='enhanced') {
+    const value=Number(q.hvac.enhancedAmount ?? 16000);
+    if (!(value>0 && value<=16000 && value<=c.eligible && Number(value.toFixed(2))===value)) issues.push('Enter an Enhanced amount up to $16,000 within the eligible HVAC cost.');
+  }
   if (c.rebate > c.total) issues.push('Estimated rebates exceed the contract. Review eligibility.');
   return issues;
 }
@@ -6989,7 +7015,9 @@ function qbNums(q, c) {
     ${c.extras.map(x => `<div class="qb-l"><span>${esc(x.name)}</span><b>${money2(x.price)}</b></div>`).join('')}
     ${c.bundle ? `<div class="qb-l up"><span>Bundle savings</span><b>−${money2(c.bundle)}</b></div>` : ''}
     ${c.extra ? `<div class="qb-l up"><span>Extra discount</span><b>−${money2(c.extra)}</b></div>` : ''}
+    ${c.credit ? `<div class="qb-l"><span>Before rebate</span><b>${money2(c.gross)}</b></div><div class="qb-l up"><span>${esc(c.rebateName)}</span><b>−${money2(c.credit)}</b></div>` : ''}
     <div class="qb-tot"><span>Contract total</span><b>${money2(c.total)}</b></div>
+    ${qbFinance(c) ? `<div class="qb-l"><span>HEAT Loan · 0%</span><b>${money2(qbFinance(c).amount)}/mo</b></div><small>${esc(heatTerms(qbFinance(c)))}</small>` : ''}
     ${c.rebate ? `<div class="qb-l up"><span>Est. rebates</span><b>−${money2(c.rebate)}</b></div><div class="qb-l b"><span>Estimated net</span><b>${money2(c.net)}</b></div>` : ''}
     ${c.deposit ? `<div class="qb-l small muted"><span>Deposit to start</span><span>${money2(c.deposit)}</span></div>` : ''}
     ${[...issues, ...c.warn].map(w => `<div class="qb-warn">⚠ ${esc(w)}</div>`).join('')}
@@ -7050,7 +7078,8 @@ ROUTES['quote:after'] = () => {
     } c.sv.forEach(s => { const h = $('#qbP-' + s.div); if (h) h.textContent = qbHeadTxt(s); }); };
   root.onchange = e => { const el = e.target.closest('[data-q]'); if (!el) return; qbSetPath(QB, el.dataset.q, qbVal(el));
     // Los campos de texto ya actualizaron los totales al escribir; re-dibujar aquí se comería el siguiente clic.
-    if (el.tagName !== 'SELECT' && el.type !== 'checkbox' && el.dataset.q !== 'solar.batteries') { const a = el.closest('.qb-ad'); if (a) a.classList.toggle('on', !!num(el.value)); return; } if (el.dataset.q === 'hvac.brand') { QB.hvac.od = []; QB.hvac.rows.forEach(r => { if (!hvTypes(QB.hvac.brand).some(t => t[0] === r.type)) r.type = 'w'; const b = hvBtus(QB.hvac.brand, r.type); if (!b.includes(num(r.btu))) r.btu = b.find(x => x >= num(r.btu)) || b[b.length - 1]; }); }
+    if (el.tagName !== 'SELECT' && el.type !== 'checkbox' && el.dataset.q !== 'solar.batteries') { const a = el.closest('.qb-ad'); if (a) a.classList.toggle('on', !!num(el.value)); return; } if (/^hvac\.(brand|hyper|rows|od)/.test(el.dataset.q) && !el.dataset.q.endsWith('.room')) QB.hvac.ahriCooling='';
+    if (el.dataset.q === 'hvac.brand') { QB.hvac.od = []; QB.hvac.rows.forEach(r => { if (!hvTypes(QB.hvac.brand).some(t => t[0] === r.type)) r.type = 'w'; const b = hvBtus(QB.hvac.brand, r.type); if (!b.includes(num(r.btu))) r.btu = b.find(x => x >= num(r.btu)) || b[b.length - 1]; }); }
     if (/^hvac\.rows\.\d+\.type$/.test(el.dataset.q)) { const r = QB.hvac.rows[+el.dataset.q.split('.')[2]], b = hvBtus(QB.hvac.brand, r.type); if (!b.includes(num(r.btu))) r.btu = b.find(x => x >= num(r.btu)) || b[b.length - 1]; QB.hvac.od = []; }
     if (/^hvac\.rows/.test(el.dataset.q) || el.dataset.q === 'hvac.hyper') QB.hvac.od = el.dataset.q.startsWith('hvac.od') ? QB.hvac.od : [];
     const y = scrollY; render(); scrollTo(0, y); };
@@ -7065,6 +7094,7 @@ function qbSave(go) {
   for (const x of c.extras) items.push({ id: uid(), name: x.name, price: x.price, cost: x.cost, qty: 1 });
   if (c.bundle) items.push({ id: uid(), name: 'Bundle savings (multiple services)', qty: 1, price: -c.bundle, cost: 0 });
   if (c.extra) items.push({ id: uid(), name: 'Special savings', qty: 1, price: -c.extra, cost: 0 });
+  if (c.credit) items.push({id:uid(),name:c.rebateName+' rebate already applied',qty:1,price:-c.credit,cost:0});
   const title = c.sv.map(s => s.div === 'solar' ? `Solar ${kw(s.W)} kW` : s.div === 'roofing' ? `Roof replacement ${s.sq} sq` : `Heat pumps ${s.heads} zone${s.heads === 1 ? '' : 's'}`).concat((q.extras || []).filter(x => !(x === 'battery' && c.sv.some(s => s.div === 'solar' && num(q.solar && q.solar.batteries)))).map(x => QB_EXTRA_LABEL[x] || x)).join(' + ');
   let e = q.id && db.estimates.find(x => x.id === q.id);
   if (e && e.status === 'approved') { toast('This proposal is already signed — start a new one to change it'); return null; }
@@ -7082,7 +7112,7 @@ function qbSave(go) {
   e.notes = q.notes || '';
   const author = (cloud.on && (db.techs.find(t => t.id === cloud.techId) || {}).name) || '';
   if (!e.proposal || !e.salesRepId) e.salesRepId=db.leads.find(l=>l.id===q.leadId && l.customerId===q.customerId)?.owner || e.salesRepId || '';
-  e.proposal = { v: 1, input: JSON.parse(JSON.stringify({ ...q, id: undefined, tab: 'build' })), pub, internal: { review:{extra:c.extra,sub:c.sub,rows:c.sv.map(({div,price,cost})=>({div,price,cost}))}, alternatives: qbArchive(q), comm: Math.round(c.comm * 100) / 100, cost: Math.round(c.cost * 100) / 100, rebate: c.rebate, services: c.sv.map(s => ({ div: s.div, price: s.price, comm: s.comm })) }, by: author || me(), at: iso(new Date()) };
+  e.proposal = { v: 1, input: JSON.parse(JSON.stringify({ ...q, id: undefined, tab: 'build' })), pub, internal: { review:{extra:c.extra,sub:c.sub,rows:c.sv.map(({div,price,cost})=>({div,price,cost}))}, alternatives: qbArchive(q), comm: Math.round(c.comm * 100) / 100, cost: Math.round(c.cost * 100) / 100, credit:c.credit, rebate: c.rebate, services: c.sv.map(s => ({ div: s.div, price: s.price, comm: s.comm })) }, by: author || me(), at: iso(new Date()) };
   if (q.leadId) { const l = db.leads.find(x => x.id === q.leadId); if (l) { l.estimateId = e.id; l.value = c.total; if (!CLOSED.includes(l.stage)) { l.stage = 'proposal'; l.stageAt = iso(new Date()); } } }
   log(`Proposal ${e.number} saved for ${cust(e.customerId).name} — ${money(c.total)}`); save(); toast(`Proposal ${e.number} saved`);
   if (go) location.hash = go.replace('{id}', e.id);
@@ -7151,8 +7181,8 @@ Object.assign(ACT, {
   },
   qbSvc: el => { QB.svc[el.dataset.k] = !QB.svc[el.dataset.k]; render(); },
   qbSet: el => { qbSetPath(QB, el.dataset.p, num(el.dataset.v)); render(); },
-  qbRowAdd: el => { const t = el.dataset.t, b = hvBtus(QB.hvac.brand, t); QB.hvac.rows.push({ room: t === 'a' ? 'Whole floor (ducted)' : 'Room ' + (QB.hvac.rows.length + 1), type: t, btu: t === 'a' ? (b.find(x => x >= 24000) || b[0]) : (b.find(x => x >= 9000) || b[0]) }); QB.hvac.od = []; render(); },
-  qbRowDel: el => { QB.hvac.rows.splice(+el.dataset.i, 1); QB.hvac.od = []; render(); },
+  qbRowAdd: el => { const t = el.dataset.t, b = hvBtus(QB.hvac.brand, t); QB.hvac.rows.push({ room: t === 'a' ? 'Whole floor (ducted)' : 'Room ' + (QB.hvac.rows.length + 1), type: t, btu: t === 'a' ? (b.find(x => x >= 24000) || b[0]) : (b.find(x => x >= 9000) || b[0]) }); QB.hvac.ahriCooling=""; QB.hvac.od = []; render(); },
+  qbRowDel: el => { QB.hvac.rows.splice(+el.dataset.i, 1); QB.hvac.ahriCooling=""; QB.hvac.od = []; render(); },
   qbNew: () => confirmDlg('Discard unsaved changes and start a new proposal?', () => { QB = qbNew(); location.hash = '#/quote'; render(); }),
   qbTab: el => { QB.tab = el.dataset.t; render(); },
   qbSave: qbCommit,
@@ -7371,15 +7401,36 @@ const PH_SLOTS = [
   ['Roofing & HVAC (generic)', [['roofing.material', 'Roofing material'], ['hvac.w', 'Wall unit (any brand)'], ['hvac.out', 'Outdoor unit (any brand)']]],
 ];
 const phAbs = u => { u = String(u || '').trim(); if (!u) return ''; try { return new URL(u, location.href).href; } catch (e) { return ''; } };
-const phGet = (P, k) => phAbs((P.photos || {})[k]);
+const phGet = (P,k) => {
+  const url=P.photos?.[k];
+  return phAbs(/^img\/proposal\/(?:eq-(?:panel|inverter|battery|indoor|outdoor)|solar-cover|hero-roofing|hvac-cover)\.jpg$/.test(url) ? PR_DEF.photos[k] : url);
+};
+const seriesPhotos = {
+  'Fujitsu ASUH12KPAS': 'https://hirschcontent.com/images/Fujitsu_ASUH12KPAS.jpg',
+  'Mitsubishi MSZ-FX12NL': 'https://www.acunitsforless.com/cdn/shop/files/mitsubishi-msz-fx12nl-muz-fx12nlhz-12000-btu-299-seer2-wall-mounted-hyper-heating-heat-pump-systemmitsubishiacunitsforless-9508376.png?v=1768335135&width=1214',
+  'JA Solar JAM54D41 440': 'https://solarscouts.de/media/image/product/6142/lg/ja-solar-440w-jam54d41-bifazial-fullblack-n-type-glas-glas.png',
+  'Midea MSEHU-': 'https://productcatalog.sheret.com/DocServer/DSAnonDownloadServlet?action=image&key=DS02881f7a-f31a-444d-8b7d-2b4004ba73b9&page=1&type=product-images',
+  'Enphase IQ8+': 'https://enphase.com/sites/default/files/2023-03/IQ8PLUS-72-M-US_1.png',
+  'Enphase IQ Battery 10C': 'https://enphase.com/sites/default/files/styles/max_size_2800xauto_/public/2025-04/5.png?itok=b53UA3CY',
+  'GAF Timberline HDZ': 'https://www.gaf.ca/-/media/images/content/card-with-link/card-image/gaf/plan-design/tile_charcoal-high-res.png?as=0&hash=09E1AEE3B269EA8BDEC4710152E39492&width=509',
+  'Quilt QI1-': 'https://quilt-pumps.transforms.svdcdn.com/production/general/Slideshow-Better-Climate/Slideshow-idu-square-3.png?auto=format&crop=focalpoint&dm=1745332453&fit=crop&fp-x=0.5&fp-y=0.5&h=1920&q=80&s=e33c56b2492249215b0dbd754b45bd3e&w=2880',
+  'Mitsubishi MSZ-GX': 'https://gotductless.com/cdn/shop/files/GX-small_chassis_on_wall-1000x667_150.png?v=1743134132&width=4096',
+  'Mitsubishi MXZ-SM': 'https://mitsubishicomfort.com/_next/image?q=90&url=https%3A%2F%2Fmetus-cms-dev.s3.us-east-2.amazonaws.com%2FSMART_MULTI_Heat_Pump_MXZ_SM_5ecc997103.webp&w=3840',
+  'Fujitsu AOUH18KWAS2': 'https://d3nq8rpsskbdh6.cloudfront.net/userfiles/product/images/ao/uh/18/aouh18kwas2-fujimg1_medium.jpg',
+  'Midea MO4HX-H27B-2A': 'https://cdn11.bigcommerce.com/s-p59otkdku4/images/stencil/1000x1000/products/209/616/Midea_MO4HX-H27B-2A_-_Heat_Pump_Outdoor_Unit_-_2.25_Ton__70777.1758327400.jpg?c=1',
+};
+function seriesPhoto(model) {
+  const key=Object.keys(seriesPhotos).find(k=>String(model).toLowerCase().startsWith(k.toLowerCase()));
+  return key ? seriesPhotos[key] : '';
+}
 function phEquipment(q, c) {
   const P = c.P, eq = []; let hero = '';
   for (const s of c.sv) {
     if (s.div === 'solar') {
       hero = hero || phGet(P, 'hero.solar');
-      eq.push({ div: 'solar', label: 'Solar panels', name: q.solar.panelModel || P.solar.panelModel, spec: `${num(q.solar.panels)} panels · ${kw(s.W)} kW system`, img: phGet(P, 'solar.panel') });
-      eq.push({ div: 'solar', label: 'Inverters', name: P.solar.inverter, spec: /micro/i.test(P.solar.inverter) ? 'One under every panel — panel-level monitoring' : 'Converts solar power for your home', img: phGet(P, 'solar.inverter') });
-      if (num(q.solar.batteries)) eq.push({ div: 'solar', label: 'Battery backup', name: P.solar.battery, spec: `${num(q.solar.batteries)} batter${num(q.solar.batteries) === 1 ? 'y' : 'ies'} · keeps power on in an outage`, img: phGet(P, 'solar.battery') });
+      eq.push({ div: 'solar', label: 'Solar panels', name: q.solar.panelModel || P.solar.panelModel, spec: `${num(q.solar.panels)} panels · ${kw(s.W)} kW system`, img: phGet(P, 'solar.panel') || seriesPhoto(q.solar.panelModel || P.solar.panelModel) });
+      eq.push({ div: 'solar', label: 'Inverters', name: P.solar.inverter, spec: /micro/i.test(P.solar.inverter) ? 'One under every panel — panel-level monitoring' : 'Converts solar power for your home', img: phGet(P, 'solar.inverter') || seriesPhoto(P.solar.inverter) });
+      if (num(q.solar.batteries)) eq.push({ div: 'solar', label: 'Battery backup', name: P.solar.battery, spec: `${num(q.solar.batteries)} batter${num(q.solar.batteries) === 1 ? 'y' : 'ies'} · keeps power on in an outage`, img: phGet(P, 'solar.battery') || seriesPhoto(P.solar.battery) });
     }
     if (s.div === 'roofing') {
       hero = hero || phGet(P, 'hero.roofing');
@@ -7392,11 +7443,11 @@ function phEquipment(q, c) {
       s.rows.forEach(r => { (byType[r.type] = byType[r.type] || []).push(r); });
       for (const [t, rs] of Object.entries(byType)) {
         const models = [...new Set(rs.map(r => r.unit.m))];
-        eq.push({ div: 'hvac', label: `Indoor · ${HV_TYPE[t] || t}${rs.length > 1 ? ` × ${rs.length}` : ''}`, name: `${b} ${models.join(' / ')}`, spec: rs.map(r => `${(r.unit.btu / 1000).toFixed(0)}K BTU${r.room ? ' · ' + r.room : ''}`).join(', '), img: phGet(P, bk + t) || (t === 'w' ? phGet(P, 'hvac.w') : '') });
+        eq.push({ div: 'hvac', label: `Indoor · ${HV_TYPE[t] || t}${rs.length > 1 ? ` × ${rs.length}` : ''}`, name: `${b} ${models.join(' / ')}`, spec: rs.map(r => `${(r.unit.btu / 1000).toFixed(0)}K BTU${r.room ? ' · ' + r.room : ''}`).join(', '), img: phGet(P, bk + t) || (models.every(m=>seriesPhoto(b+' '+m)===seriesPhoto(b+' '+models[0])) ? seriesPhoto(b+' '+models[0]) : '') });
       }
       const byM = {};
       s.out.forEach(o => { (byM[o.unit.m] = byM[o.unit.m] || []).push(o); });
-      for (const [m, os] of Object.entries(byM)) eq.push({ div: 'hvac', label: `Outdoor unit${os.length > 1 ? ` × ${os.length}` : ''}`, name: `${b} ${m}`, spec: [os[0].unit.z > 1 ? `Multi-zone (up to ${os[0].unit.z} rooms)` : 'Single-zone', os[0].unit.hyper ? 'cold-climate heat pump' : 'heat pump'].join(' · '), img: phGet(P, bk + 'out') || phGet(P, 'hvac.out') });
+      for (const [m, os] of Object.entries(byM)) eq.push({ div: 'hvac', label: `Outdoor unit${os.length > 1 ? ` × ${os.length}` : ''}`, name: `${b} ${m}`, spec: [os[0].unit.z > 1 ? `Multi-zone (up to ${os[0].unit.z} rooms)` : 'Single-zone', os[0].unit.hyper ? 'cold-climate heat pump' : 'heat pump'].join(' · '), img: phGet(P, bk + 'out') || seriesPhoto(b+' '+m) });
     }
   }
   return { hero, equipment: eq };
@@ -7452,7 +7503,7 @@ const CO_DEF = {
   workRoofing: '10', workSolar: '', workHvac: '',
 };
 const LIB_DEF = [
-  { key: 'gaf-hdz', match: 'Timberline HDZ', div: 'roofing', brand: 'GAF', name: 'Timberline HDZ®', kind: 'Shingle', logo: 'img/proposal/logo-gaf.png', photo: 'img/proposal/roof-shingle-detail.jpg', cover: 'img/proposal/roof-cover.jpg',
+  { key: 'gaf-hdz', match: 'Timberline HDZ', div: 'roofing', brand: 'GAF', name: 'Timberline HDZ®', kind: 'Shingle', logo: 'img/proposal/logo-gaf.png', photo: seriesPhoto('GAF Timberline HDZ'), cover: '',
     desc: 'Timberline HDZ® architectural shingles from GAF, made with LayerLock™ Technology and the StrikeZone™ nailing area for a more secure installation, with a Class A fire rating and wind protection with no maximum wind speed limit.',
     why: { title: 'Why Timberline HDZ®', sub: 'Timberline HDZ® · LayerLock™ Technology', kicker: 'LayerLock™ Technology', head: 'Every nail where it belongs, and layers that hold together',
       body: 'LayerLock™ mechanically fuses the common bond between the overlapping layers of each shingle. That added strength makes room for the StrikeZone™ nailing area, which GAF calls the industry’s widest, so our crew can nail each shingle exactly where it should be.',
@@ -7471,21 +7522,21 @@ const LIB_DEF = [
       foot: 'Source: enphase.com. See Enphase’s limited warranty for complete coverage and restrictions.' },
     mfg: { brand: 'Enphase', title: 'Enphase 25-year limited warranty', body: 'Your IQ8 microinverters are covered by Enphase’s 25-year limited warranty.', bullets: [] },
     warr: [['Enphase IQ8 microinverters', '25 years']] },
-  { key: 'mitsubishi', match: 'Mitsubishi', div: 'hvac', brand: 'Mitsubishi Electric', name: 'Hyper-Heat heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-mitsubishi.png', photo: 'img/proposal/hvac-outdoor-winter.jpg',
+  { key: 'mitsubishi', match: 'Mitsubishi', div: 'hvac', brand: 'Mitsubishi Electric', name: 'Hyper-Heat heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-mitsubishi.png', photo: '',
     desc: 'Ductless and ducted heat pumps from Mitsubishi Electric that heat and cool your home room by room, with inverter-driven compressors that adjust their speed instead of switching on and off.',
     why: { title: 'Why Mitsubishi Electric', sub: 'Hyper-Heat (H2i®) technology', kicker: 'Hyper-Heat technology', head: 'Built for New England winters',
       body: 'Mitsubishi Electric Hyper-Heat (H2i®) outdoor units are designed to keep heating your home on the coldest days, while the same system cools in summer.',
       bullets: ['Hyper-Heat models are designed to heat in outdoor temperatures as low as -13°F', 'Inverter-driven compressors run quietly and efficiently', 'Each room can have its own temperature', 'One system for heating and cooling'],
       tiles: [['-13°F', 'Cold-climate heating', 'Hyper-Heat outdoor units are designed to operate in temperatures down to -13°F.'], ['Room by room', 'Zoned comfort', 'Each indoor unit has its own controls and setpoint.']],
       foot: 'Performance varies by model, installation and conditions. Source: mitsubishicomfort.com. See Mitsubishi Electric’s limited warranty for coverage and registration requirements.' } },
-  { key: 'midea', match: 'Midea', div: 'hvac', brand: 'Midea', name: 'ductless heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-midea.png', photo: 'img/proposal/hvac-outdoor-winter.jpg',
+  { key: 'midea', match: 'Midea', div: 'hvac', brand: 'Midea', name: 'ductless heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-midea.png', photo: '',
     desc: 'Ductless heat pumps from Midea that heat and cool your home room by room, with inverter compressors that adjust their speed to hold a steady temperature.',
     why: { title: 'Why Midea', sub: 'Inverter heat pumps', kicker: 'Inverter heat pump technology', head: 'Efficient comfort in every season',
       body: 'Midea heat pumps use variable-speed inverter compressors, so they heat in winter and cool in summer with one quiet, efficient system.',
       bullets: ['Inverter compressors adjust speed instead of switching on and off', 'Cold-climate models available for New England winters', 'Each room can have its own temperature', 'One system for heating and cooling'],
       tiles: [['Inverter', 'Variable speed', 'The compressor ramps up and down to match what each room needs.'], ['Room by room', 'Zoned comfort', 'Each indoor unit has its own controls and setpoint.']],
       foot: 'Performance varies by model, installation and conditions. Source: midea.com. See Midea’s limited warranty for coverage and registration requirements.' } },
-  { key: 'fujitsu', match: 'Fujitsu', div: 'hvac', brand: 'Fujitsu General', name: 'AIRSTAGE heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-fujitsu.png', photo: 'img/proposal/hvac-outdoor-winter.jpg',
+  { key: 'fujitsu', match: 'Fujitsu', div: 'hvac', brand: 'Fujitsu General', name: 'AIRSTAGE heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-fujitsu.png', photo: '',
     desc: 'Ductless and ducted heat pumps from Fujitsu General that heat and cool your home room by room, with inverter compressors and cold-climate models built for New England.',
     why: { title: 'Why Fujitsu General', sub: 'Inverter heat pumps', kicker: 'Inverter heat pump technology', head: 'Quiet, efficient heating and cooling',
       body: 'Fujitsu General heat pumps use inverter-driven compressors, and their cold-climate models are designed to keep heating through New England winters while the same system cools in summer.',
@@ -7522,6 +7573,7 @@ function propV2(q, c, pub) {
     s.work = fillCo(work(s.div), coName); s.incl = fillCo(INCL[s.div], coName); s.notIncl = NOT_INCL[s.div];
     if (s.div === 'roofing') {
       const L = libFind('roofing', sv.mat[0]), pr = prodOf(L, { brand: '', name: sv.mat[0], kind: 'Shingle', desc: '' });
+      pr.photo = phGet(P,'roofing.material') || pr.photo;
       s.noun = 'roof'; s.pageTitle = 'Your new roof'; s.coverKick = 'Roof replacement'; s.product = pr;
       s.glance = [['Your roof', pr.brand || 'New roof', pr.brand ? pr.name : pr.name], ['Roof area', `${sv.sq} sq`, 'full replacement'], ['Your price', money(s.price), 'installed']];
       s.stats = [['Roof area', `${sv.sq} squares`, 'measured from your roof report'], ['Material ordered', `${sv.adj} squares`, 'includes cutting waste'], ['Scope', 'Full replacement', 'tear-off to the deck']];
@@ -7529,12 +7581,12 @@ function propV2(q, c, pub) {
       s.lines = s.lines.map((l, i) => i ? l : [`Roof replacement · ${[pr.brand, pr.name].filter(Boolean).join(' ')}`, l[1], `${sv.sq} squares of roof area`]);
       if (L) { s.why = L.why; s.mfg = L.mfg; s.warr = [...(L.warr || [])]; }
       s.warr = [...(s.warr || []), [`${coName} workmanship`, C.workRoofing ? `${C.workRoofing} years` : 'Per agreement']];
-      hero = hero || (L && L.cover ? phAbs(L.cover) : '') || pr.photo || phGet(P, 'hero.roofing');
+      hero = hero || (L && L.cover ? phAbs(L.cover) : '') || phGet(P, 'hero.roofing');
     }
     if (s.div === 'solar') {
       const L = libFind('solar', P.solar.inverter), panel = libFind('solar', q.solar.panelModel || P.solar.panelModel);
       s.noun = 'solar system'; s.pageTitle = s.title.replace(/^\w/, ch => ch.toUpperCase()); s.coverKick = 'Solar energy system';
-      s.product = prodOf(panel || L, { brand: '', name: q.solar.panelModel || P.solar.panelModel, kind: 'Solar panels', desc: `${num(q.solar.panels)} high-efficiency panels with ${P.solar.inverter}.` });
+      s.product = prodOf(panel, { brand: '', name: q.solar.panelModel || P.solar.panelModel, kind: 'Solar panels', desc: `${num(q.solar.panels)} high-efficiency panels with ${P.solar.inverter}.` });
       s.glance = [['Your system', `${kw(sv.W)} kW`, `${num(q.solar.panels)} panels`], ['Est. production', `${Math.round(sv.prod).toLocaleString('en-US')} kWh`, 'per year'], ['Your price', money(s.price), 'installed']];
       s.stats = s.specs.map(([l, v]) => [l, v]);
       s.layersTitle = 'Your system, piece by piece'; s.layers = [['Solar panels', `${num(q.solar.panels)} × ${q.solar.panelModel || P.solar.panelModel}`], ['Racking & flashing', 'Rails and flashed roof attachments that keep your roof watertight'], ['Inverters', P.solar.inverter], ...(num(q.solar.batteries) ? [['Battery backup', `${num(q.solar.batteries)} × ${P.solar.battery}`]] : []), ['Monitoring', 'Production monitoring app on your phone'], ['Utility connection', 'Interconnection and net metering with your utility']];
@@ -7547,7 +7599,6 @@ function propV2(q, c, pub) {
       const L = libFind('hvac', q.hvac.brand);
       s.noun = 'heat pump system'; s.pageTitle = s.title; s.coverKick = 'Heat pump system';
       s.product = prodOf(L, { brand: q.hvac.brand, name: 'heat pump system', kind: 'Heat pump', desc: s.headline });
-      if (L && !s.product.photo) s.product.photo = phGet(P, `hvac.${q.hvac.brand}.hero`);
       s.glance = [['Your system', q.hvac.brand, `${sv.heads} indoor · ${sv.conds} outdoor`], ['Capacity', `${sv.tons.toFixed(1)} tons`, `${sv.heads} room${sv.heads === 1 ? '' : 's'}`], ['Your price', money(s.price), s.rebate ? `before ${money(s.rebate.amount)} rebate` : 'installed']];
       s.stats = [['Indoor units', String(sv.heads), 'one per zone'], ['Outdoor units', String(sv.conds), q.hvac.hyper ? 'cold-climate' : ''], ['Capacity', `${sv.tons.toFixed(1)} tons`, `${(sv.btu / 1000).toFixed(0)}K BTU`]];
       s.layersTitle = 'Your rooms'; s.layers = sv.rows.map(r => [r.room || HV_TYPE[r.type], `${(r.unit.btu / 1000).toFixed(0)}K BTU ${HV_TYPE[r.type].toLowerCase()} · ${q.hvac.brand} ${r.unit.m}`]);
@@ -7560,7 +7611,7 @@ function propV2(q, c, pub) {
   pub.priceLayout = 2;
   if (pub.services.length === 1 && pub.services[0].glance) {
     pub.services[0].glance[2] = ['Contract price', money2(pub.total),
-      pub.rebate ? 'before estimated rebates' : pub.discount ? 'discount included' : 'installed'];
+      pub.credit ? 'rebate already applied' : pub.rebate ? 'before estimated rebates' : pub.discount ? 'discount included' : 'installed'];
   }
   if (pub.services.length === 1 || !pub.hero) pub.hero = hero || pub.hero;
   else if (pub.services[0].div === 'roofing') pub.hero = hero;

@@ -288,7 +288,7 @@
 .nxd-prod h4{margin:0 0 6px;font-size:18px;font-weight:800;color:var(--dk);letter-spacing:-.01em}
 .nxd-prod p{font-size:14px;color:#475467;margin:0}
 .nxd-prodph{margin-top:14px}
-.nxd-prodph img{width:100%;height:220px;object-fit:cover;border-radius:18px;display:block}
+.nxd-prodph img{width:100%;height:220px;object-fit:contain;border-radius:18px;display:block}
 .nxd-layers{position:relative;padding-left:4px}
 .nxd-layers>div{display:grid;grid-template-columns:34px 160px minmax(0,1fr);gap:12px;align-items:center;padding:9px 0;font-size:14px;position:relative}
 .nxd-layers>div:not(:last-child):after{content:"";position:absolute;left:15px;top:36px;bottom:-12px;width:2px;background:var(--tint2)}
@@ -367,7 +367,7 @@
 .nxd-cta b{display:block;font-size:17px;font-weight:800}
 .nxd-eq{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;margin-top:12px}
 .nxd-eq>div{border-radius:16px;overflow:hidden;font-size:13px;background:var(--soft)}
-.nxd-eq .im{aspect-ratio:4/3;background:#e9ecf3 center/cover no-repeat;position:relative}
+.nxd-eq .im{aspect-ratio:4/3;background:white center/contain no-repeat;position:relative}
 .nxd-eq .im .lg{position:absolute;left:8px;bottom:8px;background:#fff;border-radius:8px;padding:5px 8px;box-shadow:0 2px 8px rgba(16,24,40,.18);display:flex}
 .nxd-eq .im .lg img{height:18px;max-width:90px;object-fit:contain;display:block}
 .nxd-eq .b{padding:10px 12px 12px}
@@ -431,7 +431,7 @@
         ${pr.name ? `<div class="nxd-prod"><div class="lg">${safeUrl(pr.logo) ? `<img src="${safeUrl(pr.logo)}" alt="${esc(pr.brand || '')}">` : ''}<div><div class="nxd-mono">${esc(pr.kind || '')}</div>${safeUrl(pr.logo) ? '' : `<div>${esc(pr.brand || '')}</div>`}</div></div><div><h4>${esc([pr.brand, pr.name].filter(Boolean).join(' '))}</h4>${pr.desc ? `<p>${esc(pr.desc)}</p>` : ''}</div></div>` : `<p>${esc(s.headline || '')}</p>`}
         ${safeUrl(pr.photo) && safeUrl(pr.photo) !== safeUrl(p.hero) ? `<div class="nxd-prodph"><img src="${safeUrl(pr.photo)}" alt="${esc(pr.name || '')}"></div>` : ''}
         ${(s.stats || []).length ? `<div class="nxd-tiles ${s.stats.length === 4 ? 'nxd-4' : 'nxd-3'}">${s.stats.slice(0, 6).map(tile).join('')}</div>` : (s.specs || []).length ? `<div class="nxd-tiles nxd-3">${s.specs.map(([l, v]) => tile([l, v])).join('')}</div>` : ''}
-        ${eq.length ? `<h3>Your equipment</h3><div class="nxd-eq">${eq.map(x => `<div><div class="im" style="${bg(x.img)}">${safeUrl(x.logo) ? `<span class="lg"><img src="${safeUrl(x.logo)}" alt=""></span>` : ''}</div><div class="b"><div class="nxd-mono">${esc(x.label || '')}</div><strong>${esc(x.name)}</strong>${x.spec ? `<span style="color:var(--mut)">${esc(x.spec)}</span>` : ''}</div></div>`).join('')}</div>` : ''}
+        ${eq.length ? `<h3>Your equipment</h3>${eq.some(x=>x.img) ? '<small>Series photos for reference. Actual configuration may vary.</small>' : ''}<div class="nxd-eq">${eq.map(x => `<div><div class="im" style="${safeUrl(x.img)?bg(x.img):'display:none'}">${safeUrl(x.logo) ? `<span class="lg"><img src="${safeUrl(x.logo)}" alt=""></span>` : ''}</div><div class="b"><div class="nxd-mono">${esc(x.label || '')}</div><strong>${esc(x.name)}</strong>${x.spec ? `<span style="color:var(--mut)">${esc(x.spec)}</span>` : ''}</div></div>`).join('')}</div>` : ''}
         ${(s.layers || []).length ? `<h3>${esc(s.layersTitle || 'How it’s built')}</h3><div class="nxd-layers">${s.layers.map(([t, d], i) => `<div><span class="nxd-mono n">${String(i + 1).padStart(2, '0')}</span><b>${esc(t)}</b><span>${esc(d)}</span></div>`).join('')}</div>${s.layersNote ? `<div class="nxd-note">${esc(s.layersNote)}</div>` : ''}` : ''}
         ${s.savings ? `<div class="nxd-save">${s.savings.map(([l, v]) => `<div><div class="nxd-mono">${esc(l)}</div><b>${esc(v)}</b></div>`).join('')}</div>` : ''}</div>`);
       const w = s.why;
@@ -452,6 +452,7 @@
       </div>` : `<div class="nxd-price"><div><div class="nxd-mono">${n(p.rebate) ? 'Project price' : 'Total price'}</div><b>${m0(p.total)}</b><small>installed</small></div><div class="k"><div class="nxd-mono">${n(p.rebate) ? 'Your cost after incentives' : 'Your price'}</div><b>${m0(net)}</b><small>${n(p.deposit) ? `${m0(p.deposit)} down · balance on completion` : 'due on completion'}${p.payFrom ? ` · or from ${m0(p.payFrom.amount)}/mo` : ''}</small></div></div>`}
       <h3>What your price covers</h3><table class="nxd-lines">${lines.join('')}
         ${n(p.discount) ? `<tr class="neg"><td>${esc(p.discountLabel || 'Bundle savings')}</td><td>−${m2(p.discount)}</td></tr>` : ''}
+        ${n(p.credit) ? `<tr><td>Price before rebate</td><td>${m2(n(p.total)+n(p.credit))}</td></tr><tr class="neg"><td>${esc(p.rebateName)} · applied once</td><td>−${m2(p.credit)}</td></tr>` : ''}
         <tr class="tot"><td>Total contract price</td><td>${m2(p.total)}</td></tr>
         ${n(p.rebate) ? `<tr class="sub"><td>Estimated rebates & incentives (paid to you after install)</td><td>−${m2(p.rebate)}</td></tr><tr class="sub"><td><b>Estimated net cost</b></td><td><b>${m2(net)}</b></td></tr>` : ''}</table>
       ${sched.length ? `<h3>Payment schedule</h3><table class="nxd-lines">${sched.map(([l, v]) => `<tr><td>${esc(l)}</td><td>${m2(v)}</td></tr>`).join('')}</table>` : ''}
