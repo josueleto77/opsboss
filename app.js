@@ -2283,6 +2283,7 @@ const ACT = {
     const kind = el.dataset.kind, rec = byId(kind === 'estimate' ? 'estimates' : 'invoices', el.dataset.id), c = cust(rec.customerId);
     el.disabled = true;
     await sync();
+    if (kind==='estimate' && !marginState(byId('estimates',rec.id) || rec).ok) { el.disabled=false; return toast('Pricing approval required.'); }
     const { data: token, error } = await cloud.sb.rpc('opsboss_portal_link', { p_kind: kind, p_id: rec.id });
     el.disabled = false;
     if (error) { toast('Could not create the link: ' + error.message); return; }
@@ -6684,6 +6685,8 @@ function qbNums(q, c) {
 
   const rep = c.sv.length ? `<details class="qb-int"><summary>Internal · margin &amp; commission</summary>
     ${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name} ${s.div === 'roofing' ? `· ${s.tier}% tier (${s.netM.toFixed(0)}% net)` : s.div === 'hvac' ? `· ${s.prem ? 'premium' : 'standard'} · cost ${money2(s.cogs)}` : `· floor ${money2(c.P.solar.floor)}/W`}</span><b>${money2(s.comm)}</b></div>`).join('')}
+    ${serviceMargins(c.sv,c.total,c.sub,priceRules().minimums).map(r=>`<div class="qb-l"><span>${DIV[r.div].name} after discounts</span><b>${pct2(r.pct)}${r.below?' · approval required':''}</b></div>`).join('')}
+    <div class="small muted">Discounts allocated by share of price. Solar cost uses the configured floor.</div>
     <div class="qb-l"><span>Your commission (est.)</span><b class="up">${money2(c.comm)}</b></div><div class="qb-l"><span>Gross margin</span><b>${c.total ? Math.round((c.total - c.cost) / c.total * 100) + '%' : '—'}</b></div></details>` : '';
   return `${status}${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name}</span><b>${money2(s.price)}</b></div>`).join('') || '<div class="small muted">Pick at least one service.</div>'}
     ${c.extras.map(x => `<div class="qb-l"><span>${esc(x.name)}</span><b>${money2(x.price)}</b></div>`).join('')}
@@ -6776,9 +6779,12 @@ function qbSave(go) {
   else { e.customerId = q.customerId; e.division = c.sv[0].div; e.title = title; e.options = [{ id: e.options[0]?.id || uid(), name: 'Proposal', items }]; }
   e.options[0].name = 'Proposal';
   e.deposit = c.total ? Math.round(c.deposit / c.total * 1e8) / 1e6 : 0; // % exacto para que el depósito salga en dólares redondos
+  finishMarginTask(e);
+  delete e.marginOk;
+  delete e.marginReq;
   e.notes = q.notes || '';
   const author = (cloud.on && (db.techs.find(t => t.id === cloud.techId) || {}).name) || '';
-  e.proposal = { v: 1, input: JSON.parse(JSON.stringify({ ...q, id: undefined, tab: 'build' })), pub, internal: { alternatives: qbArchive(q), comm: Math.round(c.comm * 100) / 100, cost: Math.round(c.cost * 100) / 100, rebate: c.rebate, services: c.sv.map(s => ({ div: s.div, price: s.price, comm: s.comm })) }, by: author || me(), at: iso(new Date()) };
+  e.proposal = { v: 1, input: JSON.parse(JSON.stringify({ ...q, id: undefined, tab: 'build' })), pub, internal: { review:{extra:c.extra,sub:c.sub,rows:c.sv.map(({div,price,cost})=>({div,price,cost}))}, alternatives: qbArchive(q), comm: Math.round(c.comm * 100) / 100, cost: Math.round(c.cost * 100) / 100, rebate: c.rebate, services: c.sv.map(s => ({ div: s.div, price: s.price, comm: s.comm })) }, by: author || me(), at: iso(new Date()) };
   if (q.leadId) { const l = db.leads.find(x => x.id === q.leadId); if (l) { l.estimateId = e.id; l.value = c.total; if (!CLOSED.includes(l.stage)) { l.stage = 'proposal'; l.stageAt = iso(new Date()); } } }
   log(`Proposal ${e.number} saved for ${cust(e.customerId).name} — ${money(c.total)}`); save(); toast(`Proposal ${e.number} saved`);
   if (go) location.hash = go.replace('{id}', e.id);
@@ -7017,6 +7023,7 @@ async function propEmailModal(e) {
         const btn = $('.modal [data-save]'); if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
         try {
           if (byId('estimates',e.id)!==e || e.pendingEmail || !['draft','sent'].includes(e.status)) throw new Error('Reopen this proposal before sending.');
+          if (!marginState(e).ok) throw new Error('Pricing approval required.');
           if (c.consent?.email === false) throw new Error('Customer opted out of email.');
           if (!direct && ghlOn() && c.id && (v.cc || v.to.trim().toLowerCase() !== (c.email||'').trim().toLowerCase())) throw new Error('HighLevel uses the contact email only. Check the address and remove CC.');
           let how = '', link = '';
@@ -9660,37 +9667,73 @@ function estMargin(e, k) {
   return { o, items, price, cost, pct: price ? (price - cost) / price : 0, target: cost ? cost / (1 - priceRules().target / 100) : 0 };
 }
 const estAuthor = e => (e.proposal && e.proposal.by) || e.createdBy || '';
+function serviceMargins(rows,total,sub,minimums={}) {
+  return rows.map(s=>{
+    const revenue=sub>0 ? total*s.price/sub : 0;
+    const pct=revenue>0 ? (revenue-s.cost)/revenue : 0;
+    const min=num(minimums[s.div]);
+    return {div:s.div,pct,min,below:min>0 && pct+1e-9<min/100};
+  });
+}
 function marginState(e) {
   const R = priceRules(), M = estMargin(e, e.selected ?? null);
-  if (!M.cost || !R.set || M.pct >= R.min / 100 - 0.00005) return { ok: true, M, R };
-  const ap = e.marginOk; if (ap && M.pct >= num(ap.pct) - 0.0005) return { ok: true, approved: ap, M, R };
-  return { ok: false, M, R };
+  const policy=e.proposal?.internal?.review, reasons=[];
+  if (M.cost && R.set && M.pct < R.min/100-1e-9) reasons.push('Overall margin below '+R.min+'%');
+  const cap=PR().discountCapPct;
+  if (policy) {
+    if (policy.extra>policy.sub*cap/100+1e-9) reasons.push('Extra discount exceeds '+cap+'%');
+    for (const row of serviceMargins(policy.rows,M.price,policy.sub,R.minimums)) {
+      if (row.below) reasons.push(DIV[row.div].name+' margin below '+row.min+'%');
+    }
+  } else if (e.proposal?.input && num(e.proposal.input.discount)>0) {
+    const discount=num(e.proposal.input.discount);
+    if (discount>(M.price+num(e.proposal.pub?.discount))*cap/100+1e-9) reasons.push('Extra discount exceeds '+cap+'%');
+  }
+  const key=JSON.stringify([e.customerId,M.o?.id,M.price,M.cost,M.items.map(i=>[i.name,i.qty,i.price,i.cost]),policy,R.min,R.minimums,cap,reasons]);
+  const approved=reasons.length && e.marginOk?.key===key ? e.marginOk : null;
+  return {ok:!reasons.length || !!approved, approved, M,R,key,reasons};
+}
+function saveMarginRules(v) {
+  const target=num(v.target), min=num(v.min), minimums={};
+  if (!(target>0 && target<100) || min<0 || min>target) return false;
+  for (const d of ['solar','roofing','hvac']) {
+    const value=num(v[d]);
+    if (value<0 || value>=100) return false;
+    minimums[d]=value;
+  }
+  Object.assign(prStore(),{target,min,minimums});
+  return true;
+}
+function finishMarginTask(e) {
+  const task=(db.tasks||[]).find(t=>t.id && t.id===e.marginReq?.taskId && t.link?.id===e.id && !t.done);
+  if (task) { task.done=true; task.doneAt=iso(new Date()); }
 }
 const canApproveMargin = e => canApprove() && me() !== estAuthor(e) && me() !== (e.marginReq || {}).by;
 function marginCard(e) {
   const S = marginState(e), { M, R } = S, editable = e.status !== 'approved';
-  if (!M.cost) return '';
-  const st = !R.set ? `<span class="pill">No minimum set${canAdmin() ? ' — Margin rules' : ''}</span>` : S.ok ? (S.approved ? `<span class="pill ok">Exception approved by ${esc(S.approved.by)}</span>` : '<span class="pill ok">✓ Margin OK</span>') : `<span class="pill bad">Below minimum ${R.min}% — needs approval</span>`;
+  if (!M.cost && !S.reasons.length) return '';
+  const st = !R.set && !S.reasons.length && !Object.values(R.minimums||{}).some(Number) ? `<span class="pill">No minimum set${canAdmin() ? ' — Margin rules' : ''}</span>` : S.ok ? (S.approved ? `<span class="pill ok">Exception approved by ${esc(S.approved.by)}</span>` : '<span class="pill ok">✓ Margin OK</span>') : `<span class="pill bad">${esc(S.reasons.join(" · "))} — needs approval</span>`;
   const req = !S.ok ? (e.marginReq ? `<div class="small mt">Approval requested by ${esc(e.marginReq.by)} · ${fDate(e.marginReq.at)}${e.marginReq.note ? ' — ' + esc(e.marginReq.note) : ''}</div>` : '') + `<div class="row mt">${!e.marginReq ? `<button class="btn sm" data-act="mgReq" data-id="${e.id}">Request approval</button>` : ''}${canApproveMargin(e) ? `<button class="btn sm ok" data-act="mgApprove" data-id="${e.id}">Approve exception</button>` : canApprove() ? '<span class="small muted">You created or requested it — another approver must sign off.</span>' : ''}</div>` : '';
   if (!canMoney()) return `<div class="card mb" id="mgCard"><div class="card-b row" style="justify-content:space-between;flex-wrap:wrap"><b>Margin check</b>${st}</div>${req ? `<div class="card-b" style="padding-top:0">${req}</div>` : ''}</div>`;
   return `<div class="card mb" id="mgCard"><div class="card-h"><h3>Margin check <span class="small muted">internal · ${esc(M.o.name || '')}</span></h3>${st}</div><div class="card-b">
     <div class="grid g4 pr-kpis">${kpi('Price', money2(M.price))}${kpi('Cost', money2(M.cost))}${kpi('Margin', pct2(M.pct), money2(M.price - M.cost))}${kpi(`Price at ${R.target}% target`, money2(M.target), `cost ÷ (1 − ${R.target}%)`)}</div>
-    <div class="row mt" style="flex-wrap:wrap">${editable && Math.abs(M.target - M.price) > 0.5 ? `<button class="btn sm" data-act="mgTarget" data-id="${e.id}">Set prices to ${R.target}% target</button>` : ''}${canAdmin() ? '<button class="btn sm ghost" data-act="mgRules">Margin rules</button>' : ''}<span class="small muted">${R.set ? `Target ${R.target}% · minimum ${R.min}% · whoever creates or requests an exception cannot approve it.` : `Target ${R.target}%. Set a minimum margin to require approval below it.`}</span></div>${req}</div></div>`;
+    <div class="row mt" style="flex-wrap:wrap">${editable && !e.proposal && Math.abs(M.target - M.price) > 0.5 ? `<button class="btn sm" data-act="mgTarget" data-id="${e.id}">Set prices to ${R.target}% target</button>` : ''}${canAdmin() ? '<button class="btn sm ghost" data-act="mgRules">Margin rules</button>' : ''}<span class="small muted">${R.set ? `Target ${R.target}% · minimum ${R.min}% · whoever creates or requests an exception cannot approve it.` : `Target ${R.target}%. Set a minimum margin to require approval below it.`}</span></div>${req}</div></div>`;
 }
 { const _re = ROUTES.estimate; ROUTES.estimate = id => { const h = _re(id), e = db.estimates.find(x => x.id === id); if (!e) return h; const c = marginCard(e); if (!c) return h; const k = h.indexOf('<div class="grid g-2-1">'); return k < 0 ? h + c : h.slice(0, k) + c + h.slice(k); }; }
 const marginGate = (e, go) => { const S = marginState(e); if (S.ok) return go();
-  modal({ title: 'Margin approval needed', body: `<p>This proposal is at <b>${pct2(S.M.pct)}</b>, below the ${S.R.min}% minimum. It can be sent once someone other than its author approves the exception.</p>`, foot: `<button class="btn" data-dismiss>Close</button>${!e.marginReq ? `<button class="btn primary" data-act="mgReq" data-id="${e.id}" data-dismiss>Request approval</button>` : ''}` }); };
-['sendEst', 'propEmail'].forEach(k => { const f = ACT[k]; if (f) ACT[k] = el => { const e = db.estimates.find(x => x.id === el.dataset.id); return e ? marginGate(e, () => f(el)) : f(el); }; });
+  modal({ title: 'Margin approval needed', body: `<p><b>${esc(S.reasons.join(" · "))}.</b> It can be sent once someone other than its author approves the exception.</p>`, foot: `<button class="btn" data-dismiss>Close</button>${!e.marginReq ? `<button class="btn primary" data-act="mgReq" data-id="${e.id}" data-dismiss>Request approval</button>` : ''}` }); };
+['sendEst', 'propEmail', 'approveEst'].forEach(k => { const f = ACT[k]; if (f) ACT[k] = el => { const e = db.estimates.find(x => x.id === el.dataset.id); return e ? marginGate(e, () => f(el)) : f(el); }; });
 { const f = ACT.portalLink; ACT.portalLink = el => { if (el.dataset.kind !== 'estimate') return f(el); const e = db.estimates.find(x => x.id === el.dataset.id); return e ? marginGate(e, () => f(el)) : f(el); }; }
 Object.assign(ACT, {
   mgReq: el => { const e = db.estimates.find(x => x.id === el.dataset.id); setTimeout(() => form({ title: `Request margin exception · ${e.number}`, fields: [{ k: 'note', label: 'Why is this price needed?', type: 'textarea', full: true, required: true }], saveLabel: 'Request approval',
-    onSave(v) { const M = estMargin(e, e.selected ?? null); e.marginReq = { by: me(), at: iso(new Date()), pct: M.pct, note: v.note }; log(`Margin exception requested on ${e.number} (${pct2(M.pct)})`);
-      db.tasks.unshift({ id: uid(), title: `Approve margin exception on ${e.number}: ${pct2(M.pct)} (minimum ${priceRules().min}%) — requested by ${me()}`, due: ymd(new Date()), done: false, assignee: '', customerId: e.customerId, link: { kind: 'estimate', id: e.id }, wf: 'Approvals', createdAt: iso(new Date()) }); toast('Approval requested'); } }), 0); },
+    onSave(v) { const M = estMargin(e, e.selected ?? null); if (e.marginReq || marginState(e).ok) return false; e.marginReq = { taskId:uid(), by: me(), at: iso(new Date()), pct: M.pct, note: v.note }; log(`Margin exception requested on ${e.number} (${pct2(M.pct)})`);
+      db.tasks.unshift({ id: e.marginReq.taskId, title: `Review pricing on ${e.number} · ${marginState(e).reasons.join(" · ")} — requested by ${me()}`, due: ymd(new Date()), done: false, assignee: '', customerId: e.customerId, link: { kind: 'estimate', id: e.id }, wf: 'Approvals', createdAt: iso(new Date()) }); save(); toast('Approval requested'); } }), 0); },
   mgApprove: el => { const e = db.estimates.find(x => x.id === el.dataset.id); if (!canApproveMargin(e)) { toast('Another approver must sign off'); return; } const M = estMargin(e, e.selected ?? null);
-    e.marginOk = { by: me(), at: iso(new Date()), pct: M.pct, price: M.price }; log(`Margin exception on ${e.number} approved at ${pct2(M.pct)} by ${me()}`); save(); render(); toast('Exception approved'); },
-  mgTarget: el => { const e = db.estimates.find(x => x.id === el.dataset.id), M = estMargin(e), t = priceRules().target / 100; M.items.forEach(i => { if (num(i.cost) > 0) i.price = Math.round(num(i.cost) / (1 - t) * 100) / 100; }); save(); render(); toast(`Prices set to the ${priceRules().target}% target`); },
-  mgRules: () => { const R = priceRules(); form({ title: 'Margin rules', fields: [{ k: 'target', label: 'Target margin (%)', type: 'number', step: '0.1', value: R.target }, { k: 'min', label: 'Minimum margin without approval (%)', type: 'number', step: '0.1', value: R.min }],
-    onSave(v) { if (!(v.target > 0 && v.target < 100) || v.min > v.target) { toast('Target must be between 0 and 100 and at least the minimum'); return false; } db.settings.pricing = { target: num(v.target), min: num(v.min) }; } }); },
+    finishMarginTask(e); delete e.marginReq;
+    e.marginOk = { key:marginState(e).key, by: me(), at: iso(new Date()), pct: M.pct, price: M.price }; log(`Margin exception on ${e.number} approved at ${pct2(M.pct)} by ${me()}`); save(); render(); toast('Exception approved'); },
+  mgTarget: el => { if (byId('estimates',el.dataset.id)?.proposal) return toast('Use the proposal editor.'); const e = db.estimates.find(x => x.id === el.dataset.id), M = estMargin(e), t = priceRules().target / 100; M.items.forEach(i => { if (num(i.cost) > 0) i.price = Math.round(num(i.cost) / (1 - t) * 100) / 100; }); save(); render(); toast(`Prices set to the ${priceRules().target}% target`); },
+  mgRules: () => { if (!canAdmin()) return; const R = priceRules(); form({ title: 'Margin rules', fields: [{ k: 'target', label: 'Target margin (%)', type: 'number', step: '0.1', value: R.target }, { k: 'min', label: 'Minimum margin without approval (%)', type: 'number', step: '0.1', value: R.set ? R.min : 0 }, ...['solar','roofing','hvac'].map(d=>({k:d,label:DIV[d].name+' minimum % (0 disables)',type:'number',step:'0.1',value:R.minimums?.[d]||0}))],
+    onSave(v) { if (!saveMarginRules(v)) { toast('Check percentages. Overall minimum must not exceed target.'); return false; } save(); } }); },
 });
 
 // Facturación por avance: % completado por partida → ganado − facturado = por facturar; retención opcional.
