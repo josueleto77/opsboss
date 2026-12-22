@@ -527,7 +527,7 @@ const ROLE_DENY = {
   ops: ['accounting', 'commissions', 'audit'], purchasing: ['accounting', 'commissions', 'audit'],
   ops_manager: ['accounting', 'commissions', 'audit'],
 };
-const routeAllowed = r => { if (PROP_ROUTES.includes(r) && !propsOn()) return false; if (r === 'companies' || r === 'platform') return cloud.on && (cloud.platform || cloud.superadmin); if (r === 'mydocs') return !cloud.on || ['tech', 'sub'].includes(cloud.role); if (r === 'compdocs') return !cloud.on || ['owner', 'admin', 'ops', 'ops_manager', 'office', 'finance'].includes(cloud.role); if (r === 'setup') return !cloud.on || ['owner', 'admin'].includes(cloud.role); if (r === 'mycomm') return cloud.on ? cloud.role === 'sales' || (!!cloud.techId && !['tech', 'sub'].includes(cloud.role)) : false; if (!cloud.on || !cloud.role) return true; const a = roleAllowList(); if (a) return a.includes(r); return !(ROLE_DENY[cloud.role] || []).includes(r); };
+const routeAllowed = r => { if (PROP_ROUTES.includes(r) && !propsOn()) return false; if (r === 'companies' || r === 'platform' || r === 'agency') return cloud.on && (cloud.platform || cloud.superadmin); if (r === 'mydocs') return !cloud.on || ['tech', 'sub'].includes(cloud.role); if (r === 'compdocs') return !cloud.on || ['owner', 'admin', 'ops', 'ops_manager', 'office', 'finance'].includes(cloud.role); if (r === 'setup') return !cloud.on || ['owner', 'admin'].includes(cloud.role); if (r === 'mycomm') return cloud.on ? cloud.role === 'sales' || (!!cloud.techId && !['tech', 'sub'].includes(cloud.role)) : false; if (!cloud.on || !cloud.role) return true; const a = roleAllowList(); if (a) return a.includes(r); return !(ROLE_DENY[cloud.role] || []).includes(r); };
 function render() {
   leadTaskIdx = null;
   const [route, id] = (location.hash.slice(2).split('?')[0] || 'home').split('/');
@@ -2196,11 +2196,14 @@ ROUTES['settings:after'] = async () => {
   hubspotStatus(); gcalStatus(); keysLoad(); planReturn();
   gcalReturn();
   if (!canEditSettings()) { $$('#view [data-act-input]').forEach(el => { if (el.dataset.actInput !== 'memberRole') el.disabled = true; }); const h = $('#view .page-head'); if (h && !$('#roNote')) h.insertAdjacentHTML('afterend', `<div class="auth-msg mb" id="roNote">Settings are read-only for your role (${esc(ROLE_LABEL[cloud.role] || cloud.role)}). Owner, admin and finance can change them.</div>`); }
+  return loadCompanyAccess();
+};
+async function loadCompanyAccess(){
   const box = $('#acl'); if (!box) return;
   if (cloud.aclAt && Date.now() - cloud.aclAt < 15000 && cloud.aclHtml && !cloud.aclForce) { box.innerHTML = cloud.aclHtml; const f0 = $('#inviteForm'); if (f0) f0.onsubmit = async ev => { ev.preventDefault(); await inviteLinkModal(f0.email.value.trim().toLowerCase(), f0.role.value, f0.name.value.trim()); }; return; }
   cloud.aclForce = false; cloud.aclAt = Date.now();
   const [{ data: mem, error: e1 }, inv] = await Promise.all([cloud.sb.from('opsboss_members').select('*').order('created_at'), canAdmin() ? cloud.sb.from('opsboss_invites').select('*').order('created_at') : Promise.resolve({ data: [] })]);
-  if (!$('#acl')) return;
+  if ($('#acl') !== box) return;
   if (e1) { cloud.aclAt = 0; box.innerHTML = `<div class="auth-msg bad">${esc(e1.message)}</div>`; return; }
   const roles = Object.entries(ROLE_LABEL).filter(([k]) => k !== 'owner' || cloud.role === 'owner');
   box.innerHTML = `${mem.map(m => `<div class="list-item"><span class="avatar" style="background:#6366f1">${initials(m.name || m.email)}</span><div style="flex:1;min-width:0"><div class="b">${esc(m.name || '')}</div><div class="small muted">${esc(m.email)}</div></div>${canAdmin() && m.user_id !== cloud.user.id && (m.role !== 'owner' || cloud.role === 'owner') ? `<select class="inp" style="width:auto;padding:5px 8px" data-act-input="memberRole" data-id="${m.user_id}">${roles.map(([k, v]) => `<option value="${k}" ${m.role === k ? 'selected' : ''}>${v}</option>`).join('')}</select><button class="btn ghost sm danger" data-act="removeMember" data-id="${m.user_id}" title="Remove access">✕</button>` : `<span class="pill">${ROLE_LABEL[m.role]}</span>`}</div>`).join('')}
@@ -9090,7 +9093,7 @@ Object.assign(ACT, {
   },
   pfExit: async el => {
     if (el) el.disabled = true;
-    try { await pfRpc('platform_exit_company'); location.hash = '#/platform'; location.reload(); }
+    try { await pfRpc('platform_exit_company'); location.hash = '#/agency'; location.reload(); }
     catch (e) { toast(e.message); if (el) el.disabled = false; }
   },
   pfDelete: el => { const c = pfCo(el.dataset.id); if (!c) return; typedNameDlg({ title: `Delete ${esc(c.name)}`,
@@ -9106,7 +9109,7 @@ function platformBanner() {
   let b = $('#pfBanner');
   if (!cloud.on || !cloud.acting) { if (b) b.remove(); document.body.classList.remove('pf-acting'); return; }
   if (!b) { b = document.createElement('div'); b.id = 'pfBanner'; b.className = 'pf-banner'; b.setAttribute('role', 'status'); document.body.prepend(b); }
-  b.innerHTML = `${ico('shield')}<span>Viewing <b>${esc(cloud.acting.name)}</b> as platform admin</span><button class="btn sm" data-act="pfExit">Exit</button>`;
+  b.innerHTML = `${ico('shield')}<span>Viewing <b>${esc(cloud.acting.name)}</b> as platform admin</span><a class="btn sm" href="#/agency">Agency View</a><button class="btn sm" data-act="pfExit">Exit</button>`;
   document.body.classList.add('pf-acting');
 }
 { const _rpb = render; render = function () { const r = _rpb.apply(this, arguments); try { platformBanner(); } catch (e) { /* ignore */ } return r; }; }
@@ -11759,11 +11762,68 @@ async function permSave(role) {
 document.addEventListener('change', e => { const t = e.target; if (t.dataset && (t.dataset.pm || t.dataset.pg) && (canAdmin() || isAgency())) permSave(t.dataset.pm || t.dataset.pg); });
 
 // ── Agency View: todo lo técnico, solo para el equipo de Tasquill ──
+function agencyDirectory(list,query=''){
+  const matches=list.filter(c=>!c.deletedAt && String(c.name).toLowerCase().includes(query.trim().toLowerCase()));
+  return matches.map(c=>`<div class="list-item" style="flex-wrap:wrap"><div style="flex:1;min-width:170px"><b>${esc(c.name)}</b><div class="small muted">${num(c.users)} users · ${esc(c.status||'')}</div></div>
+    <button class="btn sm" data-act="agProfile" data-id="${esc(c.id)}">Profile</button>
+    <button class="btn sm" data-act="agTeam" data-id="${esc(c.id)}">Team access</button>
+    <button class="btn primary sm" data-act="pfOpen" data-id="${esc(c.id)}">Open company</button></div>`).join('')||'<p class="muted">No companies found.</p>';
+}
+ACT.agTeam=async el=>{
+  const c=pfCo(el.dataset.id);
+  if(!coCanSwitch()||!c||c.deletedAt)return;
+  el.disabled=true;
+  try{
+    await pfRpc('platform_open_company',{p_company:c.id});
+    location.hash='#/agency?team='+encodeURIComponent(c.id);
+    location.reload();
+  }catch(e){toast(e.message);el.disabled=false;}
+};
+async function agencyPanel(box,q){
+  if(!coCanSwitch())return;
+  try{
+    if(q.startsWith('team=')){
+      const id=new URLSearchParams(q).get('team');
+      if(!id||cloud.acting?.id!==id||!canAdmin())throw Error('Reopen this company from Agency View to manage access.');
+      box.innerHTML=`<div class="card"><div class="card-h"><h3>${esc(cloud.acting.name)} · Team access</h3><a class="btn sm" href="#/perms">Role permissions</a></div><div class="card-b"><p>Invite workers to this company only. Company roles do not grant agency access.</p><div id="acl"></div></div></div>`;
+      cloud.aclForce=true;
+      await loadCompanyAccess();
+      return;
+    }
+    if(q==='admins'){
+      const admins=await pfRpc('agency_access',{p_action:'list'});
+      if(!box.isConnected)return;
+      box.innerHTML=`<div class="card"><div class="card-h"><h3>Global administrators</h3></div><div class="card-b">
+      <p>Full access to all current and future companies, including deletion. Only the agency owner can delegate global access.</p>
+      ${admins.map(a=>`<div class="list-item"><b style="flex:1">${esc(a.email)}</b>${a.owner?'Agency owner':`<button class="btn danger sm" data-act="agRevoke" data-id="${esc(a.id)}" data-email="${esc(a.email)}">Revoke global access</button>`}</div>`).join('')}
+      <form id="agGrant" class="row mt"><input class="inp" required type="email" name="email" placeholder="Verified team member email" aria-label="Verified team member email"><button class="btn">Review global access</button></form></div></div>`;
+      $('#agGrant').onsubmit=e=>{
+        e.preventDefault();
+        const email=e.currentTarget.elements.email.value.trim();
+        confirmDlg(`Give <b>${esc(email)}</b> full admin access to ALL companies, including the ability to delete them?`,()=>agencyChange('grant',email,null));
+      };
+      return;
+    }
+    const companies=await pfRpc('platform_companies')||[];
+    if(!box.isConnected)return;
+    cloud.pfList=companies;
+    box.innerHTML=`<div class="card"><div class="card-h"><h3>Companies</h3><input class="inp" id="agSearch" type="search" placeholder="Search companies" aria-label="Search companies"></div><div class="card-b" id="agRows">${agencyDirectory(companies)}</div></div>`;
+    $('#agSearch').oninput=e=>{$('#agRows').innerHTML=agencyDirectory(companies,e.target.value);};
+  }catch(e){box.textContent=/PGRST202|could not find the function/i.test(e.message)?'Agency access setup is pending.':e.message;}
+}
+async function agencyChange(action,email,id){
+  try{await pfRpc('agency_access',{p_action:action,p_email:email,p_target:id});toast('Global access updated');render();}
+  catch(e){toast(e.message);}
+}
+ACT.agRevoke=el=>confirmDlg(`Revoke global access for <b>${esc(el.dataset.email)}</b>? Their company membership will remain.`,()=>agencyChange('revoke',null,el.dataset.id));
+
 ROUTES.agency = () => {
   const tile = (href, ic, t, d) => `<a class="ag-t" href="${href}">${ico(ic)}<span><b>${t}</b><span class="small muted">${d}</span></span></a>`;
-  return head('Tasquill Agency View', 'Only the Tasquill technical team sees this page. Companies only see what they need to run their business.') + `
+  return head('Tasquill Agency View', 'Open a company or manage its team. Global administrators can operate every company.') + `
     <div class="ag-grid">
-      ${tile('#/platform', 'globe', 'Companies', 'Every company on Tasquill: plans, status, open as admin')}
+      ${tile('#/agency', 'team', 'Company access', 'Find a company, invite workers and manage roles')}
+      ${tile('#/agency?admins', 'shield', 'Global administrators', 'Agency owner only · grant or revoke platform access')}
+      ${tile('#/platform', 'globe', 'Manage companies', 'Create companies, manage plans and review status')}
       ${tile('#/agency?profiles', 'users', 'Company profiles', 'Business Profile and users of any company')}
       ${tile('#/integrations', 'plug', 'Integrations & keys', `Stripe, QuickBooks, HighLevel and HubSpot for ${esc(coInfo().name)}`)}
       ${tile('#/settings#agencyKeys', 'shield', 'Private keys & HighLevel', 'Write-only keys, HighLevel token and webhook URLs')}
@@ -11775,6 +11835,7 @@ ROUTES.agency = () => {
 };
 ROUTES['agency:after'] = async () => {
   const box = $('#agBox'); if (!box || !cloud.on) return; const q = location.hash.split('?')[1] || '';
+  if (!q || q==='admins' || q.startsWith('team=')) return agencyPanel(box,q);
   if (q === 'log') { const { data, error } = await cloud.sb.rpc('platform_audit', { p_company: null, p_limit: 100 }); if (!$('#agBox')) return; box.innerHTML = `<div class="card"><div class="card-h"><h3>Platform log</h3></div><div class="table-wrap"><table><tbody>${error ? `<tr><td>${esc(error.message)}</td></tr>` : (data || []).map(a => `<tr><td class="small">${new Date(a.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</td><td class="small">${esc(a.actor_email || '')}</td><td class="small">${esc(a.action)}</td><td class="small">${esc(a.company_name || '')}</td></tr>`).join('') || '<tr><td class="empty">Nothing yet.</td></tr>'}</tbody></table></div></div>`; return; }
   if (q === 'profiles') {
     const { data, error } = await cloud.sb.rpc('platform_companies'); if (!$('#agBox')) return;

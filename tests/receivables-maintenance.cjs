@@ -19,6 +19,19 @@ renderer.window.NexisProposal.applyBrand('invalid');
 assert.equal(palette.size,0);
 const check=String.raw`
 db=seed();
+{
+  const list=[{id:'a',name:'Blue <Team>',users:3},{id:'b',name:'Hidden',deletedAt:'today'}];
+  assert.match(agencyDirectory(list,'BLUE'),/Blue &lt;Team&gt;/);
+  assert.doesNotMatch(agencyDirectory(list),/Hidden/);
+  assert.match(agencyDirectory(list),/agTeam/);
+  const prior={...cloud};
+  Object.assign(cloud,{on:true,role:'owner',platform:false,superadmin:false});
+  assert.ok(!routeAllowed('agency'));
+  cloud.platform=true;
+  assert.ok(routeAllowed('agency'));
+  Object.assign(cloud,prior);
+  for (const k of Object.keys(cloud)) if(!(k in prior)) delete cloud[k];
+}
 const ac=db.jobs[2];
 assert.equal(flowOf(ac).length,3);
 assert.equal(photoStatus(ac).missing.length,0);
