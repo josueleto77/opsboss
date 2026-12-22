@@ -109,6 +109,12 @@ assert.equal(forecastWeek(new Date(2026,2,2),new Date(2026,2,9)),1);
 assert.equal(forecastWeek(new Date(2026,9,26),new Date(2026,10,2)),1);
 assert.equal(forecastWeek(new Date(2026,2,2),new Date(2026,2,8)),0);
 assert.match(dailyPriorities(),/Cash & collections/);
+assert.match(ownerOverview(),/Owner overview/);
+const workload=ownerWorkload([{assignee:'a',due:'2026-12-20'},{assignee:'a',done:true,doneAt:'2026-12-19'},{done:true,doneAt:'2025-01-01'},{due:'2026-12-21'},{archived:true,due:'2026-12-01'}],hmRange('30'),'2026-12-21');
+assert.deepEqual(workload,[{id:'a',open:1,late:1,done:1},{id:'',open:1,late:0,done:0}]);
+cloud.on=true;
+for (const role of ['admin','finance','sales','tech','sub','ops']) {cloud.role=role;assert.equal(ownerOverview(),'');}
+cloud.on=false;
 cloud.on=true;
 cloud.role='sales';
 assert.ok(!dailyPriorities().includes('Overdue'));

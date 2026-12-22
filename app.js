@@ -8272,6 +8272,47 @@ function techDay(t, day) {
   return { st, jobs, appts, cur };
 }
 const addrOf = c => [c.address, c.city, c.zip].filter(Boolean).join(', ');
+function ownerWorkload(tasks,range,today) {
+  const people=new Map();
+  for (const t of tasks) {
+    if (t.archived) continue;
+    const done=t.done && inR(t.doneAt,range);
+    if (t.done && !done) continue;
+    const id=t.assignee||'';
+    const row=people.get(id)||{id,done:0,open:0,late:0};
+    if (done) row.done++;
+    else { row.open++; if (t.due && String(t.due).slice(0,10)<today) row.late++; }
+    people.set(id,row);
+  }
+  return [...people.values()].sort((a,b)=>b.late-a.late || b.open-a.open);
+}
+function ownerOverview() {
+  if (myRole()!=='owner' || !canRates()) return '';
+  const period=state.filters.ownerRange || '30', range=hmRange(period);
+  const deals=db.estimates.filter(e=>divOK(e) && !e.archived && e.status==='approved' && inR(e.approvedAt,range));
+  const pending=salesQueueContext().proposals.filter(({e})=>divOK(e) && !e.pendingEmail && salesFocus(e).expiring);
+  const jobs=db.jobs.filter(j=>divOK(j) && !j.archived && j.status!=='cancelled');
+  const blocked=jobs.filter(j=>!isDone(j) && blockersOf(j).length);
+  const losses=jobs.map(j=>({j,profit:finOf(j).gross})).filter(x=>x.profit<-.005).sort((a,b)=>a.profit-b.profit);
+  const team=ownerWorkload(db.tasks||[],range,ymd(new Date()));
+  const late=sumBy(team,r=>r.late);
+  const tile=(route,label,value,note)=>`<a href="#/${route}"><span>${label}</span><strong>${esc(String(value))}</strong><small>${esc(note)} →</small></a>`;
+  const list=(title,rows)=>rows.length?`<details><summary>${title} (${rows.length})</summary>${rows.join('')}</details>`:'';
+  const jobLink=(j,note)=>`<a href="#/job/${encodeURIComponent(j.id)}">${esc(j.number)} · ${esc(j.title)} · ${esc(note)}</a>`;
+  return `<section class="priority-strip owner-overview mb"><header class="row" style="justify-content:space-between"><h2>Owner overview</h2>
+    <select aria-label="Owner report period" class="inp" style="width:auto" data-act-input="ownerRange">${HM_PERIODS.map(([k,label])=>`<option value="${k}" ${period===k?'selected':''}>${label}</option>`).join('')}</select></header>
+    <p class="small muted">Period applies to approvals and completed tasks. Other indicators show current conditions.</p>
+    <div>${tile('estimates','Approved contracts',money2(sumBy(deals,e=>estTotal(e))),deals.length+' approved · '+pending.length+' expiring within 3 days')}
+    ${tile('jobs','Blocked projects',blocked.length,jobs.filter(j=>!isDone(j)).length+' active projects')}
+    ${tile('finance','Projected losses',money2(-sumBy(losses,x=>x.profit)||0),losses.length+' projects at risk')}
+    ${tile('tasks','Overdue tasks · all services',late,sumBy(team,r=>r.done)+' completed in period')}</div>
+    ${list('Proposals expiring soon',pending.map(({e})=>`<a href="#/estimate/${encodeURIComponent(e.id)}">${esc(e.number)} · ${esc(cust(e.customerId).name)} · ${esc(salesFocus(e).label)}</a>`))}
+    ${list('Resolve blockers',blocked.map(j=>jobLink(j,stageLabel(j))))}
+    ${list('Review projected losses',losses.map(({j,profit})=>jobLink(j,money2(profit))))}
+    ${team.length?`<details><summary>Team workload · all services</summary><div class="table-wrap"><table><thead><tr><th>Assigned to</th><th>Open</th><th>Overdue</th><th>Completed in period</th></tr></thead>
+    <tbody>${team.map(r=>`<tr><td>${esc(r.id?techName(r.id)||'Unknown member':'Unassigned')}</td><td>${r.open}</td><td class="${r.late?'down':''}">${r.late}</td><td>${r.done}</td></tr>`).join('')}</tbody></table></div></details>`:''}
+  </section>`;
+}
 function dailyPriorities() {
   const role = myRole();
   if (['tech','sub'].includes(role)) return '';
@@ -8330,7 +8371,7 @@ function homeMain() {
   const acts = (db.activity || []).slice(0, 8);
   const sched = [...db.jobs.filter(j => j.start && j.status !== 'cancelled' && divOK(j) && sameDay(j.start, today)).map(j => ({ ts: j.start, href: '#/job/' + j.id, t: `${j.number} · ${cust(j.customerId).name}`, s: esc(j.title || '') + ((j.techIds || []).length ? ' · ' + j.techIds.map(id => (tech(id) || {}).name).filter(Boolean).map(esc).join(', ') : ' · Unassigned'), st: JOB_ST[j.status] })), ...(db.appts || []).filter(a => a.start && a.status !== 'cancelled' && sameDay(a.start, today)).map(a => ({ ts: a.start, href: a.leadId ? '#/deal/' + a.leadId : '#/schedule', t: a.title || 'Appointment', s: esc(a.assignedTo || ''), st: null }))].sort((a, b) => new Date(a.ts) - new Date(b.ts));
   return `<div class="page-head"><div><h1>Hi, ${esc(myName() || 'there')}</h1><p>${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}</p></div><div class="row"><button class="btn" data-act="taskNew">${ico('plus')} Task</button><button class="btn primary" data-act="newLead">${ico('plus')} New deal</button></div></div>
-  ${desktopPins()}${dailyPriorities()}${banner}<div class="grid g4 mb hm-cards">${cards}</div>
+  ${desktopPins()}${ownerOverview()}${dailyPriorities()}${banner}<div class="grid g4 mb hm-cards">${cards}</div>
   <div class="card mb"><div class="card-h"><h3>${HM_PERIODS.find(p => p[0] === P)[1]}</h3><select class="inp sm" style="width:auto" data-act-input="hmP" aria-label="Period">${HM_PERIODS.map(([k, v]) => `<option value="${k}" ${P === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="hm-week">${wk.map(([l, v, s]) => `<div><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('')}</div></div>
   ${techs.length ? `<div class="card mb"><div class="card-h"><h3>Team status</h3><div class="row"><div class="seg" role="group" aria-label="Day">${[['today', 'Today'], ['tomorrow', 'Tomorrow']].map(([k, v]) => `<button data-act="hmTeam" data-v="${k}" class="${(f.hmTeam || 'today') === k ? 'on' : ''}" aria-pressed="${(f.hmTeam || 'today') === k}">${v}</button>`).join('')}</div><button class="btn sm" data-act="hmMap">${ico('map')} ${showMap ? 'Hide map' : 'Map'}</button></div></div>
     <div class="hm-team ${showMap && mapAddr ? 'with-map' : ''}"><div class="hm-tech-list">${team.map(teamRow).join('')}</div>${showMap && mapAddr ? `<div class="hm-map"><iframe title="Map: ${esc(mapAddr)}" src="https://www.google.com/maps?q=${encodeURIComponent(mapAddr)}&output=embed" loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe><div class="small muted">${esc(mapAddr)}</div></div>` : ''}</div></div>` : ''}
@@ -8367,7 +8408,7 @@ ACT.chatOpenM = () => chatsToggle(true);
   if (k < 0) return hm + todo + (brief ? `<div class="mt">${brief}</div>` : '');
   return hm.slice(0, k) + hmMobile() + `<div class="hm-desk">${hm.slice(k)}${todo}${brief ? `<div class="mt">${brief}</div>` : ''}</div>`;
 }; }
-Object.assign(INPUT, { hmP: el => { state.filters.hmP = el.value; render(); } });
+Object.assign(INPUT, { ownerRange: el=>{state.filters.ownerRange=el.value;render();}, hmP: el => { state.filters.hmP = el.value; render(); } });
 Object.assign(ACT, {
   hmTeam: el => { state.filters.hmTeam = el.dataset.v; render(); },
   hmMap: () => { let v = '0'; try { v = localStorage.getItem('tasquill.hmMap') === '1' ? '0' : '1'; localStorage.setItem('tasquill.hmMap', v); } catch (e) { /* ignore */ } render(); },
