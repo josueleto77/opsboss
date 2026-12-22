@@ -515,7 +515,7 @@ cloud.on=true;cloud.role='tech';
 assert.ok(!appMatches('cash flow').some(x=>x[0]==='command'));
 assert.ok(!desktopPins().includes('#/command'));
 cloud.role='sales';cloud.company={home:true};
-assert.ok(!quickList().some(q=>q.k==='proposal'));
+assert.ok(quickList().some(q=>q.k==='proposal'));
 db=seed();cloud.on=false;state.div='all';p3Init();p4Init();
 const focusCustomer=db.customers[0];
 const focusedLead={...db.leads[0],id:'focus',title:'Sample',stage:'new',customerId:focusCustomer.id,owner:'rep',next:'2026-12-20'};
@@ -576,6 +576,27 @@ assert.equal(jobFromEstimate(signedDemo).id,converted.id);
 assert.equal(signedDemo.jobId,converted.id);
 assert.equal(db.jobs.length,countBefore+1);
 assert.equal(jobFromEstimate({...signedDemo,id:'invalid',jobId:null,selected:99}),null);
+}
+{
+  cloud.on=true; cloud.role='sales'; cloud.company={home:true};
+  const opened=[];
+  window={open:(...args)=>opened.push(args)};
+  assert.ok(navOK('estimates'));
+  assert.equal(routeAllowed('quote'),false);
+  const anchor={};
+  nexisLinks({querySelectorAll:()=>[anchor]});
+  assert.equal(anchor.href,'https://portal.nexispower.com/admin/pricing?tab=roi');
+  assert.equal(anchor.rel,'noopener noreferrer');
+  ACT.newEstimate({dataset:{cust:'private'}});
+  ACT.qbFromLead({dataset:{id:'private'}});
+  quickList().find(q=>q.k==="proposal").run();
+  assert.equal(opened.length,3);
+  assert.equal(opened[0][0],anchor.href);
+  cloud.role='tech';
+  assert.equal(nexisProposals(),false);
+  cloud.role='sales';cloud.company={home:false};
+  assert.equal(nexisProposals(),false);
+  assert.ok(propsOn());
 }
 console.log('OK');
 `;

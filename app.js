@@ -535,6 +535,7 @@ function render() {
   const fn = !routeAllowed(route || 'home') ? () => head('Not available', '') + `<div class="card"><div class="empty">This page isn’t available for your role (${esc(ROLE_LABEL[cloud.role] || cloud.role)}). Ask an admin if you need access.</div></div>` : (ROUTES[route] || ROUTES.dashboard);
   $('#view').innerHTML = fn(id) || '';
   billingBanner();
+  nexisLinks($('#view'));
   if (route==='home' && cloud.on && cloud.sb && !['tech','sub'].includes(myRole())) refreshProposalViews();
   const after = ROUTES[route + ':after']; after && after(id);
 }
@@ -749,7 +750,7 @@ function leadModal(l, pipe) {
     $('#ldDel', m.el).onclick = () => { m.close(); confirmDlg('Delete this lead?', () => { db.leads = db.leads.filter(x => x.id !== l.id); }); };
     const toSales = $('#ldToSales', m.el);
     if (toSales) toSales.onclick = () => { m.close(); l.stage = 'new'; l.pipeline = l.pipeline && PIPELINES[l.pipeline] && !PIPELINES[l.pipeline].marketing ? l.pipeline : ''; l.stageAt = iso(new Date()); const pn = PIPELINES[leadPipe(l)].name; log(`Lead "${l.title}" moved to ${pn}`); emit('lead.stage', 'lead', l, { to: 'new' }); save(); state.filters.pipe = leadPipe(l); render(); toast('Moved to ' + pn); };
-    { const b = $('#ldEst', m.el); if (b) { if (!propsOn()) b.remove(); else b.onclick = () => { m.close(); QB = null; location.hash = '#/quote?lead=' + l.id; }; } }
+    { const b = $('#ldEst', m.el); if (b) { if (nexisProposals()) b.onclick=openNexisProposal; else if (!propsOn()) b.remove(); else b.onclick = () => { m.close(); QB = null; location.hash = '#/quote?lead=' + l.id; }; } }
   }
 }
 
@@ -7394,7 +7395,7 @@ Object.assign(ACT, {
     modal({ title: 'Customer view (draft)', wide: true, body: `<div class="qb-doc">${window.NexisProposal.html(qbPub(QB, c), propCtx(fake))}</div>`, foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" id="qbPvSave">${qbNeedsCopy(QB) ? 'Save as new' : 'Save proposal'}</button>`, onMount(bg, close) { $('#qbPvSave', bg).onclick = () => { close(); qbCommit(); }; } }); },
   prMat: () => { const s = prStore(); s.roofing = s.roofing || {}; s.roofing.materials = [...JSON.parse(JSON.stringify(PR().roofing.materials)), ['New material', 700, 643]]; save(); render(); },
   prMatDel: el => { const s = prStore(); s.roofing = s.roofing || {}; const m = JSON.parse(JSON.stringify(PR().roofing.materials)); m.splice(+el.dataset.i, 1); s.roofing.materials = m; save(); render(); },
-  qbFromLead: el => { QB = null; location.hash = '#/quote?lead=' + el.dataset.id; },
+  qbFromLead: el => { if (!propsOn()) return openNexisProposal(); QB = null; location.hash = '#/quote?lead=' + el.dataset.id; },
 });
 // La vista previa de un estimado con propuesta abre la propuesta con marca.
 const _previewEstimate = previewEstimate;
@@ -8134,7 +8135,7 @@ const NAV_GROUPS = [
   { k: 'team', label: 'Team', ic: 'team', items: ['team', 'field', 'permits', 'service', 'compdocs', 'mydocs', 'setup', 'settings', 'platform', 'companies'] },
 ];
 const NAV_PARENT = { deal: 'pipeline', workflow: 'workflows', pipelinesEdit: 'pipeline', sheet: 'jobs', customer: 'customers', lead: 'leads', estimate: 'estimates', job: 'jobs', invoice: 'invoices', photos: 'field', wo: 'field', ticket: 'service', duplicates: 'customers', proposal: 'quote' };
-const navOK = r => (ROUTES[r] || r === 'money') && routeAllowed(r);
+const navOK = r => (r==='estimates' && nexisProposals()) || (ROUTES[r] || r === 'money') && routeAllowed(r);
 function navBadges() {
   let exN = 0; try { exN = isFin() ? exceptionsOpen().length : 0; } catch (e) { exN = 0; }
   const today = ymd(new Date());
@@ -9121,6 +9122,22 @@ function leadFormUX(root, l, isNew) {
 }
 
 /* ── Proposals sustituye a Estimates. Nexis Power (empresa interna) cotiza fuera de Tasquill. ── */
+const NEXIS_ROI='https://portal.nexispower.com/admin/pricing?tab=roi';
+function nexisProposals() {
+  if (propsOn() || !cloud.role) return false;
+  const allowed=roleAllowList();
+  return allowed ? allowed.includes('estimates') : !(ROLE_DENY[cloud.role]||[]).includes('estimates');
+}
+function openNexisProposal() {
+  if (nexisProposals()) window.open(NEXIS_ROI,'_blank','noopener,noreferrer');
+}
+function nexisLinks(root) {
+  if (!nexisProposals()) return;
+  root.querySelectorAll('a[href="#/estimates"],a[href="#/quote"]').forEach(a=>{
+    a.href=NEXIS_ROI; a.target='_blank'; a.rel='noopener noreferrer';
+    a.title='Nexis Power · Sign in to Command Center (opens in a new tab)';
+  });
+}
 function propsOn() { return !(cloud.on && cloud.company && cloud.company.home); }
 const PROP_ROUTES = ['estimates', 'estimate', 'quote', 'proposal'];
 NAV_LABEL.estimates = 'Proposals';
@@ -9128,10 +9145,10 @@ NAV_GROUPS.forEach(g => { g.items = g.items.filter(r => r !== 'quote'); });
 NAV_PARENT.quote = 'estimates'; NAV_PARENT.proposal = 'estimates';
 { const _est = ROUTES.estimates; ROUTES.estimates = () => _est().replace('<h1>Estimates</h1>', '<h1>Proposals</h1>').replace('Good / Better / Best proposals with financing', 'Every proposal you have drafted, sent or signed').replace('<button class="btn primary" data-act="newEstimate">＋ Estimate</button>', `<button class="btn primary" data-act="newEstimate">${ico('plus')} New proposal</button>`); }
 { const _e = ROUTES.estimate; ROUTES.estimate = id => _e(id).replace(/>Estimates<\/a>/g, '>Proposals</a>').replace('Estimate not found', 'Proposal not found'); }
-ACT.newEstimate = el => { if (!propsOn()) { toast('Proposals are not used in this workspace'); return; } QB = null; const c = el && el.dataset && el.dataset.cust; location.hash = '#/quote' + (c ? '?customer=' + c : ''); };
-ACT.pvEst = el => { const l = db.leads.find(x => x.id === el.dataset.id); if (!l) return; PV().open = ''; QB = null; location.hash = '#/quote?lead=' + l.id; };
+ACT.newEstimate = el => { if (!propsOn()) return openNexisProposal(); QB = null; const c = el && el.dataset && el.dataset.cust; location.hash = '#/quote' + (c ? '?customer=' + c : ''); };
+ACT.pvEst = el => { if (!propsOn()) return openNexisProposal(); const l = db.leads.find(x => x.id === el.dataset.id); if (!l) return; PV().open = ''; QB = null; location.hash = '#/quote?lead=' + l.id; };
 function propsMenus() {
-  $$('[data-new="estimate"]').forEach(b => { b.hidden = !propsOn(); const t = [...b.childNodes].find(n => n.nodeType === 3 && /Estimate|Proposal/.test(n.textContent)); if (t) t.textContent = 'Proposal'; });
+  $$('[data-new="estimate"]').forEach(b => { b.hidden = !propsOn() && !nexisProposals(); const t = [...b.childNodes].find(n => n.nodeType === 3 && /Estimate|Proposal/.test(n.textContent)); if (t) t.textContent = 'Proposal'; });
 }
 
 // Constructor de proposals: contacto con buscador, tipo de servicio de opción múltiple y color del proposal.
@@ -9271,7 +9288,7 @@ function fabSetup() {
     const extra = ['customers', 'pipeline', 'estimates'].find(r => navOK(r) && !$(`a[href="#/${r}"]`, tb));
     if (extra && $$('a', tb).length < 5) tb.insertAdjacentHTML('beforeend', `<a href="#/${extra}" class="${active === extra || NAV_PARENT[active] === extra ? 'on' : ''}">${ico(NAV_ICON[extra] || 'users')}<span>${extra === 'customers' ? 'Contacts' : NAV_LABEL[extra] || extra}</span></a>`);
   }
-  propsMenus(); fabSetup();
+  propsMenus(); fabSetup(); nexisLinks(document);
 }; }
 
 
@@ -10080,7 +10097,7 @@ ROUTES.command = () => {
   const pj = ccJobs().filter(j => (!svc || j.division === svc) && new Date(signDate(j)).getTime() >= since), PB = profitBy(dim, pj), tRev = sumBy(PB, x => x.rev), tGross = sumBy(PB, x => x.gross);
   const uReady = U.filter(x => x.ready), cap0 = K.slice(0, 2), capPct = sumBy(cap0, w => w.cap) ? sumBy(cap0, w => w.hConf) / sumBy(cap0, w => w.cap) : 0;
   const cp = cashPlan(), priv = canRates();
-  return head('Command center', 'Where margin is leaking, what can be collected today and who has to act', `<a class="btn sm" href="#/boards">Team dashboards</a>`) + `
+  return head('Command center', 'Where margin is leaking, what can be collected today and who has to act', `${nexisProposals()?'<a class="btn primary" href="'+NEXIS_ROI+'" target="_blank" rel="noopener noreferrer">Nexis Power · Proposals ↗</a>':''}<a class="btn sm" href="#/boards">Team dashboards</a>`) + `
   <div class="card mb cc-top"><div class="card-h"><h3>Today’s 5 decisions</h3><span class="small muted">largest impact on cash or margin first</span></div><div class="card-b">
     ${T.map((d, i) => `<div class="cc-dec"><div class="cc-n">${i + 1}</div><div class="cc-body"><div class="b">${esc(d.title)}</div><div class="small muted">${esc(d.sub)}</div><div class="small cc-meta"><span class="pill ${d.kind === 'Cash' || d.kind === 'Margin' ? 'bad' : d.kind === 'Approval' ? 'warn' : 'info'}">${d.kind}</span> <b>${money(d.amt)}</b> · owner ${esc(d.owner)} · due ${fDate(parseLocal(d.due))}</div></div><div class="cc-act">${d.act}</div></div>`).join('') || '<div class="muted">Nothing urgent. ✓</div>'}
   </div></div>
@@ -11194,7 +11211,7 @@ const QUICK = [
   { k: 'contact', label: 'Add Contact', ic: 'userPlus', ok: () => navOK('customers'), run: () => ACT.newCustomer({ dataset: {} }) },
   { k: 'call', label: 'Make a Call', ic: 'phone', ok: () => navOK('customers'), run: () => qaCall() },
   { k: 'message', label: 'New Message', ic: 'sms', ok: () => chatAllowed(), run: () => ACT.chatNew() },
-  { k: 'proposal', label: 'New proposal', ic: 'file', ok: () => propsOn() && navOK('quote'), run: () => QB ? ACT.qbNew() : ACT.newEstimate({dataset:{}}) },
+  { k: 'proposal', label: 'New proposal', ic: 'file', ok: () => nexisProposals() || (propsOn() && navOK('quote')), run: () => !propsOn() ? openNexisProposal() : QB ? ACT.qbNew() : ACT.newEstimate({dataset:{}}) },
   { k: 'payment', label: 'New invoice', ic: 'dollar', ok: () => navOK('invoices'), run: () => ACT.newInvoice({ dataset: {} }) },
   { k: 'opp', label: 'New Opportunity', ic: 'pipeline', ok: () => navOK('pipeline') || navOK('leads'), run: () => ACT.newLead({ dataset: {} }) },
   { k: 'appt', label: 'New job', ic: 'calendar', ok: () => navOK('schedule') && navOK('jobs'), run: () => ACT.newJob({ dataset: {} }) },
@@ -11320,6 +11337,7 @@ function bindNavSearch(){
     nav.hidden=active;
     results.hidden=!active;
     results.innerHTML=active?appMatches(field.value).map(([k,label,icon])=>`<a href="#/${esc(k)}">${ico(icon)}${esc(label)}</a>`).join('') || '<p class="small muted" role="status">No matching pages</p>':'';
+    nexisLinks(results);
   };
   field.oninput=refresh;
   field.onkeydown=e=>{
