@@ -1423,11 +1423,62 @@ function projSummary(j) {
 const PROJ_TABS = [['overview', 'Overview'], ['scope', 'Scope & materials'], ['workflow', 'Workflow'], ['specs', 'Specs & financing'], ['docs', 'Documents'], ['rebates', 'Rebates'], ['financials', 'Financials'], ['billing', 'Billing'], ['history', 'History']];
 function projTabs(j, tab) { return `<div class="tabs">${PROJ_TABS.filter(([k]) => canMoney() || !['financials', 'billing'].includes(k)).map(([k, v]) => `<button data-act="tab" data-t="proj" data-v="${k}" class="${tab === k ? 'on' : ''}">${v}</button>`).join('')}</div>`; }
 
+const stagePacks = {
+  solar:['Verify signed system layout','Check utility approval record','File commissioning and PTO records if applicable'],
+  hvac:['Verify AHRI match document','Check rebate paperwork if applicable','File startup report and warranty'],
+  roofing:['Verify measurement report','Check decking change orders if applicable','File completion photos and warranty'],
+  electrical:['Verify electrical scope and equipment list','Check permit and inspection records if applicable','File panel schedule and completion photos']
+};
+const canPlanStage = j => !j.ops.closed && !['completed','cancelled'].includes(j.status) &&
+  (!cloud.on || ['owner','admin','ops','ops_manager','scheduler'].includes(cloud.role));
+function stageStatus(j,k) {
+  const plan=j.ops.plans?.[k] || {}, tasks=j.ops.tasks[k] || [];
+  const left=tasks.filter(t=>!t.done), done=tasks.length-left.length;
+  const active=!j.ops.closed && !['completed','cancelled'].includes(j.status) && flowOf(j).findIndex(s=>s[0]===k)>=stageIdx(j);
+  const due=plan.due || '';
+  return {owner:plan.owner || '',due,done,total:tasks.length,left,late:!!(active && due && due<ymd(new Date()) && (left.length || !tasks.length))};
+}
+function stagePlanLine(j,k) {
+  const s=stageStatus(j,k);
+  return `<div class="row mb" style="flex-wrap:wrap"><span class="small">${esc(techName(s.owner)||'No stage owner')}</span>
+    <span class="pill ${s.late?'bad':''}">${s.late?'Overdue · ':''}${s.due?esc(s.due):'No deadline'}</span>
+    ${canPlanStage(j)?`<button class="btn sm" data-act="stagePlan" data-id="${esc(j.id)}" data-s="${esc(k)}">Plan stage</button>`:''}</div>`;
+}
+function stageOverview(j) {
+  const k=j.ops.stage;
+  if (!flowOf(j).some(x=>x[0]===k) || j.ops.closed || ['completed','cancelled'].includes(j.status)) return '';
+  const s=stageStatus(j,k), blockers=blockersOf(j), missing=projMissing(j);
+  const finance=canMoney()?finOf(j):null;
+  return `<section class="card mb"><div class="card-h"><h3>${esc(stageLabel(j))} · ${s.done}/${s.total} tasks</h3>
+    <button class="btn sm" data-act="tab" data-t="proj" data-v="workflow">Workflow</button></div><div class="card-b">
+    ${stagePlanLine(j,k)}
+    ${s.total?`<progress style="width:100%" aria-label="Stage tasks" max="${s.total}" value="${s.done}"></progress>`:''}
+    ${blockers.map(b=>`<div class="down">Blocked · ${esc(b.reason)}</div>`).join('')}
+    ${s.left.length?`<p>Next checklist item · ${esc(s.left[0].t)}</p>`:''}
+    ${missing.length?`<p class="small muted">To review · ${esc(missing.join(' · '))}</p>`:''}
+    ${s.left.some(t=>t.pack)?`<details class="mb"><summary>Pending document checks (${s.left.filter(t=>t.pack).length})</summary><ul>${s.left.filter(t=>t.pack).map(t=>`<li>${esc(t.t)}</li>`).join('')}</ul></details>`:''}
+    <div class="row" style="flex-wrap:wrap"><button class="btn sm" data-act="tab" data-t="proj" data-v="docs">Documents (${(j.docs||[]).length})</button>
+    ${finance && finance.revenue>0?`<span class="small">Projected gross profit · ${money2(finance.gross)} · ${pct2(finance.pct)}</span>`:''}</div>
+    </div></section>`;
+}
+function setStagePlan(j,k,v) {
+  if (!canPlanStage(j) || !flowOf(j).some(x=>x[0]===k) || (v.owner && !tech(v.owner))) return false;
+  const tasks=j.ops.tasks[k], pack=v.pack;
+  if (pack && (!Object.hasOwn(stagePacks,pack) || ![j.division,'electrical'].includes(pack))) return false;
+  (j.ops.plans ||= {})[k]={owner:v.owner||'',due:v.due||''};
+  if (pack) for (const t of stagePacks[pack]) {
+    if (!tasks.some(x=>x.t===t)) tasks.push({id:uid(),t,done:false,owner:'',pack});
+  }
+  hist(j,`${stageLabel(j,k)} · ${techName(v.owner)||'Unassigned'} · ${v.due||'No deadline'}${pack?' · '+pack+' checklist':''}`);
+  return true;
+}
+
 function projWorkflow(j) {
   const f = flowOf(j), cur = stageIdx(j);
   if (!f.length) return '<div class="card"><div class="empty">No workflow template for this service.</div></div>';
   return `<div class="card mb"><div class="card-b"><div class="steps">${f.map(([k, l], i) => `<div class="${i <= cur || j.ops.closed ? 'on' : ''}">${l}</div>`).join('')}</div></div></div>
   <div class="grid g2">${f.map(([k, l], i) => { const ts = j.ops.tasks[k] || [], done = ts.filter(t => t.done).length; return `<div class="card" style="${i === cur ? 'outline:2px solid var(--brand)' : i < cur ? 'opacity:.75' : ''}"><div class="card-h"><h3>${i + 1}. ${l}</h3><span class="small ${done === ts.length ? 'up' : 'muted'}">${done}/${ts.length}</span></div><div class="card-b">
+    ${i>=cur?stagePlanLine(j,k):''}
     ${ts.map(t => `<label class="check"><input type="checkbox" data-act-input="opsTask" data-id="${j.id}" data-s="${k}" data-t="${t.id}" ${t.done ? 'checked' : ''}><span style="flex:1;${t.done ? 'text-decoration:line-through;color:var(--muted)' : ''}">${esc(t.t)}</span><span class="small muted">${esc(t.owner || '')}</span></label>`).join('')}
     <div class="row mt"><button class="btn sm ghost" data-act="opsAddTask" data-id="${j.id}" data-s="${k}">＋ Task</button>${i === cur ? `<button class="btn sm primary" data-act="stageAdvance" data-id="${j.id}">${i === f.length - 1 ? '✓ Close project' : 'Advance to ' + esc(f[i + 1][1]) + ' →'}</button>` : ''}</div>
   </div></div>`; }).join('')}</div>
@@ -2422,6 +2473,17 @@ const ACT = {
     const go = reason => { if (reason) j.ops.exceptions.push({ stage: l, reason, by: me(), ts: iso(new Date()) }); if (i === f.length - 1) { j.ops.closed = true; j.ops.closedAt = iso(new Date()); hist(j, `Project closed${reason ? ' (exception: ' + reason + ')' : ''}`); } else { j.ops.stage = f[i + 1][0]; j.ops.stageAt = iso(new Date()); if (/permit/i.test(f[i + 1][0])) ensureStdPermits(j); hist(j, `Stage: ${l} → ${f[i + 1][1]}${reason ? ' (exception: ' + reason + ')' : ''}`); emit('job.status', 'job', j, { to: 'stage:' + f[i + 1][0] }); } save(); render(); };
     if (!open.length && !bl.length) return go('');
     modal({ title: 'Advance with exception?', body: `<p>${open.length ? `${open.length} task(s) in <b>${esc(l)}</b> are not done: ${open.map(t => esc(t.t)).join(', ')}.` : ''} ${bl.length ? `The project has ${bl.length} open blocker(s).` : ''}</p>${canApprove() || ['ops', 'ops_manager'].includes(cloud.role) ? '<label class="f">Reason (recorded in history)<textarea class="inp" id="excReason"></textarea></label>' : '<p class="small muted">Only Operations, Finance or Admin can authorize exceptions.</p>'}`, foot: `<button class="btn" data-dismiss>Cancel</button>${canApprove() || ['ops', 'ops_manager'].includes(cloud.role) ? '<button class="btn primary" id="excGo">Advance with exception</button>' : ''}`, onMount(bg, close) { const b = $('#excGo', bg); if (b) b.onclick = () => { const r = $('#excReason', bg).value.trim(); if (!r) { toast('A reason is required'); return; } close(); go(r); }; } });
+  },
+  stagePlan: el => {
+    const j=byId('jobs',el.dataset.id),k=el.dataset.s;
+    if (!j || !canPlanStage(j)) return;
+    const plan=stageStatus(j,k);
+    form({title:'Plan stage · '+esc(stageLabel(j,k)),fields:[
+      {k:'owner',label:'Stage owner',type:'select',options:techOptions(),value:plan.owner},
+      {k:'due',label:'Deadline',type:'date',value:plan.due},
+      {k:'pack',label:'Add tasks to this stage (optional)',type:'select',value:'',options:[['','Keep existing checklist'],...[...new Set([j.division,'electrical'])].filter(d=>stagePacks[d]).map(d=>[d,DIV[d]?.name||'Electrical'])]},
+      {type:'html',html:'<div class="small muted">Added tasks follow the existing stage completion rules. Reapplying the same list keeps completed work.</div>'}],
+      onSave(v){if(!setStagePlan(j,k,v))return false;save();}});
   },
   opsAddTask: el => { const j = byId('jobs', el.dataset.id); form({ title: 'Add workflow task', fields: [{ k: 't', label: 'Task', full: true, required: true }, { k: 'owner', label: 'Owner' }], onSave(v) { j.ops.tasks[el.dataset.s].push({ id: uid(), t: v.t, owner: v.owner, done: false }); } }); },
   lockBudget: el => { const j = projInit(byId('jobs', el.dataset.id)); j.fin.budget = { price: subtotal(j.items), cost: costOf(j.items), byCat: { Materials: costOf(j.items) }, lockedAt: iso(new Date()), by: me() }; hist(j, `Original budget locked: ${money2(j.fin.budget.price)} price / ${money2(j.fin.budget.cost)} cost`); save(); render(); },
@@ -5920,6 +5982,13 @@ function todayItems() {
   db.jobs.filter(j => !['cancelled', 'completed'].includes(j.status) && !(j.ops && j.ops.closed)).forEach(j => {
     projInit(j);
     const c = cust(j.customerId), base = { area: 'ops', div: j.division, ownerId: (j.techIds || [])[0] || '', owner: ownerName(j), who: `${esc(j.number)} · ${esc(c.name)}`, href: '#/job/' + j.id };
+    for (const [k,plan] of Object.entries(j.ops.plans||{})) {
+      if (!plan.due || !flowOf(j).some(x=>x[0]===k) || flowOf(j).findIndex(x=>x[0]===k)<stageIdx(j)) continue;
+      const s=stageStatus(j,k);
+      if (s.total && !s.left.length) continue;
+      add({...base,key:'stage:'+j.id+':'+k,kind:'Stage deadline',grp:tdGrp(s.due),ownerId:s.owner,owner:techName(s.owner),due:s.due,
+        what:esc(stageLabel(j,k))+' · '+s.left.length+' tasks remaining',acts:tdLink('Review project',base.href)});
+    }
     j.blockers.filter(b => !b.resolvedAt).forEach(b => add({ ...base, key: 'blk:' + j.id + ':' + b.id, kind: 'Blocked', grp: !b.followUp || b.followUp <= today ? 'urgent' : 'today', what: `⛔ ${esc(b.reason)} · resolves: ${esc(b.owner || 'nobody assigned')}${b.followUp ? ' · follow up ' + shortDay(b.followUp) : ''}`, owner: b.owner || base.owner, due: b.followUp || '', acts: tdBtn('✓ Resolved', `data-act="resolveBlocker" data-id="${j.id}" data-b="${b.id}"`, true) + tdLink('Open', base.href) }));
     if (!j.start) return add({ ...base, key: 'sched:' + j.id, kind: 'To schedule', grp: 'today', what: `Ready to schedule · ${esc(j.title)}`, due: '', acts: tdBtn('📅 Schedule', `data-act="editJob" data-id="${j.id}"`, true) + tdLink('Open', base.href) });
     const d = ymd(new Date(j.start));
@@ -8098,7 +8167,7 @@ function jobItemsTable(j, editable) {
   const old = _jobV3(id), gi = old.indexOf('<div class="grid g-2-1">'), tpl = document.createElement('template'); tpl.innerHTML = gi > 0 ? old.slice(gi) : '';
   tpl.content.querySelectorAll('.card').forEach(cd => { const h = cd.querySelector('.card-h h3'); if (h && /^(Job line items|Notes|Customer & location)$/.test(h.textContent.trim())) cd.remove(); });
   const extra = tpl.innerHTML; let moreOpen = true; try { moreOpen = localStorage.getItem('tasquill.jdMore') !== '0'; } catch (e) { moreOpen = true; }
-  return jobHeader(j) + projTabs(j, tab) + jobDetailBody(j) + `<details class="card mt jd-more" ${moreOpen ? 'open' : ''}><summary class="card-h"><h3>Project stages, checklist, photos and permits</h3>${ico('chev')}</summary><div class="card-b">${projProgress(j)}${projSummary(j)}${extra}</div></details>`;
+  return jobHeader(j) + projTabs(j, tab) + stageOverview(j) + jobDetailBody(j) + `<details class="card mt jd-more" ${moreOpen ? 'open' : ''}><summary class="card-h"><h3>Project stages, checklist, photos and permits</h3>${ico('chev')}</summary><div class="card-b">${projProgress(j)}${projSummary(j)}${extra}</div></details>`;
 }; }
 Object.assign(ACT, {
   jobStep: el => {
