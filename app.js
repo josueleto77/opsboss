@@ -955,13 +955,29 @@ function previewEstimate(e) {
   modal({ title: 'Customer view', wide: true, body: html + `<div style="margin-top:20px;display:flex;gap:40px;flex-wrap:wrap"><div style="flex:1;min-width:200px;border-top:1px solid #cbd5e1;padding-top:6px;font-size:12px;color:#64748b">Customer signature</div><div style="width:160px;border-top:1px solid #cbd5e1;padding-top:6px;font-size:12px;color:#64748b">Date</div></div>`, foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" onclick="window.print()">⎙ Print / PDF</button>` });
 }
 
+function linkedEstimateJob(e) {
+  return db.jobs.find(j=>j.customerId===e.customerId && (j.estimateId===e.id || (e.jobId && j.id===e.jobId && !j.estimateId)));
+}
 function jobFromEstimate(e) {
+  const existing=linkedEstimateJob(e);
+  if (existing) { e.jobId=existing.id; return existing; }
+  if (e.jobId || e.status!=='approved' || !e.options?.[e.selected??0]?.items?.length) return null;
   const k = e.selected ?? 0, items = e.options[k].items.map(x => ({ ...x, id: uid() }));
   const j = { id: uid(), number: nextNum('job'), customerId: e.customerId, division: e.division, title: e.title, techIds: [], start: null, duration: e.division === 'hvac' ? 6 : 8, status: 'unscheduled', items, checklist: CHECKLISTS[e.division].map(t => ({ id: uid(), t, done: false })), photos: [], notes: e.notes, estimateId: e.id, createdAt: iso(new Date()) };
   projInit(j); j.fin.budget = { price: subtotal(items), cost: costOf(items), byCat: { Materials: costOf(items) }, lockedAt: iso(new Date()), by: me(), fromEstimate: e.number };
   j.financing.mode = e.financing || 'cash'; hist(j, `Project created from ${e.number} (${e.options[k].name}) — original budget ${money2(subtotal(items))} price / ${money2(costOf(items))} cost`);
+  const pub=e.proposal?.pub;
+  if (pub) {
+    const tasks=j.ops.tasks[j.ops.stage] || j.checklist;
+    const review=t=>tasks.push({id:uid(),t,done:false,owner:''});
+    for (const service of pub.services||[]) review('Confirm scope and equipment · '+service.title+' · '+service.headline);
+    if (pub.credit || pub.rebate) review((pub.rebateName || 'Mass Save')+' · '+money2(pub.credit||pub.rebate)+(pub.credit?' already deducted — verify reimbursement, do not deduct again':' customer claim — verify eligibility'));
+    if (pub.payments?.some(x=>x.title?.includes('HEAT Loan'))) review('Confirm cash or HEAT Loan and verify authorization before scheduling');
+    hist(j,'Approved proposal '+e.number+' · '+money2(pub.total)+(e.approvedVia==='portal'?' · signed online':' · approved internally'));
+  }
   db.jobs.unshift(j); e.jobId = j.id;
-  const lead = db.leads.find(l => l.estimateId === e.id || (l.customerId === e.customerId && l.division === e.division && !CLOSED.includes(l.stage)));
+  const leads=db.leads.filter(l=>l.customerId===e.customerId);
+  const lead=leads.find(l=>l.estimateId===e.id) || leads.find(l=>l.id && l.id===e.proposal?.input?.leadId && !l.estimateId);
   if (lead && lead.stage !== 'won') { lead.stage = 'won'; lead.stageAt = iso(new Date()); emit('lead.stage', 'lead', lead, { to: 'won' }); }
   return j;
 }
@@ -975,12 +991,21 @@ async function processPortal() {
   if (!cloud.on || cloud.portalBusy) return; cloud.portalBusy = true;
   let changed = false;
   try {
-    for (const e of db.estimates) {
+    for (let e of db.estimates) {
       if (e.status === 'approved' && e.approvedVia === 'portal' && !e.jobId && !portalSeen.has('a' + e.id)) {
-        portalSeen.add('a' + e.id);
-        const { data: mine } = await cloud.sb.rpc('opsboss_lock', { p_key: 'est-approved:' + e.id });
-        if (!mine) continue;
+        const existing=linkedEstimateJob(e);
+        if (existing) { e.jobId=existing.id; changed=true; continue; }
+        if (!e.options?.[e.selected??0]?.items?.length) continue;
+        const { data: mine, error } = await cloud.sb.rpc('opsboss_lock', { p_key: 'est-approved:' + e.id });
+        if (error || !mine) continue;
+        e=db.estimates.find(row=>row.id===e.id && row.customerId===e.customerId);
+        if (!e || e.approvedVia!=="portal" || e.status!=='approved' || e.jobId) continue;
+        const linked=linkedEstimateJob(e);
+        if (linked) { e.jobId=linked.id; changed=true; continue; }
         const j = jobFromEstimate(e);
+        if (!j) continue;
+        changed=true;
+        portalSeen.add('a' + e.id);
         log(`✍ ${cust(e.customerId).name} signed and approved estimate ${e.number} online — ${money(estTotal(e))}`);
         emit('estimate.approved', 'estimate', e); emit('job.created', 'job', j);
         toast(`✍ ${cust(e.customerId).name} approved ${e.number} online. Job ${j.number} created.`); changed = true;
@@ -2378,7 +2403,9 @@ const ACT = {
   delOpt: el => { const e = byId('estimates', el.dataset.id); e.options.splice(+el.dataset.k, 1); state.tabs['opt' + e.id] = 0; save(); render(); },
   sendEst: el => { const e = byId('estimates', el.dataset.id); e.status = 'sent'; e.sentAt = iso(new Date()); const c = cust(e.customerId); log(`Estimate ${e.number} sent to ${c.name}`); emit('estimate.sent', 'estimate', e); save(); render(); modal({ title: 'Estimate marked as sent', body: `<p>Send the estimate to the customer:</p><div class="row"><a class="btn" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(`Your estimate ${e.number} from ${db.settings.company}`)}&body=${encodeURIComponent(`Hi ${c.name},\n\nAttached is your estimate ${e.number} (${e.title}) for ${money(estMax(e))}.\n\nLet us know if you have any questions,\n${db.settings.company}\n${db.settings.phone}`)}">@ Email</a><a class="btn" href="sms:${esc(c.phone)}?body=${encodeURIComponent(`Hi ${c.name}, we just sent your estimate ${e.number} from ${db.settings.company} for ${money(estMax(e))}. Any questions?`)}">✉ SMS</a><button class="btn" data-act="previewEst" data-id="${e.id}">⎙ PDF</button></div>`, foot: '<button class="btn primary" data-dismiss>Done</button>' }); },
   approveEst: el => {
-    const e = byId('estimates', el.dataset.id), k = +el.dataset.k; e.status = 'approved'; e.selected = k; e.approvedAt = iso(new Date());
+    const e = byId('estimates', el.dataset.id), k = +el.dataset.k;
+    if (!e || e.jobId || linkedEstimateJob(e) || !['draft','sent'].includes(e.status) || !e.options?.[k]?.items?.length) return toast('Reopen this estimate to review its current status.');
+    e.status = 'approved'; e.selected = k; e.approvedAt = iso(new Date());
     const items = e.options[k].items.map(x => ({ ...x, id: uid() }));
     const j = jobFromEstimate(e);
     let msg = `Estimate approved. Job ${j.number} created.`;

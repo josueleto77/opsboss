@@ -519,6 +519,25 @@ cloud.on=true;cloud.role='sales';cloud.techId='rep2';
 assert.doesNotMatch(ROUTES.schedule(),/Consultation|Installation/);
 cloud.techId='rep';
 assert.match(ROUTES.schedule(),/Consultation/);
+{
+const signedDemo=JSON.parse(JSON.stringify(heatSaved));
+signedDemo.id='signed-demo';signedDemo.status='approved';signedDemo.approvedVia='portal';signedDemo.selected=0;
+const unrelated={id:'other',customerId:signedDemo.customerId,division:'hvac',stage:'proposal'};
+const associated={...unrelated,id:'associated',estimateId:signedDemo.id};
+db.leads.unshift(unrelated,associated);
+const countBefore=db.jobs.length;
+const converted=jobFromEstimate(signedDemo);
+assert.equal(converted.fin.budget.price,signedDemo.proposal.pub.total);
+assert.equal(unrelated.stage,'proposal');
+assert.equal(associated.stage,'won');
+assert.match(JSON.stringify(converted.ops.tasks),/already deducted/);
+assert.match(JSON.stringify(converted.ops.tasks),/HEAT Loan/);
+delete signedDemo.jobId;
+assert.equal(jobFromEstimate(signedDemo).id,converted.id);
+assert.equal(signedDemo.jobId,converted.id);
+assert.equal(db.jobs.length,countBefore+1);
+assert.equal(jobFromEstimate({...signedDemo,id:'invalid',jobId:null,selected:99}),null);
+}
 console.log('OK');
 `;
 vm.runInNewContext(src.slice(0,src.lastIndexOf('boot();'))+check+'})();',ctx,{timeout:5000});

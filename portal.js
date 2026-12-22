@@ -90,7 +90,16 @@ function wireSignature() {
     // firma a PNG reducido
     const out = document.createElement('canvas'); out.width = 600; out.height = 200; const o = out.getContext('2d'); o.fillStyle = '#fff'; o.fillRect(0, 0, 600, 200); o.drawImage(cv, 0, 0, 600, 200);
     const btn = $('#approveBtn'); btn.disabled = true; btn.textContent = 'Processing…';
-    const { data: res, error } = await sb.rpc('opsboss_portal_approve', { p_token: token, p_option: sel, p_name: name, p_signature: out.toDataURL('image/png') });
+    if ($('#backProp')) $('#backProp').disabled=true;
+    const { data: res, error } = await Promise.resolve().then(()=>sb.rpc('opsboss_portal_approve', { p_token: token, p_option: sel, p_name: name, p_signature: out.toDataURL('image/png') })).catch(error=>({error}));
+    if ($('#backProp')) $('#backProp').disabled=false;
+    if (error) {
+      btn.textContent='Check approval status';
+      btn.onclick=()=>load();
+      btn.disabled=false;
+      err.textContent='We could not confirm receipt. Check the status before signing again.';
+      return;
+    }
     if (error || res?.error) {
       btn.disabled = false; btn.textContent = btn.dataset.label || '✓ Approve and sign';
       const m = { expired: 'This estimate has expired.', already: 'This estimate was already approved.', closed: 'This estimate is no longer available.', invalid: 'This link is no longer valid.' }[res?.error] || 'Something went wrong. Please try again or call us.';
@@ -119,6 +128,9 @@ function renderAgreement() {
   <div class="pcard" style="padding:0;overflow:hidden">${window.NexisProposal.agreement(r.proposal, agrCtx(null))}</div>
   <div class="pcard noprint" id="approveCard">
     <h2>Sign your agreement — ${money2(total)}</h2>
+    <p>${(r.proposal.services||[]).map(s=>esc(s.title)+' · '+esc(s.headline)).join('<br>')}</p>
+    ${r.proposal.credit || r.proposal.rebate ? `<p>${esc(r.proposal.rebateName||'Rebate')} · ${money2(r.proposal.credit||r.proposal.rebate)} ${r.proposal.credit?'already deducted from the contract price.':'claimed separately, subject to approval.'}</p>` : ''}
+    <p>Balance after deposit <b>${money2(Math.max(0,num(total)-num(dep)))}</b></p>
     ${num(dep) ? `<p class="muted">After you sign, you’ll be able to pay the <b>${money2(dep)}</b> deposit to reserve your project.</p>` : ''}
     <label class="f" style="margin-bottom:12px">Full legal name<input class="inp" id="sname" autocomplete="name" value="${esc(data.customer.name || '')}"></label>
     <div class="small muted" style="margin-bottom:6px">Sign with your finger or mouse:</div>
