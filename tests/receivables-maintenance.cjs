@@ -66,6 +66,26 @@ assert.equal(three.length,3);
 assert.equal(three[0].net-three[2].net,240);
 three[2].services[0].title='<script>';
 assert.match(qbBoard(three),/OPTION C/);
+assert.match(qbBoard(three),/Solar savings estimates/);
+assert.match(qbBoard(three),/Warranties/);
+assert.match(qbBoard(three),/120.00 less than A/);
+const nodeForTest=(dataset={})=>({dataset,setAttribute(k,v){this[k]=v}});
+const selectors={'[data-exit]':nodeForTest(),'[data-apply]':{disabled:true},'#qoChoice':nodeForTest(),
+  '[data-section]':['0','1','2'].map(section=>nodeForTest({section})),
+  '[data-pane]':['0','1','2'].map(pane=>nodeForTest({pane})),
+  '[data-prefer]':three.map(()=>nodeForTest())};
+let boardClosed=false;
+const modalTest={querySelector:k=>selectors[k],querySelectorAll:k=>selectors[k],close:()=>{boardClosed=true}};
+qbBoardControls(modalTest,draft,three);
+selectors['[data-section]'][2].onclick();
+assert.deepEqual(selectors['[data-pane]'].map(p=>p.hidden),[true,true,false]);
+selectors['[data-prefer]'][1].onclick();
+assert.equal(selectors['[data-apply]'].disabled,false);
+assert.equal(boardClosed,false);
+assert.equal(draft.discount,240);
+selectors['[data-exit]'].onclick();
+assert.equal(boardClosed,true);
+assert.equal(draft.discount,240);
 assert.doesNotMatch(qbBoard(three),/<script>|commission|gross margin/i);
 assert.ok(!('cost' in three[0]));
 draft.customerId=db.customers[1].id;
