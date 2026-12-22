@@ -1539,3 +1539,35 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .mh-shortcuts button:first-child{background:var(--brand);color:white}
 .mh-shortcuts button:first-child svg{color:inherit}
 @media(max-width:820px){.desk-pins{display:none}}
+
+/* Overview, customer activity, deal cards and project stages */
+.hm-cards{grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr))}
+.hm-cards .hm-card,.hm-cards .td-kpi{position:relative;padding:20px;border-radius:16px;overflow:hidden;min-width:0}
+.hm-cards .hm-card::before,.hm-cards .td-kpi::before{content:"";position:absolute;top:0;left:20px;width:38px;height:3px;background:var(--brand);border-radius:0 0 6px 6px}
+.hm-cards .v,.customer-metrics .v,.deal-value b{font-variant-numeric:tabular-nums;letter-spacing:-.035em;overflow-wrap:anywhere}
+.hm-cards .hm-link{margin-top:16px;align-self:flex-start}
+.hm-cards .hm-link::after{content:"";position:absolute;inset:0}
+.hm-cards .hm-card:focus-within,.hm-cards .hm-card:hover,.customer-focus a:hover{border-color:var(--brand)}
+.customer-focus{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:12px}
+.customer-focus a{display:grid;align-content:start;gap:6px;border-radius:14px;padding:16px 18px;background:var(--panel);border:1px solid var(--border);text-decoration:none;color:var(--text);overflow-wrap:anywhere}
+.customer-focus small{font-weight:600;color:var(--muted);font-size:13px}
+.customer-focus strong{font-size:17px;line-height:1.4}
+.customer-focus span{font-size:13px;color:var(--brand-ink)}
+.customer-metrics .card{min-width:0;overflow-wrap:anywhere}
+.kanban.hs .kcard{border-radius:14px;padding:14px;box-shadow:0 2px 5px #121e3708}
+.kanban.hs .kc-name{font-size:15px;color:var(--text);margin-bottom:9px}
+.deal-value{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.deal-value b{font-size:19px}
+.kanban.hs .kc-next{padding:9px 10px;border-radius:9px;background:var(--panel-2);margin:10px 0;white-space:normal;overflow-wrap:anywhere;line-height:1.4}
+.kanban.hs .kc-next.late,.stage-block{background:color-mix(in srgb,var(--bad) 8%,var(--panel));color:var(--bad)}
+.kanban.hs .kc-stage-sel{width:100%;max-width:100%;padding:6px 10px;border-radius:9px}
+.stage-focus progress{display:block;height:9px;accent-color:var(--brand);margin:10px 0 16px}
+.stage-block{padding:10px 12px;border-radius:9px;margin:6px 0;overflow-wrap:anywhere}
+.job-track .jt-step.cur{color:var(--brand-ink);font-weight:700}
+@media(max-width:640px){
+ .customer-focus{grid-template-columns:1fr;gap:8px}
+ .customer-focus a{padding:12px 14px;gap:3px}
+ .customer-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .kanban.hs .kc-stage-sel,.stage-focus button{min-height:44px}
+ .stage-focus .card-h{flex-wrap:wrap;gap:10px}
+}
