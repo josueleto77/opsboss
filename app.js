@@ -3349,11 +3349,12 @@ function renderBell() {
 const _mywork = ROUTES.mywork;
 ROUTES.mywork = () => { const html = _mywork(), al = alertsAll().filter(a => !a.acked && a.sev !== 'info'); const card = al.length ? `<div class="card mb"><div class="card-h"><h3>🔔 Needs attention <span class="muted small">${al.length}</span></h3><a class="btn sm" href="#/alerts">All alerts</a></div><div class="card-b">${al.slice(0, 5).map(a => `<div class="list-item"><span class="pill ${a.sev}">${esc(a.kind)}</span><div style="flex:1;min-width:0"><a href="${a.href}" class="small b">${esc(a.title)}</a><div class="small muted">${esc(a.text || '')}${a.level > 1 ? ' · escalated to ' + LVL[a.level] : ''}</div></div></div>`).join('')}</div></div>` : ''; const i = html.indexOf('<div class="grid g2">'); return i > 0 ? html.slice(0, i) + card + html.slice(i) : html + card; };
 function schedExtras() {
-  const cf = calConflicts(), ws = state.week, we = addDays(ws, 7);
-  const ap = (db.appts || []).filter(a => a.start && new Date(a.start) >= ws && new Date(a.start) < we).sort((a, b) => new Date(a.start) - new Date(b.start));
-  const changes = db.jobs.flatMap(j => (j.history || []).filter(h => /^Rescheduled/.test(h.text) && daysSince(h.ts) <= 14).map(h => ({ j, h }))).sort((a, b) => b.h.ts.localeCompare(a.h.ts));
+  const week=SCH().view==='week', ws=week?state.week:parseLocal(SCH().day),we=addDays(ws,week?7:1);
+  const cf=ownCalOnly() || state.div!=='all' ? [] : calConflicts();
+  const ap=scheduledVisits(ws,we);
+  const changes = db.jobs.filter(calendarJobVisible).flatMap(j => (j.history || []).filter(h => /^Rescheduled/.test(h.text) && daysSince(h.ts) <= 14).map(h => ({ j, h }))).sort((a, b) => b.h.ts.localeCompare(a.h.ts));
   const extra = `${cf.length ? `<div class="card mb" style="border-color:var(--bad)"><div class="card-h"><h3>⚠ Conflicts (${cf.length})</h3></div><div class="card-b">${cf.map(c => `<div class="list-item small"><span class="pill bad">Conflict</span><div style="flex:1"><b>${esc(c.title)}</b> · ${esc(c.text)}</div></div>`).join('')}</div></div>` : ''}
-  <div class="grid g2 mb"><div class="card"><div class="card-h"><h3>📅 Visits & appointments this week (${ap.length})</h3></div><div class="card-b">${ap.map(a => `<div class="list-item small"><span class="pill ${a.status === 'cancelled' ? '' : a.status === 'booked' ? 'info' : 'ok'}">${esc(a.status)}</span><div style="flex:1"><b>${fDay(a.start)} ${fTime(a.start)}</b> · ${esc(a.title)}${a.assignedTo ? ' · ' + esc(a.assignedTo) : ''}${a.reschedules ? ` · <span class="down">rescheduled ×${a.reschedules}</span>` : ''}</div><a href="#/customer/${a.customerId}">${esc(cust(a.customerId).name)}</a></div>`).join('') || '<span class="muted small">No visits booked from HighLevel calendars this week.</span>'}</div></div>
+  <div class="grid g2 mb"><div class="card"><div class="card-h"><h3>📅 Visits & appointments ${week?"this week":"on this day"} (${ap.length})</h3></div><div class="card-b">${ap.map(a => `<div class="list-item small"><span class="pill ${a.status === 'cancelled' ? '' : a.status === 'booked' ? 'info' : 'ok'}">${esc(a.status)}</span><div style="flex:1"><b>${fDay(a.start)} ${fTime(a.start)}</b> · ${esc(a.title)}${a.assignedTo ? ' · ' + esc(a.assignedTo) : ''}${a.reschedules ? ` · <span class="down">rescheduled ×${a.reschedules}</span>` : ''}</div><a href="#/customer/${a.customerId}">${esc(cust(a.customerId).name)}</a></div>`).join('') || '<span class="muted small">No visits in this period.</span>'}</div></div>
   <div class="card"><div class="card-h"><h3>Schedule changes (14 days)</h3></div><div class="card-b">${changes.slice(0, 8).map(({ j, h }) => `<div class="list-item small"><div style="flex:1"><a href="#/job/${j.id}">${j.number}</a> · ${esc(h.text)}</div><span class="muted">${esc(h.by || '')} · ${ago(h.ts)}</span></div>`).join('') || '<span class="muted small">No reschedules.</span>'}</div></div></div>`;
   return extra;
 }
@@ -6114,10 +6115,60 @@ function canManageVisit(l) {
   return !cloud.on || ['owner','admin','sales_manager','ops_manager','ops','scheduler'].includes(cloud.role) ||
     (cloud.role === 'sales' && !!cloud.techId && l.owner === cloud.techId);
 }
-function visitConflict(l, start) {
-  const rep = l.owner || cloud.techId;
-  return (db.appts || []).some(a => a.status === 'booked' && Date.parse(a.start) === Date.parse(start) &&
-    (a.leadId === l.id || a.customerId === l.customerId || (rep && a.techId === rep)));
+function visitEndMs(a) {
+  const start=Date.parse(a.start), end=Date.parse(a.end);
+  return end>start?end:start+36e5;
+}
+function visitConflict(l,start,minutes=60) {
+  const rep=l.owner || cloud.techId, from=Date.parse(start), to=from+minutes*60000;
+  const overlaps=(s,end)=>Date.parse(s)<to && end>from;
+  const owners=new Map(db.leads.map(x=>[x.id,x.owner]));
+  return (db.appts||[]).some(a=>a.status==='booked' && overlaps(a.start,visitEndMs(a)) &&
+    (a.leadId===l.id || (l.customerId && a.customerId===l.customerId) || (rep && (a.techId || owners.get(a.leadId))===rep))) ||
+    db.jobs.some(j=>j.start && !['completed','cancelled'].includes(j.status) && rep && j.techIds?.includes(rep) &&
+      overlaps(j.start,Date.parse(j.start)+(num(j.duration)>0?num(j.duration):1)*36e5));
+}
+function calendarJobVisible(j) {
+  return divOK(j) && !j.archived && (!ownCalOnly() || (!!cloud.techId && j.techIds?.includes(cloud.techId)));
+}
+function scheduledVisits(from,to) {
+  const leads=new Map(db.leads.map(l=>[l.id,l]));
+  return (db.appts||[]).filter(a=>{
+    const l=leads.get(a.leadId), id=a.techId || l?.owner;
+    if (ownCalOnly() && (!cloud.techId || (a.techId || (cloud.role==='sales' && l?.owner))!==cloud.techId)) return false;
+    return Date.parse(a.start)>=+from && Date.parse(a.start)<+to && (!id || !SCH().hide[id]) &&
+      (state.div==='all'||(l && divOK(l)));
+  }).sort((a,b)=>Date.parse(a.start)-Date.parse(b.start));
+}
+function scheduleList(day,jobs) {
+  const from=parseLocal(day),to=addDays(from,1), rows=[];
+  const leads=new Map(db.leads.map(l=>[l.id,l]));
+  for(const j of jobs.filter(j=>sameDay(j.start,from) && calendarJobVisible(j) && j.status!=='cancelled')) {
+    const ids=j.techIds||[];
+    const route=ownCalOnly() && navOK('wo')?'wo':navOK('job')?'job':'';
+    rows.push({start:Date.parse(j.start),end:Date.parse(j.start)+(num(j.duration)>0?num(j.duration):1)*36e5,
+      title:j.title||j.number,div:j.division,kind:j.status==='completed'?'Completed':'Job',ids,
+      who:ids.map(techName).filter(Boolean).join(', '),href:route?'#/'+route+'/'+encodeURIComponent(j.id):''});
+  }
+  for(const a of scheduledVisits(from,to).filter(a=>a.status==='booked')) {
+    const l=leads.get(a.leadId),id=a.techId||l?.owner;
+    rows.push({start:Date.parse(a.start),end:visitEndMs(a),title:a.title||'Visit',div:l?.division,kind:'Visit',ids:id?[id]:[],
+      who:techName(id)||a.assignedTo,href:l && navOK('deal') && (!ownCalOnly()||l.owner===cloud.techId)?'#/deal/'+encodeURIComponent(l.id):''});
+  }
+  rows.sort((a,b)=>a.start-b.start);
+  const last=new Map();
+  for(const row of rows) if(row.kind!=='Completed') for(const id of row.ids) {
+    const prev=last.get(id);
+    if(prev && prev.end>row.start) prev.conflict=row.conflict=true;
+    if(!prev || prev.end<=row.end) last.set(id,row);
+  }
+  const count=rows.filter(r=>r.conflict).length;
+  return `<section class="card day-list"><div class="card-h"><h3>Agenda · ${rows.length}</h3>${count?`<span class="pill bad">${count} overlapping events</span>`:''}</div>
+    ${rows.map(r=>`<div class="day-event" style="--trade:${DIV_COLOR[r.div]||'var(--brand)'}">
+    <div><b>${fTime(r.start)}</b><small>${fTime(r.end)}${sameDay(r.start,r.end)?'':' · '+fDay(r.end)}</small></div>
+    <div><b>${r.href?`<a href="${r.href}">${esc(r.title)}</a>`:esc(r.title)}</b><small>${esc(r.who||'Unassigned')} · ${esc(DIV[r.div]?.name||'General')}</small></div>
+    <span class="pill ${r.conflict?'bad':''}">${r.kind}${r.conflict?' · Overlap':''}</span></div>`).join('')||'<p class="empty">No jobs or visits for this day.</p>'}
+    <div class="card-b small muted">Local time · Events without an end time or duration are shown as one hour.</div></section>`;
 }
 function visitTools(l) {
   if (!canManageVisit(l)) return '';
@@ -6164,6 +6215,7 @@ function tdLogModal(l, taskId) {
       { k: 'outcome', label: 'Result', type: 'select', options: ['Reached — interested', 'Reached — call back later', 'Left voicemail', 'No answer', 'Not interested', 'Wrong number'] },
       { k: 'next', label: 'Next step', type: 'select', options: [['', 'No next step'], ['visit', 'Book a visit'], ['task', 'Follow up (task)']] },
       { k: 'date', label: 'Date', type: 'date', value: ymd(addDays(new Date(), 1)) }, { k: 'time', label: 'Time', type: 'time', value: '10:00' },
+      { k:'minutes', label:'Visit duration (minutes)', type:'select', options:['15','30','45','60','90','120'], value:'60' },
       { k: 'note', label: 'Notes', type: 'textarea', full: true },
     ],
     saveLabel: 'Save',
@@ -6173,7 +6225,7 @@ function tdLogModal(l, taskId) {
         if (!canManageVisit(l) || CLOSED.includes(l.stage)) { toast('Select an active deal you manage'); return false; }
         const when = parseLocal(v.date, v.time || '10:00');
         if (!(when > new Date())) { toast('Choose a future visit time'); return false; }
-        if (visitConflict(l, iso(when))) { toast('This customer or rep already has a visit at that time'); return false; }
+        if (visitConflict(l, iso(when),num(v.minutes)||60)) { toast('Overlapping visit or assigned job. Choose another time.'); return false; }
       }
       const text = v.outcome + (v.note ? ' — ' + v.note : ''), now = iso(new Date());
       l.history = [{ ts: now, by, text: `Call · ${text}` }, ...(l.history || [])].slice(0, 120);
@@ -6181,7 +6233,7 @@ function tdLogModal(l, taskId) {
       const lt = taskId && leadTasks(l).find(t => t.id === taskId); if (lt && lt.due <= ymd(new Date())) { lt.done = true; lt.doneAt = now; }
       if (v.next === 'visit' && v.date) {
         const start = iso(parseLocal(v.date, v.time || '10:00'));
-        db.appts = db.appts || []; db.appts.unshift({ id: uid(), customerId: l.customerId, leadId: l.id, title: `Visit — ${c.name}`, start, status: 'booked', assignedTo: leadOwnerName(l) || by, techId: l.owner || cloud.techId || '', source: 'opsboss', createdAt: now });
+        db.appts = db.appts || []; db.appts.unshift({ id: uid(), customerId: l.customerId, leadId: l.id, title: `Visit — ${c.name}`, start, end:iso(new Date(Date.parse(start)+(num(v.minutes)||60)*60000)), status: 'booked', assignedTo: leadOwnerName(l) || by, techId: l.owner || cloud.techId || '', source: 'opsboss', createdAt: now });
         const appt = db.appts[0];
         for (const t of db.tasks || []) if (t.dedupe === 'reschedule:' + l.id && !t.done && !t.archived) { t.done = true; t.doneAt = now; }
         const pipeline = PIPELINES[leadPipe(l)], stage = pipeline?.marketing ? 'mappt' : 'visit';
@@ -8233,7 +8285,7 @@ ROUTES['job:after'] = (prev => id => { const d = $('.jd-more'); if (d) d.ontoggl
 
 /* ═════════════ Tasquill redesign · 3a: Schedule ═════════════ */
 const SCH_H0 = 7, SCH_H1 = 18, SCH_PX = 52;
-const SCH = () => { state.sch = state.sch || { view: 'week', color: 'emp', tray: true, bulk: false, sel: [], day: ymd(new Date()), hide: {} }; return state.sch; };
+const SCH = () => { state.sch = state.sch || { view: typeof innerWidth==='number' && innerWidth<=680?'agenda':'week', color: 'emp', tray: !(typeof innerWidth==='number' && innerWidth<=680), bulk: false, sel: [], day: ymd(new Date()), hide: {} }; return state.sch; };
 const DIV_COLOR = { solar: '#f59e0b', roofing: '#b45309', hvac: '#0ea5e9' };
 const schColor = j => SCH().color === 'type' ? (DIV_COLOR[j.division] || '#6d4ae8') : ((tech((j.techIds || [])[0]) || {}).color || '#8a94a0');
 const hourLbl = h => `${((h + 11) % 12) + 1} ${h < 12 ? 'AM' : 'PM'}`;
@@ -8259,15 +8311,16 @@ function schCol(dayDate, jobs, drop, from) {
   const today = sameDay(dayDate, new Date()), we = [0, 6].includes(dayDate.getDay()), now = new Date(), nh = fH(now);
   return `<div class="sch-col ${today ? 'today' : ''} ${we ? 'weekend' : ''}" data-sdrop="${drop}" aria-label="${esc(fDay(dayDate))}">${schLayout(jobs).map(it => schBlock(it, from)).join('')}${today && nh >= SCH_H0 && nh <= SCH_H1 ? `<div class="sch-now" style="top:${(nh - SCH_H0) * SCH_PX}px" aria-hidden="true"></div>` : ''}</div>`;
 }
-const schVisible = j => { const H = SCH().hide, ids = j.techIds || []; return !ids.length || ids.some(id => !H[id]); };
+const schVisible = j => { if(ownCalOnly()) return calendarJobVisible(j) && !SCH().hide[cloud.techId]; const H = SCH().hide, ids = j.techIds || []; return !ids.length || ids.some(id => !H[id]); };
 let schTechs = () => db.techs.filter(t => (state.div === 'all' || !t.division || t.division === state.div) && t.active !== false);
 function schRange() { const S = SCH(); if (S.view === 'week') { const a = state.week, b = addDays(a, 6); return a.getMonth() === b.getMonth() ? `${a.toLocaleDateString('en-US', { month: 'long' })} ${a.getDate()} – ${b.getDate()}, ${b.getFullYear()}` : `${a.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} – ${b.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`; } return parseLocal(S.day).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }); }
 ROUTES.schedule = () => {
-  const S = SCH(), techs = schTechs(), jobs = db.jobs.filter(divOK).filter(j => j.status !== 'cancelled');
+  const S = SCH(), techs = schTechs(), jobs = db.jobs.filter(calendarJobVisible).filter(j => j.status !== 'cancelled');
   const unsched = jobs.filter(j => j.status === 'unscheduled' || !j.start), timed = jobs.filter(j => j.start && schVisible(j));
   const hours = [...Array(SCH_H1 - SCH_H0)].map((_, i) => `<div class="sch-hr" style="height:${SCH_PX}px"><span>${hourLbl(SCH_H0 + i)}</span></div>`).join('');
   let grid = '';
-  if (S.view === 'week') {
+  if (S.view==='agenda') grid=scheduleList(S.day,timed);
+  else if (S.view === 'week') {
     const days = [...Array(7)].map((_, i) => addDays(state.week, i));
     grid = `<div class="board sch-grid" style="--px:${SCH_PX}px;--cols:7"><div class="sch-head"><div class="sch-gut"></div>${days.map(d => `<div class="sch-dh ${sameDay(d, new Date()) ? 'today' : ''} ${[0, 6].includes(d.getDay()) ? 'weekend' : ''}"><span class="dow">${d.toLocaleDateString('en-US', { weekday: 'short' })}</span><span class="dnum">${d.getDate()}</span></div>`).join('')}</div>
       <div class="sch-body"><div class="sch-gut">${hours}</div>${days.map(d => schCol(d, timed.filter(j => sameDay(j.start, d)), 'day|' + ymd(d), '')).join('')}</div></div>`;
@@ -8277,7 +8330,7 @@ ROUTES.schedule = () => {
       <div class="sch-body"><div class="sch-gut">${hours}</div>${cols.map(([id]) => schCol(d, timed.filter(j => sameDay(j.start, d) && (id ? (j.techIds || []).includes(id) : !(j.techIds || []).length)), 'tech|' + id + '|' + S.day, id)).join('')}</div></div>`;
   } else {
     const d = parseLocal(S.day), stops = techs.filter(t => !S.hide[t.id]).map(t => [t, timed.filter(j => sameDay(j.start, d) && (j.techIds || []).includes(t.id)).sort((a, b) => new Date(a.start) - new Date(b.start))]).filter(x => x[1].length);
-    const focus = (S.mapJob && db.jobs.find(j => j.id === S.mapJob)) || (stops[0] && stops[0][1][0]), fa = focus ? addrOf(cust(focus.customerId)) : '';
+    const focus = (S.mapJob && timed.find(j => j.id === S.mapJob && sameDay(j.start,d))) || (stops[0] && stops[0][1][0]), fa = focus ? addrOf(cust(focus.customerId)) : '';
     grid = `<div class="sch-map"><div class="sch-stops">${stops.map(([t, list]) => `<div class="sch-stop-t"><div class="row" style="justify-content:space-between">${avatar(t)}<b style="flex:1">${esc(t.name)}</b><a class="btn sm" href="${routeUrl(list)}" target="_blank" rel="noopener">${ico('route')} Route</a></div>${list.map((j, i) => `<button class="sch-stop ${focus && focus.id === j.id ? 'on' : ''}" data-act="schMapJob" data-id="${j.id}"><span class="n">${i + 1}</span><span><b>${fT(j.start)} · ${esc(cust(j.customerId).name)}</b><span class="small muted">${esc(addrOf(cust(j.customerId)) || 'No address')}</span></span></button>`).join('')}</div>`).join('') || '<div class="empty small">No scheduled stops on this day.</div>'}</div>
       <div class="sch-mapf">${fa ? `<iframe title="Map: ${esc(fa)}" src="https://www.google.com/maps?q=${encodeURIComponent(fa)}&output=embed" loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe>` : '<div class="empty">Pick a day with scheduled stops to see the map.</div>'}</div></div>`;
   }
@@ -8291,15 +8344,15 @@ ROUTES.schedule = () => {
     <button class="icon-btn" data-act="wk" data-n="-7" aria-label="Previous">${ico('chevL')}</button><button class="icon-btn" data-act="wk" data-n="7" aria-label="Next">${ico('chev')}</button>
     <h2 class="sch-title">${schRange()}</h2>
     <span style="flex:1"></span>
-    <div class="seg" role="group" aria-label="View">${[['day', 'Day'], ['week', 'Week'], ['map', 'Map']].map(([k, v]) => `<button data-act="schView" data-v="${k}" class="${S.view === k ? 'on' : ''}" aria-pressed="${S.view === k}">${v}</button>`).join('')}</div>
-    <label class="small muted sch-colorby">Color by <select data-act-input="schColor"><option value="emp" ${S.color === 'emp' ? 'selected' : ''}>Employee</option><option value="type" ${S.color === 'type' ? 'selected' : ''}>Job type</option></select></label>
-    <button class="btn ${S.bulk ? 'on' : ''}" data-act="schBulk" aria-pressed="${S.bulk}">Bulk actions</button>
+    <div class="seg" role="group" aria-label="View">${[['agenda','Agenda'], ['day', 'Day'], ['week', 'Week'], ['map', 'Map']].map(([k, v]) => `<button data-act="schView" data-v="${k}" class="${S.view === k ? 'on' : ''}" aria-pressed="${S.view === k}">${v}</button>`).join('')}</div>
+    ${S.view==="agenda"?"":`<label class="small muted sch-colorby">Color by <select data-act-input="schColor"><option value="emp" ${S.color === 'emp' ? 'selected' : ''}>Employee</option><option value="type" ${S.color === 'type' ? 'selected' : ''}>Job type</option></select></label>
+    <button class="btn ${S.bulk ? 'on' : ''}" data-act="schBulk" aria-pressed="${S.bulk}">Bulk actions</button>`}
   </div>
-  ${S.bulk ? `<div class="sch-bulk card mb"><b>${S.sel.length} selected</b><span class="small muted">Tick jobs on the calendar or in the tray.</span><span style="flex:1"></span><select id="bkTech" aria-label="Assign to"><option value="">Assign to…</option>${techs.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select><input type="date" id="bkDate" aria-label="Move to date"><button class="btn sm" data-act="schBulkApply" ${S.sel.length ? '' : 'disabled'}>Apply</button><button class="btn sm" data-act="schBulkUn" ${S.sel.length ? '' : 'disabled'}>Unschedule</button><button class="btn sm ghost" data-act="schBulk">Done</button></div>` : ''}
+  ${S.bulk && S.view!=="agenda" ? `<div class="sch-bulk card mb"><b>${S.sel.length} selected</b><span class="small muted">Tick jobs on the calendar or in the tray.</span><span style="flex:1"></span><select id="bkTech" aria-label="Assign to"><option value="">Assign to…</option>${techs.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select><input type="date" id="bkDate" aria-label="Move to date"><button class="btn sm" data-act="schBulkApply" ${S.sel.length ? '' : 'disabled'}>Apply</button><button class="btn sm" data-act="schBulkUn" ${S.sel.length ? '' : 'disabled'}>Unschedule</button><button class="btn sm ghost" data-act="schBulk">Done</button></div>` : ''}
   ${trayOpen ? `<div class="card mb sch-tray-card"><div class="card-h"><h3>Unscheduled jobs <span class="muted small">${unsched.length}</span></h3><span class="small muted">Drag onto the calendar to schedule. Drop a job here to unschedule it.</span></div><div class="card-b"><div class="tray" data-sdrop="unscheduled">${unsched.map(j => `<div class="jchip ${j.division}" draggable="${S.bulk ? 'false' : 'true'}" data-job="${j.id}" ${S.bulk ? '' : `data-go="#/job/${j.id}"`} tabindex="0">${S.bulk ? `<input type="checkbox" data-bsel="${j.id}" ${S.sel.includes(j.id) ? 'checked' : ''} aria-label="Select ${esc(j.number)}"> ` : ''}<b>${esc(j.title)}</b>${esc(cust(j.customerId).name)} · ${num(j.duration)}h</div>`).join('')}</div></div></div>` : ''}
-  <div class="sch-legend">${S.color === 'type' ? typeLegend : legend}</div>
+  <div class="sch-legend">${S.view==='agenda'?legend:S.color === 'type' ? typeLegend : legend}</div>
   ${grid}
-  <div class="mt">${schedExtras()}</div>`;
+  ${S.view==='agenda'?'':`<div class="mt">${schedExtras()}</div>`}`;
 };
 function schDrop(j, target, y, from) {
   if (target === 'unscheduled') { if (j.start) hist(j, `Unscheduled (was ${fDay(j.start)} ${fTime(j.start)})`); j.start = null; j.status = 'unscheduled'; log(`${j.number} unscheduled`); toast(`${j.number} unscheduled`); return; }
@@ -8319,7 +8372,7 @@ async function schGcal() {
   try { if (gcalBusy.key !== key || Date.now() - (gcalBusy.at || 0) > 120000) { const r = await gcalCall('busy', { from: iso(ws), to: iso(we) }); gcalBusy = { key, at: Date.now(), data: r.busy || {} }; } } catch (e) { return; }
   const fmt = d => new Date(d).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(':00', '');
   $$('.sch-col').forEach(col => {
-    const p = col.dataset.sdrop.split('|'), day = p[0] === 'day' ? p[1] : p[2], tids = p[0] === 'tech' ? [p[1]] : Object.keys(gcalBusy.data);
+    const p = col.dataset.sdrop.split('|'), day = p[0] === 'day' ? p[1] : p[2], tids = p[0] === 'tech' ? [p[1]] : Object.keys(gcalBusy.data).filter(id=>!S.hide[id] && (!ownCalOnly() || id===cloud.techId));
     tids.filter(Boolean).forEach(tid => (gcalBusy.data[tid] || []).filter(b => ymd(new Date(b.start)) === day).forEach(b => {
       const s = Math.max(SCH_H0, fH(b.start)), e = Math.min(SCH_H1, Math.max(s + 0.4, fH(b.end))); if (s >= SCH_H1) return;
       col.insertAdjacentHTML('beforeend', `<div class="gbusy sch-gb" style="top:${(s - SCH_H0) * SCH_PX}px;height:${(e - s) * SCH_PX - 2}px" title="Busy in Google Calendar">Google busy ${fmt(b.start)}–${fmt(b.end)}${p[0] === 'day' ? ' · ' + esc((tech(tid) || {}).name || '') : ''}</div>`);
@@ -8337,12 +8390,12 @@ ROUTES['schedule:after'] = () => {
   $$('[data-bsel]').forEach(cb => cb.addEventListener('click', e => { e.stopPropagation(); const id = cb.dataset.bsel; S.sel = cb.checked ? [...new Set([...S.sel, id])] : S.sel.filter(x => x !== id); render(); }));
   const ids = new Set(calConflicts().flatMap(c => c.jobs)); $$('.sch-job,[data-job]').forEach(el => { if (ids.has(el.dataset.job)) { el.classList.add('conflict'); el.title = 'Conflict · ' + el.title; } });
   const now = $('.sch-col.today .sch-now'), body = $('.sch-body'); if (now && body && !S.scrolled) { S.scrolled = true; }
-  schGcal();
+  if(S.view!=='agenda') schGcal();
 };
 Object.assign(INPUT, { schColor: el => { SCH().color = el.value; render(); } });
 Object.assign(ACT, {
   wk: el => { const n = +el.dataset.n, S = SCH(); if (S.view !== 'week') { S.day = n === 0 ? ymd(new Date()) : ymd(addDays(parseLocal(S.day), Math.sign(n))); state.week = weekStart(parseLocal(S.day)); } else state.week = n === 0 ? weekStart(new Date()) : addDays(state.week, n); if (n === 0) S.day = ymd(new Date()); render(); },
-  schView: el => { const S = SCH(); S.view = el.dataset.v; if (S.view !== 'week' && !sameDay(parseLocal(S.day), new Date()) && !(parseLocal(S.day) >= state.week && parseLocal(S.day) < addDays(state.week, 7))) S.day = ymd(sameDay(state.week, weekStart(new Date())) ? new Date() : state.week); if (S.view === 'week') state.week = weekStart(parseLocal(S.day)); render(); },
+  schView: el => { const S = SCH(); S.view = el.dataset.v; if(S.view==='agenda'){ S.bulk=false; S.sel=[]; } if (S.view !== 'week' && !(parseLocal(S.day) >= state.week && parseLocal(S.day) < addDays(state.week, 7))) S.day = ymd(sameDay(state.week, weekStart(new Date())) ? new Date() : state.week); if (S.view === 'week') state.week = weekStart(parseLocal(S.day)); render(); },
   schTray: () => { const S = SCH(); S.tray = !S.tray; render(); },
   schHide: el => { const S = SCH(); S.hide[el.dataset.id] = !S.hide[el.dataset.id]; render(); },
   schBulk: () => { const S = SCH(); S.bulk = !S.bulk; S.sel = []; render(); },
