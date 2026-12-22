@@ -5855,29 +5855,66 @@ const tdDue = due => { if (!due) return ''; const n = tdDays(due); return n < 0 
 const tdBtn = (label, attrs, primary) => `<button class="btn sm ${primary ? 'primary' : ''}" ${attrs}>${label}</button>`;
 const tdLink = (label, href, primary, ext) => `<a class="btn sm ${primary ? 'primary' : ''}" href="${href}"${ext ? ' target="_blank" rel="noopener"' : ''}>${label}</a>`;
 const techName = id => (tech(id) || {}).name || '';
+function salesFocus(e) {
+  const date=e.emails?.slice(-1)[0]?.at || e.sentAt;
+  const age=date && Number.isFinite(Date.parse(date)) ? Math.max(0,daysSince(date)) : null;
+  const left=e.validUntil ? tdDays(e.validUntil) : NaN;
+  const expired=left<0, expiring=left>=0 && left<=3;
+  const label=expired?'Expired · review pricing':left===0?'Expires today':left===1?'Expires tomorrow':expiring?'Expires in '+left+' days':age===null?'Verify send date':'Last sent '+age+'d ago';
+  return {label,expired,expiring,grp:left<=1 || age>=7?'urgent':expiring || age===null || age>=3?'today':'soon'};
+}
+function salesQueueContext() {
+  const sent=db.estimates.filter(e=>e.status==='sent' && !e.archived);
+  const leads=new Map(db.leads.map(l=>[l.id,l]));
+  const links=new Map(db.leads.filter(l=>l.estimateId).map(l=>[l.estimateId,l]));
+  const proposals=sent.map(e=>{
+    const lead=leads.get(e.proposal?.input?.leadId || e.leadId) || links.get(e.id);
+    const l=lead && lead.customerId===e.customerId ? lead : null;
+    return {e,l,ownerId:e.salesRepId || l?.owner || ''};
+  });
+  const busy=new Set(proposals.map(x=>x.l?.id).filter(Boolean));
+  for (const a of db.appts||[]) if (a.status==='booked' && Date.parse(a.start)>=Date.now()) busy.add(a.leadId);
+  return {proposals,busy};
+}
+function stalledDays(l,busy) {
+  if (busy.has(l.id) || l.archived || CLOSED.includes(l.stage) || leadNext(l)) return 0;
+  const ts=[l.createdAt,l.stageAt,leadLastContact(l)].map(x=>Date.parse(x)).filter(Number.isFinite);
+  const days=ts.length?daysSince(Math.max(...ts)):0;
+  return days>=7?days:0;
+}
 function todayItems() {
+  const {proposals,busy}=salesQueueContext();
   const out = [], today = ymd(new Date()), wk = ymd(addDays(new Date(), 7)), add = x => { if (x.grp) out.push(x); };
   const leadTaskIds = new Set();
   // ── Sales ──
-  db.leads.filter(l => !CLOSED.includes(l.stage)).forEach(l => {
+  db.leads.filter(l => !l.archived && !CLOSED.includes(l.stage)).forEach(l => {
     const c = cust(l.customerId), base = { area: 'sales', div: leadDiv(l), ownerId: l.owner || '', owner: leadOwnerName(l) || '', who: esc(c.name), href: '#/deal/' + l.id };
     const call = c.phone ? tdLink('✆ Call', 'tel:' + esc(c.phone)) : '';
     if ((l.stage === leadEntry(l) || ['new', 'warm'].includes(l.stage)) && !leadContacted(l)) {
       const h = Math.max(0, (Date.now() - new Date(l.createdAt || Date.now())) / 36e5);
-      return add({ ...base, key: 'lnew:' + l.id, kind: 'New lead', grp: 'urgent', sort: -h, what: `Not contacted yet · waiting ${h >= 48 ? Math.floor(h / 24) + ' days' : Math.floor(h) + ' h'}${l.source ? ' · ' + esc(srcEN(l.source)) : ''}`, due: '', acts: call + tdBtn('Log call', `data-act="tdLog" data-id="${l.id}"`, true) + tdLink('Open', base.href) });
+      return add({ ...base, key: 'lnew:' + l.id, kind: 'New lead', grp: 'urgent', sort: -h, what: `Not contacted yet · waiting ${h >= 48 ? Math.floor(h / 24) + ' days' : Math.floor(h) + ' h'}${l.source ? ' · ' + esc(srcEN(l.source)) : ''}`, due: '', acts: call + tdBtn('Log call / book visit', `data-act="tdLog" data-id="${l.id}"`, true) + tdLink('Open', base.href) });
     }
-    const n = leadNext(l); if (!n) return;
+    const n = leadNext(l);
+    if (!n) {
+      const idle=stalledDays(l,busy);
+      if (idle) add({...base,key:'idle:'+l.id,kind:'Stalled deal',grp:'today',due:'',what:`${idle} days without activity · no next step · ${money(l.value)}`,acts:call+tdBtn('Log call / book visit',`data-act="tdLog" data-id="${esc(l.id)}"`,true)+tdLink('Open',base.href)});
+      return;
+    }
     if (n.task) leadTaskIds.add(n.task.id);
     const g = tdGrp(n.due); if (!g) return;
-    add({ ...base, key: 'lnext:' + l.id, kind: 'Follow-up', grp: g, what: `${esc(n.text)} · ${esc(leadStageName(l))} · ${money(l.value)}`, due: n.due, acts: call + tdBtn('Log call', `data-act="tdLog" data-id="${l.id}" data-task="${esc(n.task?.id || '')}"`, true) + (n.task ? tdBtn('✓ Done', `data-act="tdTaskDone" data-id="${n.task.id}"`) : '') + tdLink('Open', base.href) });
+    add({ ...base, key: 'lnext:' + l.id, kind: 'Follow-up', grp: g, what: `${esc(n.text)} · ${esc(leadStageName(l))} · ${money(l.value)}`, due: n.due, acts: call + tdBtn('Log call / book visit', `data-act="tdLog" data-id="${l.id}" data-task="${esc(n.task?.id || '')}"`, true) + (n.task ? tdBtn('✓ Done', `data-act="tdTaskDone" data-id="${n.task.id}"`) : '') + tdLink('Open', base.href) });
   });
   (db.appts || []).filter(a => a.status === 'booked' && a.start && ymd(new Date(a.start)) >= today && ymd(new Date(a.start)) <= wk).forEach(a => {
     const c = cust(a.customerId), l = db.leads.find(x => x.id === a.leadId);
-    add({ key: 'appt:' + a.id, area: 'sales', kind: 'Visit', grp: sameDay(a.start, new Date()) ? 'today' : 'soon', div: l ? leadDiv(l) : '', ownerId: l ? l.owner || '' : '', owner: a.assignedTo || (l && leadOwnerName(l)) || '', who: esc(c.name), what: `${fDay(a.start)} ${fT(a.start)} · ${esc(a.title || 'Visit')}${c.city ? ' · ' + esc(c.city) : ''}`, due: ymd(new Date(a.start)), href: l ? '#/deal/' + l.id : '#/customer/' + c.id, acts: (c.address ? tdLink('🧭 Directions', mapsUrl(c), false, true) : '') + (c.phone ? tdLink('✆ Call', 'tel:' + esc(c.phone)) : '') + tdLink('Open', l ? '#/deal/' + l.id : '#/customer/' + c.id) });
+    add({ key: 'appt:' + a.id, area: 'sales', kind: 'Visit', grp: sameDay(a.start, new Date()) ? 'today' : 'soon', div: l ? leadDiv(l) : '', ownerId: a.techId || l?.owner || '', owner: techName(a.techId) || a.assignedTo || (l && leadOwnerName(l)) || '', who: esc(c.name), what: `${fDay(a.start)} ${fT(a.start)} · ${esc(a.title || 'Visit')}${c.city ? ' · ' + esc(c.city) : ''}`, due: ymd(new Date(a.start)), href: l ? '#/deal/' + l.id : '#/customer/' + c.id, acts: (c.address ? tdLink('🧭 Directions', mapsUrl(c), false, true) : '') + (c.phone ? tdLink('✆ Call', 'tel:' + esc(c.phone)) : '') + tdLink('Open', l ? '#/deal/' + l.id : '#/customer/' + c.id) });
   });
-  db.estimates.filter(e => e.status === 'sent').forEach(e => {
-    const c = cust(e.customerId), age = daysSince(e.sentAt || e.createdAt), l = db.leads.find(x => x.customerId === e.customerId && !CLOSED.includes(x.stage));
-    add({ key: 'est:' + e.id, area: 'sales', kind: 'Proposal', grp: age >= 7 ? 'urgent' : age >= 3 ? 'today' : 'soon', div: e.division, ownerId: l ? l.owner || '' : '', owner: l ? leadOwnerName(l) || '' : '', who: esc(c.name), what: `${esc(e.number)} sent ${age} day${age === 1 ? '' : 's'} ago · ${money(estMax(e))} · waiting for an answer`, due: '', href: '#/estimate/' + e.id, acts: (c.phone ? tdLink('✆ Call', 'tel:' + esc(c.phone)) : '') + (l ? tdBtn('Log call', `data-act="tdLog" data-id="${l.id}"`, true) : '') + tdLink('Open', '#/estimate/' + e.id) });
+  proposals.forEach(({e,l,ownerId})=>{
+    const c=cust(e.customerId), focus=salesFocus(e), href='#/estimate/'+encodeURIComponent(e.id);
+    const logCall=l && !CLOSED.includes(l.stage) && !l.archived && canManageVisit(l);
+    add({key:'est:'+e.id,area:'sales',kind:'Proposal',grp:focus.grp,div:e.division,ownerId,owner:techName(ownerId),who:esc(c.name),
+      what:`${esc(e.number)} · ${focus.label} · ${money(estMax(e))}`,due:'',href,expiring:focus.expiring,
+      acts:(!focus.expired && c.phone?tdLink('✆ Call','tel:'+esc(c.phone)):'')+
+        (!focus.expired && logCall?tdBtn('Log call / book visit',`data-act="tdLog" data-id="${esc(l.id)}"`,true):'')+tdLink(focus.expired?'Review pricing':'Open',href)});
   });
   // ── Operations ──
   db.jobs.filter(j => !['cancelled', 'completed'].includes(j.status) && !(j.ops && j.ops.closed)).forEach(j => {
@@ -5929,18 +5966,19 @@ function todayItems() {
     const covered = /^(task|blk|unbilled|permit|permitrej|lead|inv|disp|appt):/;
     alertsAll().filter(a => !a.acked && !covered.test(a.key)).forEach(a => add({ key: 'al:' + a.key, area: /^(po|exc):/.test(a.key) ? 'fin' : /^cal:/.test(a.key) ? 'ops' : 'task', kind: esc(a.kind), grp: a.sev === 'bad' ? 'urgent' : a.sev === 'warn' ? 'today' : 'soon', div: '', ownerId: '', owner: '', who: esc(a.title || ''), what: esc(a.text || ''), due: '', href: a.href || '#/alerts', acts: tdLink('Open', a.href || '#/alerts', true) + tdBtn('Dismiss', `data-act="alertAck" data-k="${esc(a.key)}" data-l="${a.level || 1}"`) }));
   } catch (e) { /* alerts are optional here */ }
-  return out;
+  return out.filter(x=>x.area!=='sales' || salesOwnerVisible(x.ownerId));
 }
+function salesOwnerVisible(id) { return !cloud.on || cloud.role!=='sales' || (!!cloud.techId && id===cloud.techId); }
 function todayFiltered(items) {
   const f = state.filters, areas = tdAreas(), focus = f.tdArea && areas.includes(f.tdArea) ? [f.tdArea] : areas, mine = f.tdOwner === 'me';
   const meName = (tech(cloud.techId) || {}).name || '';
-  return items.filter(x => focus.includes(x.area) && (!f.tdKind || x.key.startsWith(f.tdKind + ':')) && (state.div === 'all' || !x.div || x.div === state.div)
+  return items.filter(x => focus.includes(x.area) && (!f.tdKind || (f.tdKind==='expires' ? x.expiring : x.key.startsWith(f.tdKind + ':'))) && (state.div === 'all' || !x.div || x.div === state.div)
     && (!f.tdOwner || (mine ? (x.ownerId === cloud.techId || (meName && x.owner === meName)) : f.tdOwner === '__none' ? !x.owner : x.owner === f.tdOwner)));
 }
 const tdRow = x => `<div class="td-row g-${x.grp}" data-td="${esc(x.key)}"><div class="td-main"><div class="td-top"><span class="td-kind">${x.kind}</span>${x.div && DIV[x.div] ? `<span class="div-dot d-${x.div}" title="${DIV[x.div].name}"></span>` : ''}<a class="td-who" href="${x.href}">${x.who}</a></div><div class="td-what">${x.what}</div><div class="td-meta">${x.owner ? '👤 ' + esc(x.owner) : '<span class="muted">No owner</span>'}${x.due ? ' · ' + tdDue(x.due) : ''}</div></div><div class="td-acts">${x.acts}</div></div>`;
 function todayKpis(items) {
   const r = myRole(), k = (l, v, s, kind) => `<button class="card kpi td-kpi ${state.filters.tdKind === kind ? 'on' : ''}" data-act="tdKind" data-v="${kind}"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></button>`, cnt = p => items.filter(x => x.key.startsWith(p + ':'));
-  if (r === 'sales') return [k('New leads not contacted', cnt('lnew').length, 'call them first', 'lnew'), k('Visits', cnt('appt').length, 'today and this week', 'appt'), k('Proposals waiting', cnt('est').length, 'sent, no answer yet', 'est'), k('Follow-ups', cnt('lnext').length, `${cnt('lnext').filter(x => x.grp === 'urgent').length} overdue`, 'lnext'), `<a class="card kpi td-kpi" href="#/mycomm"><div class="l">Commissions owed to you</div><div class="v" id="homeComm">…</div><div class="s">See details →</div></a>`];
+  if (r === 'sales') return [k('New leads not contacted', cnt('lnew').length, 'call them first', 'lnew'), k('Visits', cnt('appt').length, 'today and this week', 'appt'), k('Proposals waiting', cnt('est').length, cnt('est').filter(x=>x.expiring).length+' expire in 3 days or less', 'est'), k('Follow-ups', cnt('lnext').length, `${cnt('lnext').filter(x => x.grp === 'urgent').length} overdue`, 'lnext'), `<a class="card kpi td-kpi" href="#/mycomm"><div class="l">Commissions owed to you</div><div class="v" id="homeComm">…</div><div class="s">See details →</div></a>`, k('Expiring in 0–3 days',cnt('est').filter(x=>x.expiring).length,'review today','expires'), k('Stalled deals',cnt('idle').length,'7+ days · no next step','idle')];
   if (['ops', 'office', 'purchasing'].includes(r)) return [k('To schedule', cnt('sched').length, 'ready, no date', 'sched'), k('Permits', cnt('ptodo').length + cnt('prej').length + cnt('plate').length, `${cnt('prej').length} need corrections`, 'p'), k('Blocked', cnt('blk').length, 'see who resolves it', 'blk'), k('Need a crew', cnt('crew').length, 'next 7 days', 'crew')];
   if (r === 'finance') return [k('Overdue invoices', money(sumBy(db.invoices.filter(i => invStatus(i) === 'overdue'), invBal)), `${cnt('inv').length} invoices`, 'inv'), k('Ready to invoice', cnt('unb').length, 'completed work', 'unb'), k('Expenses without project', cnt('bnp').length, 'assign them', 'bnp'), k('Tasks', cnt('task').length, 'due this week', 'task')];
   const ar = db.invoices.filter(i => !['void', 'draft'].includes(i.status) && invBal(i) > 0.009), act = db.jobs.filter(j => !['cancelled', 'completed'].includes(j.status) && !(j.ops && j.ops.closed));
@@ -7810,9 +7848,9 @@ function dailyPriorities() {
     add('command', 'Decision center', '13 weeks', 'Review cash forecast');
   } else if (role === 'sales') {
     title = 'Sales desk';
-    const leads = db.leads.filter(l => divOK(l) && !CLOSED.includes(l.stage));
+    const leads = db.leads.filter(l => divOK(l) && !l.archived && salesOwnerVisible(l.owner) && !CLOSED.includes(l.stage));
     add('pipeline', 'Open deals', leads.length, 'Review pipeline');
-    add('estimates', 'Awaiting response', db.estimates.filter(e => divOK(e) && e.status === 'sent').length, 'Review proposals');
+    add('estimates', 'Awaiting response', salesQueueContext().proposals.filter(({e,ownerId})=>divOK(e) && salesOwnerVisible(ownerId)).length, 'Review proposals');
     add('quote', 'Proposal builder', 'New quote', 'Configure services');
   } else {
     const jobs = db.jobs.filter(divOK);
@@ -7881,7 +7919,7 @@ function hmMobile() {
 ACT.chatOpenM = () => chatsToggle(true);
 { const _homeV3 = ROUTES.home; ROUTES.home = () => {
   if (['tech', 'sub'].includes(myRole())) return _homeV3();
-  let todo = ''; try { const html = todayView(), i = html.indexOf('<div class="card mb"><div class="td-bar">'); const g = html.indexOf('<div class="grid g4 mb">'), kp = canMoney() && g >= 0 && g < i ? `<div class="td-kpis" role="group" aria-label="Filter the to-do list">${html.slice(g + '<div class="grid g4 mb">'.length, i).replace(/<\/div>\s*$/, '')}</div>` : ''; todo = i > 0 ? `<h2 class="hm-h2">To do</h2>` + kp + html.slice(i) : ''; } catch (e) { todo = ''; }
+  let todo = ''; try { const html = todayView(), i = html.indexOf('<div class="card mb"><div class="td-bar">'); const g = html.indexOf('<div class="grid g4 mb">'), kp = (canMoney() || myRole()==='sales') && g >= 0 && g < i ? `<div class="td-kpis" role="group" aria-label="Filter the to-do list">${html.slice(g + '<div class="grid g4 mb">'.length, i).replace(/<\/div>\s*$/, '')}</div>` : ''; todo = i > 0 ? `<h2 class="hm-h2">To do</h2>` + kp + html.slice(i) : ''; } catch (e) { todo = ''; }
   let brief = ''; try { brief = briefCard(); } catch (e) { brief = ''; }
   const hm = homeMain(), k = hm.indexOf('<div class="grid g4 mb hm-cards">');
   if (k < 0) return hm + todo + (brief ? `<div class="mt">${brief}</div>` : '');
