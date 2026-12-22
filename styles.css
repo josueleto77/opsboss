@@ -1513,3 +1513,14 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .m-home .mh-agenda {display:flex;align-items:center;gap:12px;min-height:48px;border-bottom:1px solid #8796ac38;color:inherit;text-decoration:none}
 .mh-agenda time {min-width:76px;font-variant-numeric:tabular-nums;font-weight:600}
 .mh-agenda span {flex:1;overflow-wrap:anywhere}
+
+.qo-board {width:100vw;height:100dvh;max-width:none;max-height:none;box-sizing:border-box;border:0;background:#f2f6fa;color:#18334a;padding:clamp(16px,4vw,64px);overflow:auto}
+.qo-board::backdrop {background:#18334a}
+.qo-board header {display:flex;justify-content:space-between;align-items:center;margin-bottom:24px}
+.qo-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:16px}
+.qo-grid article {background:white;border:1px solid #dce5ef;border-radius:18px;padding:clamp(14px,2vw,32px);overflow-wrap:anywhere}
+.qo-grid small {color:#126658;font-weight:700;letter-spacing:.14em}
+.qo-grid strong {display:block;font-size:clamp(22px,3vw,38px);letter-spacing:-.04em;color:#126658;margin-top:24px}
+.qo-board p {color:#455d71;line-height:1.5;margin:12px 0}
+.qo-grid .qb-l {flex-wrap:wrap;margin-top:14px;color:#18334a;font-variant-numeric:tabular-nums}
+.qo-grid summary {cursor:pointer;border-top:1px solid #dce5ef;margin-top:20px;padding:16px 0;font-weight:600}
