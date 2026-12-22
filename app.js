@@ -825,11 +825,64 @@ ROUTES.customer = id => {
 
 /* ───────────── ESTIMADOS ───────────── */
 function createEstimate({ customerId, division, title, items }) {
-  const e = { id: uid(), number: nextNum('est'), customerId, division: division || 'solar', title: title || 'New estimate', status: 'draft', createdAt: iso(new Date()), validUntil: ymd(addDays(new Date(), 30)), options: [{ id: uid(), name: 'Good', items: items || [] }], selected: null, notes: '', deposit: division === 'roofing' ? 30 : division === 'solar' ? 10 : 0 };
+  const e = { id: uid(), salesRepId:cloud.on ? cloud.techId || '' : '', number: nextNum('est'), customerId, division: division || 'solar', title: title || 'New estimate', status: 'draft', createdAt: iso(new Date()), validUntil: ymd(addDays(new Date(), 30)), options: [{ id: uid(), name: 'Good', items: items || [] }], selected: null, notes: '', deposit: division === 'roofing' ? 30 : division === 'solar' ? 10 : 0 };
   db.estimates.unshift(e); log(`Estimate ${e.number} created for ${cust(customerId).name}`); return e;
 }
 function newEstimateModal(customerId) {
   form({ title: 'New estimate', fields: [{ k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: customerId }, { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: state.div !== 'all' ? state.div : 'solar' }, { k: 'title', label: 'Title', full: true, required: true, ph: 'e.g. 28-square roof replacement' }], saveLabel: 'Create', onSave(v) { const e = createEstimate(v); setTimeout(() => location.hash = '#/estimate/' + e.id); } });
+}
+function salesMonth(rows, month, team, today=ymd(new Date())) {
+  const reps=new Map(), pending=[];
+  let undated=0;
+  const links=new Map(db.leads.filter(l=>l.estimateId).map(l=>[l.estimateId,l]));
+  const leads=new Map(db.leads.map(l=>[l.id,l]));
+  const localDay=t=>!t?'':/^\d{4}-\d\d-\d\d$/.test(t)?t:Number.isFinite(Date.parse(t))?ymd(new Date(t)):'';
+  for (const e of rows) {
+    if (e.archived || !['approved','declined','sent'].includes(e.status)) continue;
+    const lead=leads.get(e.proposal?.input?.leadId || e.leadId) || links.get(e.id);
+    const id=e.salesRepId || (lead?.customerId===e.customerId && lead?.owner);
+    if (!team && (!cloud.techId || cloud.techId!==id)) continue;
+    const name=id ? tech(id)?.name || e.proposal?.by || 'Former rep' : e.proposal?.by ? e.proposal.by+' (author)' : 'Unassigned';
+    const key=id || 'legacy:'+name;
+    const sent=e.status==='sent', won=e.status==='approved';
+    const day=localDay(won ? e.approvedAt || e.signedAt : e.declinedAt);
+    if (!sent && !day) { undated++; continue; }
+    if (!sent && !day.startsWith(month+'-')) continue;
+    if (!reps.has(key)) reps.set(key,{name,won:0,lost:0,value:0,profit:0,commission:0,missingCost:0,missingComm:0,open:0});
+    const r=reps.get(key);
+    if (sent) {
+      r.open++;
+      pending.push({e,name,date:localDay(e.emails?.slice(-1)[0]?.at || e.sentAt),expired:!!e.validUntil && e.validUntil<today});
+    } else if (!won) r.lost++;
+    else {
+      const items=e.options[e.selected ?? 0]?.items || [];
+      const value=subtotal(items), info=e.proposal?.internal;
+      r.won++; r.value+=value;
+      if (Number.isFinite(info?.cost)) r.profit+=value-info.cost;
+      else r.missingCost++;
+      if (Number.isFinite(info?.comm)) r.commission+=info.comm;
+      else r.missingComm++;
+    }
+  }
+  return {undated, ranking:[...reps.values()].sort((a,b)=>b.value-a.value || b.won-a.won || a.name.localeCompare(b.name)),
+    pending:pending.sort((a,b)=>Number(b.expired)-Number(a.expired) || a.date.localeCompare(b.date))};
+}
+function salesPanel(rows) {
+  const team=canApprove();
+  if (!team && (!cloud.on || cloud.role!=='sales' || !cloud.techId)) return '';
+  const month=ymd(new Date()).slice(0,7), key=month+'/'+state.div;
+  const {ranking,pending,undated}=salesMonth(rows,month,team);
+  const total=sumBy(ranking,r=>r.value), goal=team && db.settings.salesTargets?.[key];
+  return `<details class="card mb no-print"><summary class="card-h" style="cursor:pointer"><b>▸ ${team?'Team':'My'} sales · ${month}</b><span>${money2(total)} approved · ${pending.length} awaiting decision</span></summary>
+    <div class="card-b">
+      ${team?`<div class="row mb">${goal>0?`<progress max="${num(goal)}" value="${Math.max(0,Math.min(goal,total))}"></progress> ${pct2(total/goal)} of ${money2(goal)}`:'No team target for this month and division'}
+      ${canAdmin()?'<button class="btn sm" data-act="salesTarget">Set monthly target</button>':''}</div>`:''}
+      <div class="table-wrap"><table><thead><tr><th>Sales rep</th><th>Won</th><th>Lost</th><th>Close rate</th><th>Approved sales</th>${team?'<th>Est. gross profit</th><th>Margin</th>':''}<th>Est. commission</th><th>Open now</th></tr></thead><tbody>
+      ${ranking.map((r,i)=>`<tr><td>${i+1}. ${esc(r.name)}</td><td>${r.won}</td><td>${r.lost}</td><td>${r.won+r.lost?pct2(r.won/(r.won+r.lost)):'—'}</td><td>${money2(r.value)}</td>${team?`<td>${r.missingCost?'—':money2(r.profit)}</td><td>${r.missingCost||!r.value?'—':pct2(r.profit/r.value)}</td>`:''}<td>${r.missingComm?'—':money2(r.commission)}</td><td>${r.open}</td></tr>`).join('')}</tbody></table></div>
+      <p class="small muted">Approved sales before tax, by decision date. Close rate uses wins and losses only. Missing cost or commission data appears as —. Solar costs use the pricing floor. ${undated} undated decisions excluded.</p>
+      <h3>Awaiting decision · all dates</h3>
+      ${pending.map(({e,name,date,expired})=>`<a class="list-item" href="#/estimate/${encodeURIComponent(e.id)}"><b>${esc(e.number)} · ${esc(cust(e.customerId).name)}</b> · ${esc(name)} · ${expired?'Expired · review pricing':date?'Last recorded send '+date:'Check send date'}</a>`).join('') || 'No pending proposals.'}
+    </div></details>`;
 }
 ROUTES.estimates = () => {
   const f = state.filters.est || 'all';
@@ -838,6 +891,7 @@ ROUTES.estimates = () => {
   const sum = s => all.filter(e => e.status === s).reduce((a, e) => a + (s === 'approved' ? estTotal(e) : estMax(e)), 0);
   return head('Estimates', 'Good / Better / Best proposals with financing', `<button class="btn primary" data-act="newEstimate">＋ Estimate</button>`) + `
   <div class="grid g4 mb">${kpi('Drafts', all.filter(e => e.status === 'draft').length, money(sum('draft')))}${kpi('Sent', all.filter(e => e.status === 'sent').length, money(sum('sent')) + ' pending')}${kpi('Approved', all.filter(e => e.status === 'approved').length, money(sum('approved')))}${kpi('Declined', all.filter(e => e.status === 'declined').length, money(sum('declined')))}</div>
+  ${salesPanel(all)}
   <div class="card"><div class="toolbar">${[['all', 'All'], ...Object.entries(EST_ST).map(([k, v]) => [k, v[0]])].map(([k, v]) => `<button class="btn sm ${f === k ? 'primary' : ''}" data-act="filt" data-f="est" data-v="${k}">${v}</button>`).join('')}</div>
   <div class="table-wrap"><table><thead><tr><th>#</th><th>Customer</th><th>Title</th><th>Division</th><th>Options</th><th>Date</th><th class="right">Amount</th><th>Status</th></tr></thead><tbody>
   ${list.map(e => `<tr class="click" data-go="#/estimate/${e.id}"><td class="b">${e.number}</td><td>${custLink(e.customerId)}</td><td>${esc(e.title)}</td><td>${divPill(e.division)}</td><td>${e.options.length}</td><td>${fDate(e.createdAt)}</td><td class="right b">${e.options.length > 1 && e.status !== 'approved' ? money(Math.min(...e.options.map(o => totalOf(o.items)))) + '–' : ''}${money(e.status === 'approved' ? estTotal(e) : estMax(e))}</td><td>${pill(EST_ST, e.status)}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No estimates</td></tr>'}
@@ -2206,6 +2260,16 @@ function openPalette() {
 /* ───────────── Acciones ───────────── */
 const byId = (arr, id) => db[arr].find(x => x.id === id);
 const ACT = {
+  salesTarget: () => {
+    if (!canAdmin()) return;
+    const key=ymd(new Date()).slice(0,7)+'/'+state.div;
+    form({title:'Approved sales target · '+key, fields:[{k:'amount',label:'Monthly target before tax ($) · 0 clears',type:'number',step:'0.01',required:true,value:db.settings.salesTargets?.[key] || 0}],
+      onSave(v) {
+        if (!canAdmin() || !Number.isFinite(Number(v.amount)) || Number(v.amount)<0) return false;
+        (db.settings.salesTargets ||= {})[key]=Number(v.amount);
+        save();
+      }});
+  },
   wk: el => { const n = +el.dataset.n; state.week = n === 0 ? weekStart(new Date()) : addDays(state.week, n); render(); },
   tab: el => { state.tabs[el.dataset.t] = el.dataset.v; render(); },
   filt: el => { state.filters[el.dataset.f] = el.dataset.v; render(); },
@@ -2235,7 +2299,7 @@ const ACT = {
     if (num(e.deposit)) { const dep = totalOf(items) * num(e.deposit) / 100; const inv = createInvoice({ customerId: e.customerId, jobId: null, division: e.division, items: [{ id: uid(), name: `Deposit ${e.deposit}% — ${e.number} ${e.title}`, qty: 1, price: Math.round(dep * 100) / 100 / (1 + num(db.settings.taxRate) / 100), cost: 0 }] }); inv.status = 'sent'; inv.kind = 'deposit'; inv.estimateId = e.id; e.depositInvoiceId = inv.id; msg += ` Deposit invoice ${inv.number}.`; }
     log(`Estimate ${e.number} approved (${e.options[k].name}) — ${money(totalOf(items))}`); emit('estimate.approved', 'estimate', e); emit('job.created', 'job', j); save(); toast(msg); location.hash = '#/job/' + j.id;
   },
-  declineEst: el => { const e = byId('estimates', el.dataset.id); e.status = 'declined'; log(`Estimate ${e.number} declined`); emit('estimate.declined', 'estimate', e); save(); render(); },
+  declineEst: el => { const e = byId('estimates', el.dataset.id); e.status = 'declined'; e.declinedAt=iso(new Date()); log(`Estimate ${e.number} declined`); emit('estimate.declined', 'estimate', e); save(); render(); },
   reopenEst: el => { byId('estimates', el.dataset.id).status = 'draft'; save(); render(); },
   delEst: el => confirmDlg('Delete this estimate?', () => { db.estimates = db.estimates.filter(x => x.id !== el.dataset.id); location.hash = '#/estimates'; }),
   previewEst: el => previewEstimate(byId('estimates', el.dataset.id)),
@@ -6784,6 +6848,7 @@ function qbSave(go) {
   delete e.marginReq;
   e.notes = q.notes || '';
   const author = (cloud.on && (db.techs.find(t => t.id === cloud.techId) || {}).name) || '';
+  if (!e.proposal || !e.salesRepId) e.salesRepId=db.leads.find(l=>l.id===q.leadId && l.customerId===q.customerId)?.owner || e.salesRepId || '';
   e.proposal = { v: 1, input: JSON.parse(JSON.stringify({ ...q, id: undefined, tab: 'build' })), pub, internal: { review:{extra:c.extra,sub:c.sub,rows:c.sv.map(({div,price,cost})=>({div,price,cost}))}, alternatives: qbArchive(q), comm: Math.round(c.comm * 100) / 100, cost: Math.round(c.cost * 100) / 100, rebate: c.rebate, services: c.sv.map(s => ({ div: s.div, price: s.price, comm: s.comm })) }, by: author || me(), at: iso(new Date()) };
   if (q.leadId) { const l = db.leads.find(x => x.id === q.leadId); if (l) { l.estimateId = e.id; l.value = c.total; if (!CLOSED.includes(l.stage)) { l.stage = 'proposal'; l.stageAt = iso(new Date()); } } }
   log(`Proposal ${e.number} saved for ${cust(e.customerId).name} — ${money(c.total)}`); save(); toast(`Proposal ${e.number} saved`);
