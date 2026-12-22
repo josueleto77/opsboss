@@ -6571,6 +6571,31 @@ function qbHvacCard(q, c) {
 }
 // A comparison is private, ephemeral and scoped to the current draft and customer.
 const qbComparisons = new WeakMap();
+function qbOption(q,c) {
+  const services = qbPub(q,c).services.map(({title,headline,lines,specs}) =>
+    ({title,headline,lines:lines.map(([name])=>name),specs}));
+  return { services, total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit };
+}
+function qbChoices(q,c) {
+  const base = qbComparisons.get(q);
+  const options = base?.customer === q.customerId ? [...base.options] : [];
+  const current = qbOption(q,c);
+  if (!options.some(o => JSON.stringify(o) === JSON.stringify(current))) options.push(current);
+  return options;
+}
+function qbBoard(options) {
+  const row = (name,value) => `<div class="qb-l"><span>${name}</span><b>${money2(value)}</b></div>`;
+  return `<header><h2>Compare your options</h2><form method="dialog"><button class="btn">Close</button></form></header>
+    <div class="qo-grid">${options.map((o,i)=>`<article>
+      <small>OPTION ${'ABC'[i]}</small>
+      ${o.services.map(s=>`<h3>${esc(s.title)}</h3><p>${esc(s.headline)}</p>`).join('')}
+      <strong>${money2(o.net)}</strong> Estimated net
+      ${o.discount ? row('Discount included',o.discount) : ''}
+      ${row('Contract total',o.total)}${row('Estimated rebates',o.rebate)}
+      ${o.deposit ? row('Deposit toward total',o.deposit) : ''}
+      <details><summary>Equipment & scope</summary>${o.services.map(s=>`<h4>${esc(s.title)}</h4>${s.specs.map(pair=>`<p>${esc(pair.join(' · '))}</p>`).join('')}${s.lines.map(name=>`<p>${esc(name)}</p>`).join('')}`).join('')}</details>
+    </article>`).join('')}</div><p>Draft estimates. Rebates depend on eligibility. Estimated net is the contract total less estimated rebates.</p>`;
+}
 function qbCompare(q, c) {
   const base = qbComparisons.get(q);
   if (!base || base.customer !== q.customerId) return '<button class="linkbtn" data-act="qbPin">Compare with another configuration</button>';
@@ -6578,6 +6603,9 @@ function qbCompare(q, c) {
   return `<div class="qb-compare"><strong>Original configuration</strong><div>${esc(base.label)}</div>
     <div class="qb-l">Original net <b>${money2(base.net)}</b></div>
     <div class="qb-l">Change in net <b>${delta > 0 ? '+' : ''}${money2(delta)}</b></div>
+    <p>Temporary options · Only the current draft will be saved.</p>
+    ${base.options?.length === 1 ? '<button class="btn" data-act="qbPin">Keep B and edit C</button>' : ''}
+    <button class="btn primary" data-act="qbShowOptions">Present options</button>
     <button class="linkbtn" data-act="qbClear">End comparison</button></div>`;
 }
 function qbReview(q, c) {
@@ -6736,10 +6764,25 @@ Object.assign(ACT, {
   qbPin: () => {
     const c = qbCalc(QB), issues = qbReview(QB, c);
     if (issues.length) return toast(issues[0]);
-    qbComparisons.set(QB, { customer: QB.customerId, net: c.net,
-      label: c.sv.map(s => DIV[s.div].name + ' · ' + qbHeadTxt(s)).join(' / ') });
+    const base = qbComparisons.get(QB), options = qbChoices(QB,c);
+    if (base?.customer === QB.customerId && options.length <= base.options.length) return toast('Change the draft before keeping another option.');
+    if (options.length > 2) return;
+    qbComparisons.set(QB, { customer: QB.customerId, net: options[0].net, options,
+      label: options[0].services.map(s=>s.title+' · '+s.headline).join(' / ') });
     render();
-    toast('Change equipment or pricing to compare. This comparison lasts until you leave the draft.');
+    toast('Option kept temporarily. Edit the draft to compare.');
+  },
+  qbShowOptions: () => {
+    const c = qbCalc(QB), issues = qbReview(QB,c);
+    if (issues.length) return toast(issues[0]);
+    const options = qbChoices(QB,c);
+    if (options.length < 2) return toast('Change equipment or pricing to compare.');
+    const dialog = document.createElement('dialog');
+    dialog.className = 'qo-board';
+    dialog.innerHTML = qbBoard(options);
+    dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+    document.body.appendChild(dialog);
+    dialog.showModal();
   },
   qbClear: () => { qbComparisons.delete(QB); render(); },
   qbDuplicate: el => {
