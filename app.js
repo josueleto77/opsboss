@@ -6501,7 +6501,8 @@ function qbPub(q, c) {
   const apr = num(db.settings.apr), term = num(db.settings.term), net = c.net;
   pub.payments.push({ title: 'Pay in full', big: money2(c.total), sub: c.deposit ? `${money(c.deposit)} deposit to start, balance at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` : `Due at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` });
   if (q.svc.hvac && c.sv.find(s => s.div === 'hvac')?.price) { const h = c.sv.find(s => s.div === 'hvac'); const amt = Math.max(0, Math.min(h.price - num(h.rebate), net, P.hvac.heatMax)); if (amt && num(P.hvac.heatTerm) > 0) pub.payments.push({ title: 'Mass Save HEAT Loan · 0% APR', big: `${money(amt / P.hvac.heatTerm)}/mo`, sub: `0% interest for ${P.hvac.heatTerm / 12} years on the heat pump portion (up to ${money(P.hvac.heatMax)}), subject to approval.`, rec: true }); }
-  if (apr && term && c.total) { const mo = monthly(c.total, apr, term); pub.payments.push({ title: `Finance · ${term / 12} years`, big: `${money(mo)}/mo`, sub: `Estimated at ${apr}% APR for ${term} months, subject to credit approval.`, rec: !q.svc.hvac }); pub.payFrom = { amount: mo, label: 'financing' }; }
+  const loan = qbFinance(c.total);
+  if (loan) { const mo = loan.amount; pub.payments.push({ title: `Finance · ${term / 12} years`, big: `${money2(mo)}/mo`, sub: `Estimated on the full contract at ${apr}% APR for ${term} months, subject to credit approval.`, rec: !q.svc.hvac }); pub.payFrom = { amount: mo, label: 'financing' }; }
   if (q.svc.solar && !q.svc.hvac && c.sv[0]) { const s = c.sv.find(x => x.div === 'solar'); if (s && s.y1) pub.payments.push({ title: 'Value of your solar power', big: `${money(s.y1 / 12)}/mo`, sub: 'Estimated electricity your system makes each month, at today’s utility rates.' }); }
   pub.steps = [['Sign your proposal', 'Approve online in a minute — your price is locked in.'], ...c.sv.map(s => PR_STEPS[s.div]), ['Permits', 'We handle the paperwork and approvals.'], ['Installation', 'Our crews install, clean up and walk you through it.'], ...(q.svc.solar ? [['Turn on & save', 'After utility approval your system goes live.']] : [])];
   pub.why = [['Licensed & insured', 'Massachusetts-licensed for solar, roofing and HVAC.'], ['One team, start to finish', 'Design, permits, installation and support in-house.'], ['Local service', 'A Massachusetts team you can call after the install.']];
@@ -6517,7 +6518,7 @@ function qbPub(q, c) {
 const qbNew = () => { const P = PR(); return { id: null, customerId: '', leadId: '', svc: { solar: true, roofing: false, hvac: false }, solar: { panels: 20, panelW: P.solar.panelW, panelModel: P.solar.panelModel, ppw: P.solar.ppw, batteries: 0, batteryPrice: P.solar.batteryPrice, usage: '', adders: {} }, roofing: { sq: '', waste: P.roofing.waste, mat: 0, pps: '', adders: {} }, hvac: { brand: 'Mitsubishi', tier: 'auto', scope: 'whole', hyper: true, rows: [{ room: 'Living room', type: 'w', btu: 12000 }, { room: 'Primary bedroom', type: 'w', btu: 9000 }], od: [], pumps: 0, adders: {} }, discount: 0, notes: '', tab: 'build' }; };
 let QB = null;
 function qbLoad(id, params) {
-  if (id) { const e = db.estimates.find(x => x.id === id); if (e && e.proposal && e.proposal.input && (!QB || QB.id !== id)) QB = { ...qbNew(), ...JSON.parse(JSON.stringify(e.proposal.input)), id }; else if (e && (!QB || QB.id !== id)) { QB = qbNew(); QB.id = id; QB.customerId = e.customerId; QB.svc = { solar: e.division === 'solar', roofing: e.division === 'roofing', hvac: e.division === 'hvac' }; } }
+  if (id) { const e = db.estimates.find(x => x.id === id); if (e && e.proposal && e.proposal.input && (!QB || QB.id !== id)) { QB = { ...qbNew(), ...JSON.parse(JSON.stringify(e.proposal.input)), id }; qbRestore(QB,e.proposal.internal?.alternatives); } else if (e && (!QB || QB.id !== id)) { QB = qbNew(); QB.id = id; QB.customerId = e.customerId; QB.svc = { solar: e.division === 'solar', roofing: e.division === 'roofing', hvac: e.division === 'hvac' }; } }
   if (!id && QB && QB.id) QB = null;
   if (!QB) QB = qbNew();
   if (params) { const lead = params.get('lead') && db.leads.find(l => l.id === params.get('lead')); if (lead && QB.leadId !== lead.id) { QB = qbNew(); QB.leadId = lead.id; QB.customerId = lead.customerId; if (lead.division && QB.svc[lead.division] != null) QB.svc = { solar: false, roofing: false, hvac: false, [lead.division]: true }; } const cid = params.get('customer'); if (cid && !QB.id && QB.customerId !== cid) { QB = qbNew(); QB.customerId = cid; } }
@@ -6571,16 +6572,55 @@ function qbHvacCard(q, c) {
 }
 // A comparison is private, ephemeral and scoped to the current draft and customer.
 const qbComparisons = new WeakMap();
+const qbInputs = new WeakMap();
+function qbFinance(total) {
+  const {apr,term} = db.settings, rate = Number(apr), months = Number(term);
+  if (apr == null || !String(apr).trim() || !Number.isFinite(rate) || rate < 0 || !Number.isInteger(months) || months <= 0 || !(total > 0)) return null;
+  const amount = monthly(total,rate,months);
+  return Number.isFinite(amount) ? {amount,rate,months} : null;
+}
+function qbKeep(q,options,slot=options.length) {
+  qbComparisons.set(q,{customer:q.customerId, options, slot, net:options[0].net,
+    label:options[0].services.map(s=>s.title+' · '+s.headline).join(' / ')});
+}
+function qbArchive(q) {
+  const base=qbComparisons.get(q);
+  if (!base || base.customer !== q.customerId) return;
+  return {slot:base.slot, drafts:base.options.map(o=>qbInputs.get(o))};
+}
+function qbRestore(q,archive) {
+  if (!archive?.drafts?.length) return;
+  const options=[];
+  for (const draft of archive.drafts.slice(0,2)) {
+    if (!draft || draft.customerId !== q.customerId) continue;
+    const input=JSON.parse(JSON.stringify(draft));
+    const calc=qbCalc(input);
+    if (!qbReview(input,calc).length) options.push(qbOption(input,calc));
+  }
+  if (options.length) qbKeep(q,options,archive.slot);
+}
+function qbSelect(q,options,index) {
+  const input=qbInputs.get(options[index]);
+  if (!input || input.customerId !== q.customerId) return false;
+  const next={...JSON.parse(JSON.stringify(input)), id:q.id, leadId:q.leadId, notes:q.notes, tab:q.tab};
+  const calc=qbCalc(next);
+  if (qbReview(next,calc).length || JSON.stringify(qbOption(next,calc)) !== JSON.stringify(options[index])) return false;
+  Object.assign(q,next);
+  qbKeep(q,options.filter((_,i)=>i!==index),index);
+  return true;
+}
 function qbOption(q,c) {
   const services = qbPub(q,c).services.map(({title,headline,lines,specs}) =>
     ({title,headline,lines:lines.map(([name])=>name),specs}));
-  return { services, total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit };
+  const option={ services, total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit, finance:qbFinance(c.total) };
+  qbInputs.set(option,JSON.parse(JSON.stringify(q)));
+  return option;
 }
 function qbChoices(q,c) {
   const base = qbComparisons.get(q);
   const options = base?.customer === q.customerId ? [...base.options] : [];
   const current = qbOption(q,c);
-  if (!options.some(o => JSON.stringify(o) === JSON.stringify(current))) options.push(current);
+  if (!options.some(o => JSON.stringify(o) === JSON.stringify(current))) options.splice(base?.customer === q.customerId ? base.slot ?? options.length : options.length,0,current);
   return options;
 }
 function qbBoard(options) {
@@ -6593,17 +6633,19 @@ function qbBoard(options) {
       ${o.discount ? row('Discount included',o.discount) : ''}
       ${row('Contract total',o.total)}${row('Estimated rebates',o.rebate)}
       ${o.deposit ? row('Deposit toward total',o.deposit) : ''}
+      ${o.finance ? `<p><b>${money2(o.finance.amount)}/mo</b> estimated on full contract · ${o.finance.rate}% APR · ${o.finance.months} months · subject to approval</p>` : ''}
+      <button type="button" class="btn primary" data-prefer="${i}">Choose ${'ABC'[i]} for review</button>
       <details><summary>Equipment & scope</summary>${o.services.map(s=>`<h4>${esc(s.title)}</h4>${s.specs.map(pair=>`<p>${esc(pair.join(' · '))}</p>`).join('')}${s.lines.map(name=>`<p>${esc(name)}</p>`).join('')}`).join('')}</details>
-    </article>`).join('')}</div><p>Draft estimates. Rebates depend on eligibility. Estimated net is the contract total less estimated rebates.</p>`;
+    </article>`).join('')}</div><p>Choosing an option updates the draft only. No signature or order is placed. Rebates depend on eligibility. Estimated net is the contract total less estimated rebates.</p>`;
 }
 function qbCompare(q, c) {
   const base = qbComparisons.get(q);
   if (!base || base.customer !== q.customerId) return '<button class="linkbtn" data-act="qbPin">Compare with another configuration</button>';
   const delta = Math.round((c.net - base.net) * 100) / 100;
-  return `<div class="qb-compare"><strong>Original configuration</strong><div>${esc(base.label)}</div>
+  return `<div class="qb-compare"><strong>Comparison baseline</strong><div>${esc(base.label)}</div>
     <div class="qb-l">Original net <b>${money2(base.net)}</b></div>
     <div class="qb-l">Change in net <b>${delta > 0 ? '+' : ''}${money2(delta)}</b></div>
-    <p>Temporary options · Only the current draft will be saved.</p>
+    <p>Alternatives stay in the editor when saved. Only the active draft goes to the customer. Prices refresh on reopening.</p>
     ${base.options?.length === 1 ? '<button class="btn" data-act="qbPin">Keep B and edit C</button>' : ''}
     <button class="btn primary" data-act="qbShowOptions">Present options</button>
     <button class="linkbtn" data-act="qbClear">End comparison</button></div>`;
@@ -6655,6 +6697,7 @@ function qbCommit() {
   if (qbReview(draft, qbCalc(draft)).length) return toast('Review the highlighted fields first.');
   confirmDlg('Create a separate proposal using the current builder values? Original line items and options stay in the original estimate.', () => {
     QB = { ...draft, id: null, leadId: '' };
+    qbRestore(QB,qbArchive(draft));
     if (!qbSave('#/proposal/{id}')) QB = draft;
   });
 }
@@ -6726,7 +6769,7 @@ function qbSave(go) {
   e.deposit = c.total ? Math.round(c.deposit / c.total * 1e8) / 1e6 : 0; // % exacto para que el depósito salga en dólares redondos
   e.notes = q.notes || '';
   const author = (cloud.on && (db.techs.find(t => t.id === cloud.techId) || {}).name) || '';
-  e.proposal = { v: 1, input: JSON.parse(JSON.stringify({ ...q, id: undefined, tab: 'build' })), pub, internal: { comm: Math.round(c.comm * 100) / 100, cost: Math.round(c.cost * 100) / 100, rebate: c.rebate, services: c.sv.map(s => ({ div: s.div, price: s.price, comm: s.comm })) }, by: author || me(), at: iso(new Date()) };
+  e.proposal = { v: 1, input: JSON.parse(JSON.stringify({ ...q, id: undefined, tab: 'build' })), pub, internal: { alternatives: qbArchive(q), comm: Math.round(c.comm * 100) / 100, cost: Math.round(c.cost * 100) / 100, rebate: c.rebate, services: c.sv.map(s => ({ div: s.div, price: s.price, comm: s.comm })) }, by: author || me(), at: iso(new Date()) };
   if (q.leadId) { const l = db.leads.find(x => x.id === q.leadId); if (l) { l.estimateId = e.id; l.value = c.total; if (!CLOSED.includes(l.stage)) { l.stage = 'proposal'; l.stageAt = iso(new Date()); } } }
   log(`Proposal ${e.number} saved for ${cust(e.customerId).name} — ${money(c.total)}`); save(); toast(`Proposal ${e.number} saved`);
   if (go) location.hash = go.replace('{id}', e.id);
@@ -6770,7 +6813,7 @@ Object.assign(ACT, {
     qbComparisons.set(QB, { customer: QB.customerId, net: options[0].net, options,
       label: options[0].services.map(s=>s.title+' · '+s.headline).join(' / ') });
     render();
-    toast('Option kept temporarily. Edit the draft to compare.');
+    toast('Option kept in the draft. Edit the draft to compare.');
   },
   qbShowOptions: () => {
     const c = qbCalc(QB), issues = qbReview(QB,c);
@@ -6780,6 +6823,13 @@ Object.assign(ACT, {
     const dialog = document.createElement('dialog');
     dialog.className = 'qo-board';
     dialog.innerHTML = qbBoard(options);
+    const draft=QB;
+    dialog.querySelectorAll('[data-prefer]').forEach(button=>button.onclick=()=>{
+      const success = draft===QB && qbSelect(draft,options,Number(button.dataset.prefer));
+      dialog.close();
+      if (success) render();
+      toast(success ? 'Draft updated. Review and save to keep this selection.' : 'Pricing or customer changed. Review the options again.');
+    });
     dialog.addEventListener('close',()=>dialog.remove(),{once:true});
     document.body.appendChild(dialog);
     dialog.showModal();
