@@ -219,6 +219,9 @@ assert.equal(qbCalc(heat).rebate,6750);
 heat.hvac.scope='enhanced';
 const later=qbCalc(heat);
 assert.equal(later.rebate,16000);
+const delayedView=proposalHTML(qbPub(heat,later),{});
+assert.match(delayedView,/estimated rebate paid separately if approved/);
+assert.doesNotMatch(delayedView,/No second deduction/);
 const single=qbOption(heat,later);
 assert.match(qbBoard([single]),/Your proposal/);
 assert.match(qbBoard([single]),/data-mode/);
@@ -238,6 +241,19 @@ assert.equal(qbFinance(nowCredit).principal,qbFinance(later).principal);
 assert.equal(qbFinance(nowCredit).rate,0);
 assert.equal(qbFinance({...nowCredit,eligible:80000,net:80000,total:80000}).principal,25000);
 assert.match(proposalHTML(qbPub(heat,nowCredit),{}),/Enhanced · applied once/);
+{
+ const view=proposalHTML(qbPub(heat,nowCredit),{});
+ assert.match(view,/No second deduction/);
+ assert.match(view,/How your heat pump works/);
+ assert.doesNotMatch(view,/estimated rebate paid separately if approved/);
+ for(const div of ['roofing','solar']){
+   const demo=qbNew(); demo.svc={[div]:true};
+   const pub=qbPub(demo,qbCalc(demo));
+   const deck=proposalHTML(pub,{});
+   assert.match(deck,div==='solar'?/Through year 25/:/The layers of your roof/);
+   assert.doesNotMatch(deck,/How the project is funded/);
+ }
+}
 assert.match(qbBoard([qbOption(heat,nowCredit)]),/HEAT Loan · 0% APR/);
 {
   const demo=JSON.parse(JSON.stringify(heat));

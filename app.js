@@ -6998,7 +6998,8 @@ function qbPub(q, c) {
       specs: [['System size', `${kw(s.W)} kW DC`], ['Solar panels', `${num(q.solar.panels)} panels`], ['Inverters', P.solar.inverter.replace(' microinverters', '')], ...(num(q.solar.batteries) ? [['Battery backup', `${num(q.solar.batteries)} × ${P.solar.battery}`]] : []), ['Est. production', `${Math.round(s.prod).toLocaleString('en-US')} kWh/yr`], ...(s.offset ? [['Covers your usage', `${Math.round(s.offset * 100)}%`]] : [])],
       included: [...coSwap(PR_INC).solar, ...((q.solar.adders || {}).smart ? ['SMART 3.0 incentive enrollment'] : []), ...((q.solar.adders || {}).align ? ['Align Solar Protection Plan'] : [])], warranty: P.solar.warranty,
       lines: [[`Solar system (${kw(s.W)} kW)`, s.base], ...s.adders.map(a => [a.name, a.amt])],
-      savings: [['Est. first-year savings', money(s.y1)], ['Est. 25-year savings', money(s.y25)], ...(s.y1 ? [['Est. payback', `${(Math.max(0, s.price) / s.y1).toFixed(1)} years`]] : [])] });
+      solarValue: {first:s.y1, rate:P.solar.rate, escalation:P.solar.escalation},
+      savings: [['Year 1 energy value', money(s.y1)], ['25-year energy value', money(s.y25)], ...(s.y1 ? [['Est. payback', `${(Math.max(0, s.price) / s.y1).toFixed(1)} years`]] : [])] });
     if (s.div === 'roofing') pub.services.push({ div: 'roofing', short: 'Roof', title: 'Full roof replacement', headline: s.mat[0], price: s.price,
       specs: [['Roof area', `${s.sq} squares`], ['Material ordered', `${s.adj} squares`], ['Shingles', s.mat[0].replace(/ shingles$/, '')], ['Scope', 'Full tear-off & replace']],
       included: coSwap(PR_INC).roofing, warranty: P.roofing.warranty, lines: [['Roof replacement', s.base], ...s.adders.map(a => [a.name, a.amt])] });
@@ -7010,6 +7011,7 @@ function qbPub(q, c) {
   if (pub.services.length) for (const x of c.extras) pub.services[0].lines.push([x.name, x.price]);
   const loan = qbFinance(c);
   pub.payments.push({title:'Pay in full',big:money2(c.total),sub:(c.deposit ? money2(c.deposit)+' deposit, balance at completion.' : 'Due at completion.') + (c.credit ? ' Rebate already applied.' : c.rebate ? ' Rebate paid separately if approved.' : '')});
+  if (loan) pub.heatLoan = { principal:loan.principal, outside:loan.outside, months:loan.months, amount:loan.amount };
   if (loan) pub.payments.push({ title:'Mass Save HEAT Loan · 0% APR', big:money2(loan.amount)+'/mo', sub:heatTerms(loan), rec:true });
 
 
@@ -7891,6 +7893,8 @@ function propV2(q, c, pub) {
   { const d0 = pub.services[0] && pub.services[0].div, k = d0 === 'solar' ? 'photoSolar' : d0 === 'hvac' ? 'photoHvac' : '';
     if (k && phAbs(C[k])) { pub.co.photo = phAbs(C[k]); pub.co.photoCap = fillCo(C[k + 'Cap'] || '', coName); } }
   for (const s of pub.services) {
+    const completed = C['completed_' + s.div];
+    if (completed) s.completed = phAbs(completed);
     if (s.product && !s.product.logo) s.product.logo = brandLogo([s.product.brand,s.product.name].join(' '));
   }
   pub.equipment = (pub.equipment || []).filter(x => x.div !== 'roofing').map(x => {
@@ -7920,6 +7924,7 @@ qbPricing = () => { const T = brandTheme(), C = coProfile(), L = libAll();
     ${pf('theme.name', 'Brand name (wordmark)', T.name)}${pf('theme.accent', 'Accent color', T.accent, 'color')}${pf('theme.dark', 'Dark color', T.dark, 'color')}${pf('theme.highlight', 'Highlight color', T.highlight, 'color')}${imgField('theme.logo', 'Logo (PNG with transparent background)', T.logo)}</div></div></div>
   <div class="card mb"><div class="card-h"><h3>Company profile (“Why us” page)</h3></div><div class="card-b"><p class="small muted" style="margin-top:0">Use {company} for your company name. Stats: one per line as <code>LABEL | value | detail</code>. Reviews: <code>quote | name | town | tag</code>.</p><div class="qb-grid">
     ${pf('profile.headline', 'Headline', C.headline)}${pf('profile.place', 'Location line', C.place)}${pf('profile.intro', 'Intro paragraph', C.intro, 'area')}${pf('profile.stats', 'Stats (up to 4)', C.stats, 'area')}${pf('profile.creds', 'Credentials', C.creds, 'text', true)}${pf('profile.lic', 'Licenses line', C.lic, 'text', true)}${imgField('profile.photo', 'Job photo — roofing', C.photo)}${pf('profile.photoCap', 'Photo caption — roofing', C.photoCap, 'text', true)}${imgField('profile.photoSolar', 'Job photo — solar', C.photoSolar)}${pf('profile.photoSolarCap', 'Photo caption — solar', C.photoSolarCap, 'text', true)}${imgField('profile.photoHvac', 'Job photo — HVAC', C.photoHvac)}${pf('profile.photoHvacCap', 'Photo caption — HVAC', C.photoHvacCap, 'text', true)}${pf('profile.reviews', 'Reviews', C.reviews, 'area')}
+    ${['hvac','solar','roofing'].map(d=>imgField('profile.completed_'+d, 'Completed project — '+d+' (approved customer photo)', C['completed_'+d])).join('')}
     ${pf('profile.workRoofing', 'Workmanship warranty — roofing (years)', C.workRoofing)}${pf('profile.workSolar', 'Workmanship warranty — solar (years)', C.workSolar)}${pf('profile.workHvac', 'Workmanship warranty — HVAC (years)', C.workHvac)}</div></div></div>
   <div class="card mb"><div class="card-h"><h3>Product library</h3></div><div class="card-b"><p class="small muted" style="margin-top:0">Real product photos and brand logos for the materials you sell. A product is used when its “match” text appears in the roofing material, panel/inverter model or HVAC brand. Upload official photos from each manufacturer’s dealer marketing kit.</p>
     ${L.map((x, i) => { const base = x.custom ? `lib._custom.${i - LIB_DEF.length}` : `lib.${x.key}`; return `<details class="mt"><summary class="b">${esc([x.brand, x.name].filter(Boolean).join(' ') || x.match)} <span class="small muted">· ${esc(DIV[x.div] ? DIV[x.div].name : 'Any')} · matches “${esc(x.match)}”</span></summary><div class="qb-grid mt">

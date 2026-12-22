@@ -389,6 +389,20 @@
     css(); p = p || {}; o = o || {};
     if (!document.getElementById('nxd-font')) { const l = document.createElement('link'); l.id = 'nxd-font'; l.rel = 'stylesheet'; l.href = 'https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&family=Source+Sans+3:wght@400;600;700&display=swap'; document.head.appendChild(l); }
     if (!document.getElementById('nxd-css')) { const s = document.createElement('style'); s.id = 'nxd-css'; s.textContent = CSS3 + `
+.nxd-scene{background:linear-gradient(155deg,#eff7ff,#f7fafb);border-radius:22px;margin:16px 0;overflow:hidden}
+.nxd-scene svg{display:block;width:100%;max-height:245px;color:var(--dk)}
+.nxd-guide{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px}
+.nxd-guide>div{padding:12px 0;border-top:3px solid var(--ac);font-size:14px;line-height:1.45}
+.nxd-guide b{display:block;font-size:16px;margin-bottom:6px;color:var(--dk)}
+.nxd-example button[data-photo] img{height:220px;object-fit:cover}
+.nxd-split{display:flex;overflow:hidden;height:16px;border-radius:20px;margin:18px 0 10px;background:#edf1f5}
+.nxd-split i{background:var(--dk)}.nxd-split i:nth-child(2){background:var(--ac)}.nxd-split i:nth-child(3){background:#91a8ba}
+.nxd-funding{background:#f4f7fa;padding:22px;border-radius:18px;margin:16px 0}
+.nxd-funding strong{display:block;font-size:32px;color:var(--dk)}
+.nxd-key{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px}
+.nxd-key b{display:block;font-size:18px}
+@media screen and (max-width:560px){.nxd-guide{grid-template-columns:1fr;gap:0}.nxd-guide>div{padding:9px 0}.nxd-key{display:grid}}
+@media print{.nxd-scene svg{height:190px}.nxd-example button[data-photo] img{height:160px}.nxd-split,.nxd-scene{print-color-adjust:exact}}
 .nxd-brands{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin:16px 0 0;padding:12px 0;border-block:1px solid #e6ebef}
 .nxd-brands img,.nxd-model header img{width:auto;height:32px;max-width:108px;object-fit:contain}
 .nxd-model{display:grid;grid-template-columns:42% 1fr;gap:22px;align-items:center;border:1px solid #dfe6eb;padding:16px;margin:12px 0;border-radius:18px;break-inside:avoid;overflow-wrap:anywhere}
@@ -462,6 +476,26 @@
         ${(s.stats || []).length ? `<div class="nxd-tiles ${s.stats.length === 4 ? 'nxd-4' : 'nxd-3'}">${s.stats.slice(0, 6).map(tile).join('')}</div>` : (s.specs || []).length ? `<div class="nxd-tiles nxd-3">${s.specs.map(([l, v]) => tile([l, v])).join('')}</div>` : ''}
         ${(s.layers || []).length ? `<h3>${esc(s.layersTitle || 'How it’s built')}</h3><div class="nxd-layers">${s.layers.map(([t, d], i) => `<div><span class="nxd-mono n">${String(i + 1).padStart(2, '0')}</span><b>${esc(t)}</b><span>${esc(d)}</span></div>`).join('')}</div>${s.layersNote ? `<div class="nxd-note">${esc(s.layersNote)}</div>` : ''}` : ''}
         ${s.savings ? `<div class="nxd-save">${s.savings.map(([l, v]) => `<div><div class="nxd-mono">${esc(l)}</div><b>${esc(v)}</b></div>`).join('')}</div>` : ''}</div>`);
+      const story=systemStory(s.div);
+      if(story)pages.push(`<div class="nxd-pg">${H1('System guide',s.pageTitle || s.title,'Illustration only · final layout depends on the site survey')}
+        ${story}
+        ${safeUrl(s.completed)?`<div class="nxd-example">${photo(s.completed,'Completed installation example')}<small>Completed project · example from ${esc(coName)}</small></div>`:''}
+        </div>`);
+      if(s.div==='solar' && n(s.solarValue?.first)>0){
+        const v=s.solarValue, values=[];
+        let sum=0;
+        for(let year=1;year<=25;year++){
+          sum+=n(v.first)*Math.pow(1+n(v.escalation)/100,year-1);
+          if(year===1 || year%5===0)values.push([year,sum]);
+        }
+        if(values.every(([,x])=>Number.isFinite(x)&&x>0)){
+          const peak=Math.max(...values.map(([,x])=>x));
+          pages.push(`<div class="nxd-pg">${H1('Solar outlook','Estimated energy value','Cumulative value of projected production')}
+            ${values.map(([year,x])=>`<div class="nxd-key"><span>Through year ${year}</span><b>${m0(x)}</b></div><div class="nxd-split" style="margin:4px 0 18px"><i style="width:${100*x/peak}%;background:var(--ac)"></i></div>`).join('')}
+            <div class="nxd-note">Starting rate $${n(v.rate).toFixed(4)}/kWh · annual rate change ${n(v.escalation)}% · constant annual production assumed.</div>
+            <p>This estimate values all production at the assumed rate. Actual bill savings depend on energy use, export credits and future utility rates. Project costs are excluded.</p></div>`);
+        }
+      }
       for (let offset=0;offset<eq.length;offset+=3) {
         const group=eq.slice(offset,offset+3);
         pages.push(`<div class="nxd-pg">${H1(s.short || s.title,'Your equipment',addr)}
@@ -495,14 +529,28 @@
         <tr class="tot"><td>Total contract price</td><td>${m2(p.total)}</td></tr>
         ${n(p.rebate) ? `<tr class="sub"><td>Estimated rebates & incentives (paid to you after install)</td><td>−${m2(p.rebate)}</td></tr><tr class="sub"><td><b>Estimated net cost</b></td><td><b>${m2(net)}</b></td></tr>` : ''}</table>
       ${sched.length ? `<h3>Payment schedule</h3><table class="nxd-lines">${sched.map(([l, v]) => `<tr><td>${esc(l)}</td><td>${m2(v)}</td></tr>`).join('')}</table>` : ''}
-      ${(p.payments || []).length > 1 ? `<h3>Ways to pay</h3><div class="nxd-pays">${p.payments.map(x => `<div class="${x.rec ? 'rec' : ''}"><div class="t">${esc(x.title)}</div><b>${esc(x.big)}</b><div class="s">${esc(x.sub || '')}</div></div>`).join('')}</div>` : ''}
+      ${(p.payments || []).length > 1 ? `<h3>${p.heatLoan ? "Ways to pay" : "Payment and project value"}</h3><div class="nxd-pays">${p.payments.map(x => `<div class="${x.rec ? 'rec' : ''}"><div class="t">${esc(x.title)}</div><b>${esc(x.big)}</b><div class="s">${esc(x.sub || '')}</div></div>`).join('')}</div>` : ''}
       ${p.payNote ? `<div class="nxd-note">${esc(p.payNote)}</div>` : ''}</div>`);
+    const loan=p.heatLoan;
+    if(loan && n(loan.principal)>0 && n(p.total)>0){
+      const parts=[['Deposit',n(p.deposit)],['HEAT Loan',n(loan.principal)],['Outside loan after deposit',n(loan.outside)]];
+      if(parts.every(([,amount])=>amount>=0) && Math.abs(parts.reduce((v,x)=>v+x[1],0)-n(p.total))<0.02){
+        pages.push(`<div class="nxd-pg">${H1('Payment example','How the project is funded','Mass Save HEAT Loan · eligible HVAC only · subject to approval')}
+          <div class="nxd-funding"><div class="nxd-mono">Estimated monthly loan payment</div><strong>${m2(loan.amount)} / month</strong>${n(loan.months)} months · 0% APR</div>
+          <h3>Contract price · ${m2(p.total)}</h3><div class="nxd-split" aria-hidden="true">${parts.map(([,v])=>`<i style="width:${100*v/n(p.total)}%"></i>`).join('')}</div>
+          <div class="nxd-key">${parts.map(([label,v])=>`<div>${label}<b>${m2(v)}</b></div>`).join('')}</div>
+          ${n(p.credit)?`<div class="nxd-note">${m2(p.credit)} already deducted from the contract price. No second deduction.</div>`:''}
+          ${n(p.rebate)?`<div class="nxd-note">${m2(p.rebate)} estimated rebate paid separately if approved. It does not reduce the contract balance. Estimated net cost · ${m2(net)}.</div>`:''}
+          <p>The monthly estimate covers the loan only. Your payment schedule shows when the contract payments are due.</p></div>`);
+      }
+    }
     // Garantías
     const wsv = svcs.filter(s => s.mfg || s.work || s.warranty);
-    if (wsv.length) pages.push(`<div class="nxd-pg">${H1('Your warranties', 'Covered twice over', svcs.map(s => s.product && s.product.brand).filter(Boolean).concat(coName).join(' + '))}
-      ${wsv.map(s => `${s.mfg ? `<div class="nxd-war"><div class="nxd-mono">Manufacturer warranty${s.mfg.brand ? ' · ' + esc(s.mfg.brand) : ''}</div><h4>${esc(s.mfg.title || '')}</h4>${s.mfg.body ? `<p>${esc(s.mfg.body)}</p>` : ''}${chk(s.mfg.bullets, 'one')}</div>` : s.warranty ? `<div class="nxd-war"><div class="nxd-mono">${esc(s.short || '')} warranty</div><p>${esc(s.warranty)}</p></div>` : ''}
+    for (const covered of wsv) { const group=[covered]; pages.push(`<div class="nxd-pg">${H1('Your warranties', 'Your warranty coverage', group.map(s => s.product && s.product.brand).filter(Boolean).concat(coName).join(' + '))}
+      ${group.map(s => `${s.warr?.length ? `<h3>${esc(s.short||s.title)}</h3><div class="nxd-pays">${s.warr.map(([title,term])=>`<div>${esc(title)}<b>${esc(term)}</b></div>`).join('')}</div>`:''}${s.mfg ? `<div class="nxd-war"><div class="nxd-mono">Manufacturer warranty${s.mfg.brand ? ' · ' + esc(s.mfg.brand) : ''}</div><h4>${esc(s.mfg.title || '')}</h4>${s.mfg.body ? `<p>${esc(s.mfg.body)}</p>` : ''}${chk(s.mfg.bullets, 'one')}</div>` : s.warranty ? `<div class="nxd-war"><div class="nxd-mono">${esc(s.short || '')} warranty</div><p>${esc(s.warranty)}</p></div>` : ''}
         ${s.work ? `<div class="nxd-war ${s.work.years ? 'hasyr' : ''}"><div><div class="nxd-mono">${esc(coName)} workmanship warranty${svcs.length > 1 ? ' · ' + esc(s.short || '') : ''}</div><h4>${esc(s.work.title || 'If our installation fails, we fix it')}</h4>${s.work.body ? `<p>${esc(s.work.body)}</p>` : ''}${chk(s.work.bullets)}</div>${s.work.years ? `<div class="nxd-yr"><b>${esc(s.work.years)}</b><span class="nxd-mono">Years</span></div>` : ''}</div>` : ''}`).join('')}
-      ${wsv.some(s => s.work && s.work.fine) ? `<div class="nxd-fine">${esc(wsv.find(s => s.work && s.work.fine).work.fine)}</div>` : ''}</div>`);
+      ${group.some(s => s.work && s.work.fine) ? `<div class="nxd-fine">${esc(group.find(s => s.work && s.work.fine).work.fine)}</div>` : ''}</div>`);
+    }
     // Todo incluido
     const isv = svcs.filter(s => (s.incl || []).length || (s.included || []).length);
     if (isv.length) pages.push(`<div class="nxd-pg">${H1('Everything included', svcs.length === 1 ? `Everything in your new ${s1noun(one)}` : 'Everything in your project', 'Included in the price')}
@@ -522,6 +570,45 @@
   }
   const s1noun = s => s ? (s.noun || (s.short || '').toLowerCase()) : 'project';
 
+  // Schematic only. The numbered callouts describe functions, not site-specific placement.
+  function systemStory(div) {
+    const stories = {
+      solar: ['From sunlight to electricity',[
+        ['Solar panels','The panels turn sunlight into direct current.'],
+        ['Inverter','The inverter converts that power into alternating current for your home.'],
+        ['Home','Appliances use solar power as it is generated. Output changes with sunlight.']
+      ],`<circle cx="98" cy="60" r="29" fill="#ffbf47" stroke="none"/>
+      <path d="M133 60l92 32m-110-5 87 31" stroke="#e6a330" stroke-dasharray="6 8"/>
+      <g transform="translate(183 122) skewY(-26)"><rect width="164" height="44" fill="#31547e"/><path d="M0 22h164M41 0v44M82 0v44M123 0v44" stroke="white" stroke-width="2"/></g>
+      <path d="M270 127v50h68v38h105" stroke="var(--ac)" stroke-width="6"/><rect x="250" y="154" width="40" height="52" rx="6" fill="white"/>
+      <path d="M429 185h40l12 30h-64zM449 215v31m-15 0h30" fill="#ffce72"/>`,[[203,90],[232,177],[491,186]]],
+      hvac: ['How your heat pump works',[
+        ['Outdoor unit','In heating mode the system collects heat from outdoor air.'],
+        ['Refrigerant lines','Refrigerant carries heat between the indoor and outdoor equipment.'],
+        ['Indoor comfort','The indoor unit distributes conditioned air. In cooling mode heat moves outdoors.']
+      ],`<path d="M138 222h90v-60h136" stroke="var(--ac)" stroke-width="9"/>
+      <rect x="54" y="178" width="108" height="76" rx="7" fill="white"/><circle cx="97" cy="216" r="28" fill="#d7eaf3"/>
+      <path d="M97 192v48m-24-24h48m-41-17 34 34m0-34-34 34M137 196v41"/>
+      <rect x="350" y="129" width="128" height="48" rx="9" fill="white"/><path d="M362 164h104"/>
+      <path d="M378 192q-8 27-42 32m78-32v42m36-42q8 27 42 32" stroke="var(--ac)" stroke-dasharray="8 7"/>`,[[101,150],[260,163],[506,147]]],
+      roofing: ['The layers of your roof',[
+        ['Roof deck','The deck provides a solid base for the roof assembly.'],
+        ['Underlayment','A protective layer sits between the deck and the outer roofing material.'],
+        ['Outer surface','The exposed surface sheds rain. See your scope for the specified materials.']
+      ],`<path d="M156 143L360 42l204 101" stroke="#ba8357" stroke-width="14"/>
+      <path d="M156 122L360 21l204 101" stroke="#5196ab" stroke-width="10"/>
+      <path d="M207 75L360 0l153 75" stroke="var(--dk)" stroke-width="12" stroke-dasharray="26 4"/>`,[[194,157],[536,82],[259,24]]]
+    };
+    const story=stories[div];
+    if(!story)return '';
+    const [title,steps,art,spots]=story;
+    return `<h3>${title}</h3><div class="nxd-scene"><svg viewBox="0 0 680 290" role="img" aria-label="${title} — conceptual diagram">
+      <g stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M30 255h620" stroke="#9eb9c6"/><path d="M182 255V134l178-88 178 88v121z" fill="white"/>
+      <path d="M152 145L360 42l208 103" stroke-width="9"/>${art}</g>
+      ${spots.map(([x,y],i)=>`<circle cx="${x}" cy="${y}" r="19" fill="#142a41" stroke="white" stroke-width="3"/><text x="${x}" y="${y+7}" fill="white" font-size="20" text-anchor="middle" font-weight="700">${i+1}</text>`).join('')}</svg></div>
+      <div class="nxd-guide">${steps.map(([t,d],i)=>`<div><b>${i+1}. ${t}</b>${d}</div>`).join('')}</div>`;
+  }
   function advance(root,delta) {
     const pages=[...root.querySelectorAll(':scope > .nxd-pg')];
     const i=Math.max(0,Math.min(pages.length-1,pages.findIndex(p=>p.classList.contains('current'))+delta));
