@@ -592,11 +592,22 @@ assert.equal(jobFromEstimate({...signedDemo,id:'invalid',jobId:null,selected:99}
   quickList().find(q=>q.k==="proposal").run();
   assert.equal(opened.length,3);
   assert.equal(opened[0][0],anchor.href);
+  assert.ok(dailyPriorities().includes(anchor.href));
+  cloud.role='sales_manager';
+  assert.ok(dailyPriorities().includes(anchor.href));
+  cloud.acting={id:'other'};
+  assert.equal(nexisProposals(),false);
+  cloud.acting=null;
   cloud.role='tech';
   assert.equal(nexisProposals(),false);
   cloud.role='sales';cloud.company={home:false};
   assert.equal(nexisProposals(),false);
   assert.ok(propsOn());
+  assert.ok(!dailyPriorities().includes(anchor.href));
+  assert.ok(dailyPriorities().includes('#/quote'));
+  ACT.newEstimate({dataset:{}});
+  assert.equal(location.hash,'#/quote');
+  assert.equal(opened.length,3);
 }
 console.log('OK');
 `;

@@ -8335,7 +8335,8 @@ function dailyPriorities() {
     const leads = db.leads.filter(l => divOK(l) && !l.archived && salesOwnerVisible(l.owner) && !CLOSED.includes(l.stage));
     add('pipeline', 'Open deals', leads.length, 'Review pipeline');
     add('estimates', 'Awaiting response', salesQueueContext().proposals.filter(({e,ownerId})=>divOK(e) && salesOwnerVisible(ownerId)).length, 'Review proposals');
-    add('quote', 'Proposal builder', 'New quote', 'Configure services');
+    if (nexisProposals()) links.push(`<a href="${NEXIS_ROI}" target="_blank" rel="noopener noreferrer"><span>Nexis Power</span><strong>Proposals ↗</strong><small>Open Command Center</small></a>`);
+    else add('quote', 'Proposal builder', 'New quote', 'Configure services');
   } else {
     const jobs = db.jobs.filter(divOK);
     add('schedule','Unscheduled',jobs.filter(j => j.status === 'unscheduled').length,'Assign crew');
@@ -9124,7 +9125,7 @@ function leadFormUX(root, l, isNew) {
 /* ── Proposals sustituye a Estimates. Nexis Power (empresa interna) cotiza fuera de Tasquill. ── */
 const NEXIS_ROI='https://portal.nexispower.com/admin/pricing?tab=roi';
 function nexisProposals() {
-  if (propsOn() || !cloud.role) return false;
+  if (propsOn() || cloud.company?.home!==true || !cloud.role || (cloud.acting?.id && cloud.acting.id!==cloud.company.id)) return false;
   const allowed=roleAllowList();
   return allowed ? allowed.includes('estimates') : !(ROLE_DENY[cloud.role]||[]).includes('estimates');
 }
