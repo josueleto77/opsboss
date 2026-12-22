@@ -7971,7 +7971,7 @@ function homeMain() {
   const acts = (db.activity || []).slice(0, 8);
   const sched = [...db.jobs.filter(j => j.start && j.status !== 'cancelled' && divOK(j) && sameDay(j.start, today)).map(j => ({ ts: j.start, href: '#/job/' + j.id, t: `${j.number} · ${cust(j.customerId).name}`, s: esc(j.title || '') + ((j.techIds || []).length ? ' · ' + j.techIds.map(id => (tech(id) || {}).name).filter(Boolean).map(esc).join(', ') : ' · Unassigned'), st: JOB_ST[j.status] })), ...(db.appts || []).filter(a => a.start && a.status !== 'cancelled' && sameDay(a.start, today)).map(a => ({ ts: a.start, href: a.leadId ? '#/deal/' + a.leadId : '#/schedule', t: a.title || 'Appointment', s: esc(a.assignedTo || ''), st: null }))].sort((a, b) => new Date(a.ts) - new Date(b.ts));
   return `<div class="page-head"><div><h1>Hi, ${esc(myName() || 'there')}</h1><p>${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}</p></div><div class="row"><button class="btn" data-act="taskNew">${ico('plus')} Task</button><button class="btn primary" data-act="newLead">${ico('plus')} New deal</button></div></div>
-  ${dailyPriorities()}${banner}<div class="grid g4 mb hm-cards">${cards}</div>
+  ${desktopPins()}${dailyPriorities()}${banner}<div class="grid g4 mb hm-cards">${cards}</div>
   <div class="card mb"><div class="card-h"><h3>${HM_PERIODS.find(p => p[0] === P)[1]}</h3><select class="inp sm" style="width:auto" data-act-input="hmP" aria-label="Period">${HM_PERIODS.map(([k, v]) => `<option value="${k}" ${P === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="hm-week">${wk.map(([l, v, s]) => `<div><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('')}</div></div>
   ${techs.length ? `<div class="card mb"><div class="card-h"><h3>Team status</h3><div class="row"><div class="seg" role="group" aria-label="Day">${[['today', 'Today'], ['tomorrow', 'Tomorrow']].map(([k, v]) => `<button data-act="hmTeam" data-v="${k}" class="${(f.hmTeam || 'today') === k ? 'on' : ''}" aria-pressed="${(f.hmTeam || 'today') === k}">${v}</button>`).join('')}</div><button class="btn sm" data-act="hmMap">${ico('map')} ${showMap ? 'Hide map' : 'Map'}</button></div></div>
     <div class="hm-team ${showMap && mapAddr ? 'with-map' : ''}"><div class="hm-tech-list">${team.map(teamRow).join('')}</div>${showMap && mapAddr ? `<div class="hm-map"><iframe title="Map: ${esc(mapAddr)}" src="https://www.google.com/maps?q=${encodeURIComponent(mapAddr)}&output=embed" loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe><div class="small muted">${esc(mapAddr)}</div></div>` : ''}</div></div>` : ''}
@@ -10791,9 +10791,10 @@ const QUICK = [
   { k: 'contact', label: 'Add Contact', ic: 'userPlus', ok: () => navOK('customers'), run: () => ACT.newCustomer({ dataset: {} }) },
   { k: 'call', label: 'Make a Call', ic: 'phone', ok: () => navOK('customers'), run: () => qaCall() },
   { k: 'message', label: 'New Message', ic: 'sms', ok: () => chatAllowed(), run: () => ACT.chatNew() },
-  { k: 'payment', label: 'New Payment', ic: 'dollar', ok: () => navOK('invoices'), run: () => ACT.newInvoice({ dataset: {} }) },
+  { k: 'proposal', label: 'New proposal', ic: 'file', ok: () => propsOn() && navOK('quote'), run: () => QB ? ACT.qbNew() : ACT.newEstimate({dataset:{}}) },
+  { k: 'payment', label: 'New invoice', ic: 'dollar', ok: () => navOK('invoices'), run: () => ACT.newInvoice({ dataset: {} }) },
   { k: 'opp', label: 'New Opportunity', ic: 'pipeline', ok: () => navOK('pipeline') || navOK('leads'), run: () => ACT.newLead({ dataset: {} }) },
-  { k: 'appt', label: 'Book Appointment', ic: 'calendar', ok: () => navOK('schedule') && navOK('jobs'), run: () => ACT.newJob({ dataset: {} }) },
+  { k: 'appt', label: 'New job', ic: 'calendar', ok: () => navOK('schedule') && navOK('jobs'), run: () => ACT.newJob({ dataset: {} }) },
   { k: 'ai', label: 'New Ask AI Chat', ic: 'sparkle', ok: () => true, run: () => openHelp() },
 ];
 const quickList = () => QUICK.filter(q => { try { return q.ok(); } catch (e) { return false; } });
@@ -10847,6 +10848,7 @@ function portalChrome() {
 // Barra inferior móvil: Home, Conversations, Search, Calendar, Apps.
 { const _rn2 = renderNav; renderNav = function () {
   _rn2.apply(this, arguments);
+  bindNavSearch();
   const tb = $('#tabbar'); if (tb) {
     const r = navParse(location.hash).r, act = navActive(r), home = ['home', 'mywork'].find(navOK) || 'home';
     const a = (href, ic, l, on) => `<a href="#/${href}" class="${on ? 'on' : ''}">${ico(ic)}<span>${l}</span></a>`;
@@ -10864,7 +10866,7 @@ function portalChrome() {
 const APP_CATS = [
   ['Insights & Productivity', [['home', 'Dashboard', 'home'], ['dashboard', 'Business dashboard', 'chart'], ['schedule', 'Calendar', 'calendar'], ['tasks', 'Tasks', 'checkSquare'], ['mywork', 'My Work', 'star'], ['reports', 'Reports', 'chart'], ['@ai', 'Ask AI', 'sparkle']]],
   ['Communication', [['@chats', 'Conversations', 'chat'], ['@call', 'Dialer', 'phone'], ['customers', 'Contacts', 'users'], ['alerts', 'Notifications', 'bell']]],
-  ['Sales & Operations', [['estimates', 'Estimates', 'file'], ['invoices', 'Invoices', 'receipt'], ['pricebook', 'Products', 'book'], ['pipeline', 'Opportunities', 'pipeline'], ['leads', 'Leads', 'userPlus'], ['jobs', 'Jobs', 'briefcase'], ['field', 'Field work orders', 'form'], ['permits', 'Permits', 'shield'], ['service', 'Service', 'settings'], ['plans', 'Memberships', 'clock'], ['purchasing', 'Purchasing', 'dollar'], ['tools', 'Calculators', 'code'], ['rebates', 'Rebates', 'star'], ['compdocs', 'Documents', 'file'], ['mydocs', 'My documents', 'file']]],
+  ['Sales & Operations', [['estimates', 'Proposals', 'file'], ['invoices', 'Invoices', 'receipt'], ['pricebook', 'Products', 'book'], ['pipeline', 'Opportunities', 'pipeline'], ['leads', 'Leads', 'userPlus'], ['jobs', 'Projects', 'briefcase'], ['field', 'Field work orders', 'form'], ['permits', 'Permits', 'shield'], ['service', 'Service', 'settings'], ['plans', 'Memberships', 'clock'], ['purchasing', 'Purchasing', 'dollar'], ['tools', 'Calculators', 'code'], ['rebates', 'Rebates', 'star'], ['compdocs', 'Documents', 'file'], ['mydocs', 'My documents', 'file']]],
   ['Marketing & Growth', [['workflows', 'Campaigns & workflows', 'megaphone'], ['runs', 'Automation log', 'clock']]],
   ['Business', [['money', 'Money overview', 'dollar'], ['finance', 'Finance', 'dollar'], ['accounting', 'Accounting', 'book'], ['commissions', 'Commissions', 'dollar'], ['mycomm', 'My commissions', 'dollar'], ['boards', 'Team dashboards', 'chart'], ['team', 'Team', 'team'], ['integrations', 'Integrations', 'globe'], ['settings', 'Settings', 'settings'], ['platform', 'Companies', 'globe']]],
 ];
@@ -10887,8 +10889,44 @@ NAV_LABEL.apps = 'Apps'; NAV_LABEL.me = 'Settings';
 
 // Apps fijadas (cada usuario elige las suyas, en este dispositivo).
 const PIN_KEY = () => 'tasquill.pins.' + ((cloud.user && cloud.user.email) || 'local');
-const pinDefault = ['customers', 'pipeline', 'schedule', 'tasks', 'invoices', 'jobs'];
-function pinsGet() { let a = null; try { a = JSON.parse(localStorage.getItem(PIN_KEY()) || 'null'); } catch (e) { a = null; } const all = new Map(appsAll().flatMap(([, l]) => l).map(x => [x[0], x])); return (Array.isArray(a) ? a : pinDefault).filter(k => all.has(k)).slice(0, 8).map(k => all.get(k)); }
+function defaultPins(role) {
+  const groups={
+    sales:['pipeline','estimates','customers','schedule','tasks','mycomm'],
+    finance:['command','invoices','finance','accounting','commissions','purchasing'],
+    tech:['mywork','schedule','field','tasks'],
+    ops:['jobs','schedule','permits','purchasing','tasks','service'],
+    owner:['command','pipeline','estimates','jobs','invoices','schedule']
+  };
+  return groups[role==='sub'?'tech':role==='admin'?'owner':role] || groups.ops;
+}
+function desktopPins(){
+  const pins=pinsGet();
+  return `<section class="desk-pins mb" aria-label="Pinned apps">${pins.map(appTile).join('')}
+    <button type="button" class="btn sm ghost" data-act="pinsEdit">${ico('settings')} Edit pins</button></section>`;
+}
+function appMatches(value){
+  const aliases={estimates:'estimates quotes propuestas presupuestos',jobs:'jobs proyectos',schedule:'schedule agenda calendario',invoices:'billing facturas',customers:'customers clientes',pipeline:'pipeline deals ventas',command:'cash flow finanzas',tasks:'tareas'};
+  const words=value.trim().toLowerCase().split(/\s+/);
+  return appsAll().flatMap(([,apps])=>apps).filter(([k,label])=>!k.startsWith('@') && words.every(w=>(k+' '+label+' '+(aliases[k]||'')).toLowerCase().includes(w)));
+}
+function bindNavSearch(){
+  const field=$('#navSearch'), results=$('#navMatches'), nav=$('#nav');
+  if (!field || !results) return;
+  const refresh=()=>{
+    const active=!!field.value.trim();
+    nav.hidden=active;
+    results.hidden=!active;
+    results.innerHTML=active?appMatches(field.value).map(([k,label,icon])=>`<a href="#/${esc(k)}">${ico(icon)}${esc(label)}</a>`).join('') || '<p class="small muted" role="status">No matching pages</p>':'';
+  };
+  field.oninput=refresh;
+  field.onkeydown=e=>{
+    if (e.key==='Escape') {field.value='';refresh();}
+    if (e.key==='Enter') {e.preventDefault();results.querySelector('a')?.click();}
+  };
+  results.onclick=e=>{if(e.target.closest('a')){field.value='';refresh();}};
+  refresh();
+}
+function pinsGet() { let a = null; try { a = JSON.parse(localStorage.getItem(PIN_KEY()) || 'null'); } catch (e) { a = null; } const all = new Map(appsAll().flatMap(([, l]) => l).map(x => [x[0], x])); return (Array.isArray(a) ? a : defaultPins(myRole())).filter(k => all.has(k)).slice(0, 8).map(k => all.get(k)); }
 ACT.pinsEdit = () => {
   const cur = new Set(pinsGet().map(x => x[0]));
   modal({ title: 'Pinned apps', body: `<p class="small muted" style="margin-top:0">Choose up to 8 apps for your Home screen.</p>${appsAll().map(([c, l]) => `<div class="small b mt">${esc(c)}</div><div class="pin-pick">${l.map(([k, label]) => `<label class="check"><input type="checkbox" value="${esc(k)}" ${cur.has(k) ? 'checked' : ''}><span>${esc(label)}</span></label>`).join('')}</div>`).join('')}`,
@@ -10923,7 +10961,7 @@ function mobileAgenda(today = ymd(new Date())) {
 function mHomeMetrics(agenda = mobileAgenda()) {
   const today = ymd(new Date()), since = Date.now() - 30 * DAY, out = [];
   if (navOK('tasks')) { const t = (db.tasks || []).filter(x => !x.archived && (x.due === today || (x.done && String(x.doneAt || '').slice(0, 10) === today && x.due <= today))); out.push(['tasks', 'Tasks', `${t.filter(x => x.done).length}/${t.length}`, 'done today', 'checkSquare']); }
-  if (navOK('pipeline') || navOK('leads')) { const v = db.leads.filter(l => typeof divOK !== 'function' || divOK(l)).filter(l => !CLOSED.includes(l.stage) && new Date(l.createdAt || 0).getTime() >= since).reduce((s, l) => s + num(l.value), 0); out.push([navOK('pipeline') ? 'pipeline' : 'leads', 'Pipeline Value', money(v), 'last 30 days', 'pipeline']); }
+  if (navOK('pipeline') || navOK('leads')) { const v = db.leads.filter(l => divOK(l) && !l.archived && salesOwnerVisible(l.owner)).filter(l => !CLOSED.includes(l.stage) && new Date(l.createdAt || 0).getTime() >= since).reduce((s, l) => s + num(l.value), 0); out.push([navOK('pipeline') ? 'pipeline' : 'leads', 'Pipeline Value', money(v), 'last 30 days', 'pipeline']); }
   if (chatAllowed()) out.push(['@chats', 'Unread Messages', String(chatUnread()), 'unread conversations', 'chat']);
   if (navOK('schedule')) out.push(['schedule', 'Appointments', String(agenda.length), 'today', 'calendar']);
   return out;
@@ -10931,17 +10969,21 @@ function mHomeMetrics(agenda = mobileAgenda()) {
 function mHome() {
   const agenda = mobileAgenda();
   const nm = myName() || (cloud.on ? ((cloud.user && cloud.user.email) || '').split('@')[0] : 'there'), pins = pinsGet(), qa = quickList();
+  const order = isFin() ? ['payment','contact','message'] : myRole()==='sales' ? ['opp','proposal','call'] : ['appt','proposal','contact'];
+  const shortcuts = order.map(k=>qa.find(q=>q.k===k)).filter(Boolean);
+  const more = qa.filter(q=>!shortcuts.includes(q));
   const card = ([k, l, v, s, ic]) => { const inner = `<span class="mh-ic">${ico(ic)}</span><span class="mh-l">${l}</span><span class="mh-v">${esc(v)}</span><span class="mh-s">${s}</span>`; return k[0] === '@' ? `<button type="button" class="mh-card" data-app="${k}">${inner}</button>` : `<a class="mh-card" href="#/${k}">${inner}</a>`; };
   return `<div class="m-home m-only">
     <div class="mh-top"><h1>Welcome, ${esc(String(nm).split(' ')[0])}</h1><button class="icon-btn" data-act="mRefresh" aria-label="Refresh">${ico('clock')}</button></div>
+    <div class="mh-shortcuts">${shortcuts.map(q=>`<button type="button" data-qa="${q.k}">${ico(q.ic)}${esc(q.label)}</button>`).join('')}</div>
     <div class="mh-grid">${mHomeMetrics(agenda).map(card).join('')}</div>
     ${agenda.length ? `<section class="mh-sec"><div class="mh-h"><h2>Today’s agenda</h2><a href="#/schedule">Full calendar</a></div>
       ${agenda.map(a => `<a class="mh-agenda" href="${esc(a.href)}"><time>${esc(fTime(a.start))}</time><span>${esc(String(a.label))}</span>›</a>`).join('')}</section>` : ''}
     <div class="mh-sec"><div class="mh-h"><h2>Pinned Apps</h2><button class="btn sm ghost" data-act="pinsEdit">Edit</button></div><div class="app-grid">${pins.map(appTile).join('') || '<p class="small muted">No pinned apps — tap Edit.</p>'}</div></div>
-    <div class="mh-sec"><div class="mh-h"><h2>Quick Actions</h2></div><div class="qa-list">${qa.map(q => `<button type="button" class="qa-it" data-qa="${q.k}">${ico(q.ic)}<span>${esc(q.label)}</span></button>`).join('')}</div></div>
+    <div class="mh-sec"><div class="mh-h"><h2>Quick Actions</h2></div><div class="qa-list">${more.map(q => `<button type="button" class="qa-it" data-qa="${q.k}">${ico(q.ic)}<span>${esc(q.label)}</span></button>`).join('')}</div></div>
   </div>`;
 }
-ACT.mRefresh = async () => { toast('Refreshing…'); try { if (cloud.on) await sync(); } catch (e) { /* ignore */ } render(); toast('Up to date'); };
+ACT.mRefresh = async () => { toast('Refreshing…'); try { if (cloud.on) await sync(); } catch (e) { toast('Refresh failed. Check your connection.'); return; } render(); if (!cloud.on) toast('Local view refreshed'); };
 { const _h = ROUTES.home; ROUTES.home = id => mHome() + _h(id); }
 
 // Settings personales (engranaje en móvil, "My settings" en web).
