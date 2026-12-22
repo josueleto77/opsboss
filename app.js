@@ -2145,6 +2145,16 @@ function emit(event, kind, rec, extra = {}) {
   return n;
 }
 // Disparadores por tiempo: se revisan al abrir la app y cada 5 minutos.
+function localEstimateTimers(days) {
+  const today=ymd(new Date()), result=[];
+  const latest=new Map(db.customers.map(c=>[c.id,Date.parse(c.lastWorkflowReplyAt)||0]));
+  for (const e of db.estimates) {
+    if (e.status!=='sent' || e.archived || e.pendingEmail || !latest.has(e.customerId) || (e.validUntil && String(e.validUntil).slice(0,10)<today)) continue;
+    const sent=Math.max(Date.parse(e.sentAt)||0,...(e.emails||[]).map(m=>Date.parse(m.at)||0));
+    if (sent && latest.get(e.customerId)<sent) result.push([e,sent+days,'x']);
+  }
+  return result;
+}
 function wfTimers() {
   if (!db || !db.workflows) return;
   const now = Date.now(); let n = 0;
@@ -2152,7 +2162,11 @@ function wfTimers() {
     const T = WF_TRIGGERS[wf.trigger.type]; if (!wf.active || !T || !T.timer || T.criteria) continue;
     const days = num(wf.trigger.days) * DAY, since = new Date(wf.activatedAt || wf.createdAt).getTime() - DAY;
     let cands = [];
-    if (wf.trigger.type === 'time.estimate_no_reply') cands = db.estimates.filter(e => e.status === 'sent').map(e => [e, new Date(e.sentAt || e.createdAt).getTime() + days, 'x']);
+    if (wf.trigger.type === 'time.estimate_no_reply') {
+      // Only the server can check the cloud webhook queue before enrolling.
+      if (cloud.on) continue;
+      cands=localEstimateTimers(days);
+    }
     if (wf.trigger.type === 'time.lead_stale') cands = db.leads.filter(l => !CLOSED.includes(l.stage)).map(l => [l, new Date(l.stageAt || l.createdAt).getTime() + days, l.stage]);
     if (wf.trigger.type === 'time.invoice_overdue') cands = db.invoices.filter(i => invStatus(i) === 'overdue' && !i.disputed).map(i => [i, parseLocal(i.due).getTime() + days, i.due]);
     if (wf.trigger.type === 'time.job_completed_ago') cands = db.jobs.filter(j => j.status === 'completed').map(j => [j, new Date(j.completedAt || j.start || j.createdAt).getTime() + days, 'x']);
