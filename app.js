@@ -2287,14 +2287,23 @@ const ACT = {
     el.disabled = false;
     if (error) { toast('Could not create the link: ' + error.message); return; }
     const url = portalUrl(token), co = db.settings.company;
-    if (kind === 'estimate' && rec.status === 'draft') { rec.status = 'sent'; rec.sentAt = iso(new Date()); log(`Estimate ${rec.number} sent to ${c.name} (portal)`); emit('estimate.sent', 'estimate', rec); }
+    const proposal = kind === 'estimate' && rec.proposal && byId('estimates',rec.id);
+    if (proposal) proposal.signingLinkCreatedAt = iso(new Date());
+    else if (kind === 'estimate' && rec.status === 'draft') { rec.status = 'sent'; rec.sentAt = iso(new Date()); log(`Estimate ${rec.number} sent to ${c.name} (portal)`); emit('estimate.sent', 'estimate', rec); }
     if (kind === 'invoice' && rec.status === 'draft') { rec.status = 'sent'; log(`Invoice ${rec.number} sent to ${c.name} (portal)`); emit('invoice.sent', 'invoice', rec); }
     save(); render();
     const first = String(c.name || '').split(' ')[0];
     const smsTxt = kind === 'estimate' ? `Hi ${first}, here is your estimate ${rec.number} from ${co}. You can review the options, sign and approve right from your phone: ${url}` : `Hi ${first}, you can view and pay your ${rec.kind === 'deposit' ? 'deposit' : 'invoice'} ${rec.number} from ${co} here: ${url}`;
     const subj = kind === 'estimate' ? `Your estimate ${rec.number} — ${co}` : `${rec.kind === 'deposit' ? 'Deposit' : 'Invoice'} ${rec.number} — ${co}`;
     const body = kind === 'estimate' ? `Hi ${c.name},\n\nThank you for the opportunity. You can review estimate ${rec.number} (${rec.title}), compare the options and approve it with your electronic signature here:\n\n${url}\n\nLet us know if you have any questions,\n${co}\n${db.settings.phone}` : `Hi ${c.name},\n\nYou can view and pay your ${rec.kind === 'deposit' ? 'deposit' : 'invoice'} ${rec.number} for ${money2(invBal(rec))} here:\n\n${url}\n\nThank you,\n${co}\n${db.settings.phone}`;
-    modal({ title: kind === 'estimate' ? 'Link to review and sign' : 'Payment link', body: `<p class="muted">The customer doesn’t need an account. The link is private and expires in 90 days; you’ll see here when they open it.</p><input class="inp" readonly value="${esc(url)}" onclick="this.select()"><div class="row mt"><button class="btn" data-act="portalCopy" data-url="${esc(url)}">Copy</button>${ghlOn() ? `<button class="btn primary" id="ghlPortalSms">⚡ Text it via HighLevel</button>` : ''}<a class="btn" href="sms:${esc(c.phone)}?body=${encodeURIComponent(smsTxt)}">✉ SMS</a><a class="btn" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}">@ Email</a><a class="btn" href="${esc(url)}" target="_blank" rel="noopener">View as customer ↗</a></div>`, foot: '<button class="btn primary" data-dismiss>Done</button>', onMount(bg) { const b = $('#ghlPortalSms', bg); if (b) b.onclick = async () => { b.disabled = true; b.textContent = 'Sending…'; try { await ghlSend(c, 'SMS', smsTxt); b.textContent = '✓ Sent'; toast('Link texted via HighLevel ✓'); } catch (e) { b.disabled = false; b.textContent = '⚡ Text it via HighLevel'; toast('HighLevel: ' + e.message); } }; } });
+    modal({ title: kind === 'estimate' ? 'Link to review and sign' : 'Payment link', body: `<p class="muted">The customer doesn’t need an account. The link is private and expires in 90 days; you’ll see here when they open it.</p><input class="inp" readonly value="${esc(url)}" onclick="this.select()"><div class="row mt"><button class="btn" data-act="portalCopy" data-url="${esc(url)}">Copy</button>${ghlOn() ? `<button class="btn primary" id="ghlPortalSms">⚡ Text it via HighLevel</button>` : ''}<a class="btn" href="sms:${esc(c.phone)}?body=${encodeURIComponent(smsTxt)}">✉ SMS</a><a class="btn" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}">@ Email</a><a class="btn" href="${esc(url)}" target="_blank" rel="noopener">View as customer ↗</a></div>`, foot: (proposal?.status==='draft' ? '<button class="btn" id="confirmShared">I shared the link</button>' : '') + '<button class="btn primary" data-dismiss>Done</button>', onMount(bg) {
+      const confirm=$('#confirmShared',bg);
+      const mark=()=>{
+        if (proposal && proposalShared(byId('estimates',rec.id))) { save(); render(); toast('Proposal marked as sent'); }
+        if (confirm) confirm.disabled=true;
+      };
+      if (confirm) confirm.onclick=mark;
+      const b = $('#ghlPortalSms', bg); if (b) b.onclick = async () => { b.disabled = true; b.textContent = 'Sending…'; try { await ghlSend(c, 'SMS', smsTxt); mark(); b.textContent = '✓ Sent'; toast('Link texted via HighLevel ✓'); } catch (e) { b.disabled = false; b.textContent = '⚡ Text it via HighLevel'; toast('HighLevel: ' + e.message); } }; } });
   },
   portalCopy: el => { try { navigator.clipboard.writeText(el.dataset.url); toast('Link copied'); } catch (e) { toast(el.dataset.url); } },
   viewSig: async el => { const { data } = await cloud.sb.from('opsboss_portal_events').select('signer_name,signature,created_at,ip,user_agent,option_index,amount').eq('id', el.dataset.ev).single(); if (!data) return; modal({ title: 'Electronic signature', body: `<div class="doc" style="padding:16px"><img src="${esc(data.signature)}" alt="Signature" style="width:100%;max-width:520px;border-bottom:1px solid #cbd5e1"><div class="small" style="margin-top:8px"><b>${esc(data.signer_name)}</b> · ${new Date(data.created_at).toLocaleString('en-US')}<br>Approved amount: ${money2(data.amount)} · Option #${(data.option_index ?? 0) + 1}<br>IP: ${esc(data.ip || '—')}<br><span style="color:#94a3b8">${esc(data.user_agent || '')}</span></div></div>`, foot: '<button class="btn" data-dismiss>Close</button><button class="btn primary" onclick="window.print()">⎙ Print</button>' }); },
@@ -6689,7 +6698,7 @@ function qbNums(q, c) {
 }
 function qbNeedsCopy(q) {
   const e = q.id && db.estimates.find(x => x.id === q.id);
-  return !!e && (!e.proposal || e.options.length > 1 || e.status === 'approved');
+  return !!e && (!e.proposal || e.options.length > 1 || e.status !== 'draft' || !!e.sentAt || !!e.pendingEmail || !!e.signingLinkCreatedAt || !!e.agreement);
 }
 function qbCommit() {
   if (!qbNeedsCopy(QB)) return qbSave('#/proposal/{id}');
@@ -6716,7 +6725,7 @@ ROUTES.quote = id => {
       <label class="f" style="flex:1;min-width:220px">Customer<select class="inp" data-q="customerId"><option value="">Choose a customer…</option>${custOptions().map(([k, v]) => `<option value="${k}" ${q.customerId === k ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>
       <div><div class="small muted" style="margin-bottom:4px">Services ${c.sv.length > 1 ? `<span class="up">· bundle saves ${money(c.bundle)}</span>` : '· add another for a bundle discount'}</div><div class="row">${svcBtn('solar', '☀ Solar')}${svcBtn('roofing', '⌂ Roofing')}${svcBtn('hvac', '❄ HVAC')}</div></div></div></div>
     <button class="btn qb-jump" data-act="qbJump">Review pricing ↓</button><div class="qb-wrap"><div class="qb-config">
-      ${qbNeedsCopy(q) ? '<div class="qb-warn mb">Separate draft. Verify equipment and pricing. Original options are preserved and are not imported.</div>' : ''}
+      ${qbNeedsCopy(q) ? '<div class="qb-warn mb">Save as new to preserve the original. Existing signing links remain unchanged. Review pricing before sharing.</div>' : ''}
       ${!c.sv.length ? '<div class="card card-b">Select Solar, Roofing or HVAC to configure this proposal.</div>' : ''}
       ${q.svc.solar ? qbSolarCard(q, c) : ''}${q.svc.roofing ? qbRoofCard(q, c) : ''}${q.svc.hvac ? qbHvacCard(q, c) : ''}${qbExtrasCard(q)}</div><div id="qbSum" tabindex="-1">${qbSummary(q, c)}</div></div>`;
 };
@@ -6759,8 +6768,8 @@ function qbSave(go) {
   const title = c.sv.map(s => s.div === 'solar' ? `Solar ${kw(s.W)} kW` : s.div === 'roofing' ? `Roof replacement ${s.sq} sq` : `Heat pumps ${s.heads} zone${s.heads === 1 ? '' : 's'}`).concat((q.extras || []).filter(x => !(x === 'battery' && c.sv.some(s => s.div === 'solar' && num(q.solar && q.solar.batteries)))).map(x => QB_EXTRA_LABEL[x] || x)).join(' + ');
   let e = q.id && db.estimates.find(x => x.id === q.id);
   if (e && e.status === 'approved') { toast('This proposal is already signed — start a new one to change it'); return null; }
-  if (e && (!e.proposal || e.options.length > 1)) {
-    toast('Original estimate preserved. Use Save as new to keep its options.');
+  if (e && qbNeedsCopy(q)) {
+    toast('Original preserved. Save as new to create a separate proposal.');
     return null;
   }
   if (!e) { e = createEstimate({ customerId: q.customerId, division: c.sv[0].div, title, items }); q.id = e.id; }
@@ -6946,7 +6955,51 @@ function propEmailText(e) {
   const c = cust(e.customerId), first = String(c.name || '').split(' ')[0] || 'there', pub = e.proposal && e.proposal.pub, rn = repName();
   return `Hi ${first},\n\nThank you for the time you spent with us. Your ${pub ? (pub.services || []).map(s => s.short.toLowerCase()).join(' + ') : ''} proposal from ${db.settings.company} is ready. It shows exactly what's included, your price${pub && num(pub.rebate) ? ', the rebates you can expect' : ''} and your payment options.\n\nWhen you're ready, click the button below to review it and sign your agreement online — it only takes a minute. If you have any questions, just reply to this email or call me${db.settings.phone ? ' at ' + db.settings.phone : ''}.\n\n${rn ? 'Best,\n' + rn : 'Best regards'}`;
 }
+function proposalShared(e) {
+  if (!e?.proposal || e.status!=='draft') return false;
+  e.status='sent'; e.sentAt=iso(new Date());
+  log(`Proposal ${e.number} shared by signing link`);
+  emit('estimate.sent','estimate',e);
+  return true;
+}
+function proposalDelivery(e,mail,confirmed) {
+  if (!e || !['draft','sent'].includes(e.status)) return false;
+  if (!confirmed) { e.pendingEmail=mail; return true; }
+  delete e.pendingEmail;
+  const at=iso(new Date());
+  (e.emails ||= []).push({...mail,at});
+  if (e.status==='draft') {
+    e.status='sent'; e.sentAt=at;
+    emit('estimate.sent','estimate',e);
+  }
+  return true;
+}
+function proposalProgress(e) {
+  const pending=e.pendingEmail, sent=e.emails?.slice(-1)[0];
+  const open=['draft','sent'].includes(e.status);
+  const expired=e.validUntil && e.validUntil < ymd(new Date());
+  const label=!open ? (e.status==='approved'?'Approved':'Declined') : expired ? 'Expired · review pricing before sharing' : e.status==='sent' ? 'Awaiting decision' : e.signingLinkCreatedAt ? 'Signing link created · sharing unconfirmed' : 'Draft';
+  return `<div class="card mb no-print"><div class="card-b"><b>${label}</b>
+    ${open && e.validUntil ? ' · Valid through '+fDate(e.validUntil) : ''}
+    ${sent ? `<div class="small muted">Last email · ${esc(sent.to)} · ${fDate(sent.at)} ${fTime(sent.at)} (${esc(sent.via)})</div>` : ''}
+    ${open && pending ? `<div class="row mt">Email app opened for ${esc(pending.to)}. Check your Sent folder.
+      <button class="btn sm primary" data-act="propConfirmMail" data-id="${esc(e.id)}">I sent it</button>
+      <button class="btn sm" data-act="propDiscardMail" data-id="${esc(e.id)}">Not sent</button></div>` : ''}
+    </div></div>`;
+}
+function resolveProposalEmail(id,confirmed) {
+  const e=byId('estimates',id);
+  if (!e?.pendingEmail || !['sent','draft'].includes(e.status)) return;
+  if (confirmed) proposalDelivery(e,{...e.pendingEmail,via:'email app · manually confirmed'},true);
+  else delete e.pendingEmail;
+  log(`Proposal ${e.number} · email ${confirmed?'confirmed by seller':'marked unsent'}`);
+  save(); render();
+}
+ACT.propConfirmMail=el=>resolveProposalEmail(el.dataset.id,true);
+ACT.propDiscardMail=el=>resolveProposalEmail(el.dataset.id,false);
 async function propEmailModal(e) {
+  if (e.pendingEmail) { location.hash='#/proposal/'+e.id; return toast('Resolve the previous email first.'); }
+  if (!['sent','draft'].includes(e.status)) return toast('This proposal is closed.');
   const c = cust(e.customerId), subj = `Your ${db.settings.company} proposal ${e.number}`;
   let status = null;
   if (cloud.on) { try { status = await emailCall('status'); } catch (err) { status = { configured: false }; } }
@@ -6963,6 +7016,9 @@ async function propEmailModal(e) {
       (async () => {
         const btn = $('.modal [data-save]'); if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
         try {
+          if (byId('estimates',e.id)!==e || e.pendingEmail || !['draft','sent'].includes(e.status)) throw new Error('Reopen this proposal before sending.');
+          if (c.consent?.email === false) throw new Error('Customer opted out of email.');
+          if (!direct && ghlOn() && c.id && (v.cc || v.to.trim().toLowerCase() !== (c.email||'').trim().toLowerCase())) throw new Error('HighLevel uses the contact email only. Check the address and remove CC.');
           let how = '', link = '';
           if (direct) { const r = await emailCall('send', { estimateId: e.id, to: v.to, cc: v.cc, subject: v.subject, message: v.message, base: portalBase(), repName: repName() }); how = 'email'; link = r.link; }
           else {
@@ -6971,10 +7027,14 @@ async function propEmailModal(e) {
             if (ghlOn() && c.id) { await ghlSend(c, 'Email', body, v.subject); how = 'HighLevel'; }
             else { location.href = `mailto:${encodeURIComponent(v.to)}?${v.cc ? 'cc=' + encodeURIComponent(v.cc) + '&' : ''}subject=${encodeURIComponent(v.subject)}&body=${encodeURIComponent(body)}`; how = 'email app'; }
           }
-          if (e.status === 'draft') { e.status = 'sent'; e.sentAt = iso(new Date()); emit('estimate.sent', 'estimate', e); }
-          (e.emails = e.emails || []).push({ at: iso(new Date()), to: v.to, cc: v.cc || '', subject: v.subject, via: how, by: me() });
-          log(`Proposal ${e.number} emailed to ${v.to} (${how})`); save(); m.close(); render();
-          toast(how === 'email app' ? 'Email app opened — press send there' : `✉ Proposal sent to ${v.to}`);
+          const manual=how==='email app';
+          if (!proposalDelivery(e,{at:iso(new Date()),to:v.to,cc:v.cc || '',subject:v.subject,via:how,by:me()},!manual)) {
+            m.close(); render(); return toast('Proposal closed during sending. Verify delivery before retrying.');
+          }
+          log(`Proposal ${e.number} · ${manual?'email app opened for':'emailed to'} ${v.to} (${how})`); save(); m.close();
+          if (manual) location.hash='#/proposal/'+e.id;
+          render();
+          toast(manual ? 'Confirm here after sending in your email app.' : `✉ Proposal sent to ${v.to}`);
         } catch (err) { if (btn) { btn.disabled = false; btn.textContent = direct ? '✉ Send email' : 'Try again'; } toast('Not sent: ' + err.message); }
       })();
       return false;
@@ -6985,9 +7045,9 @@ Object.assign(ACT, { propEmail: el => propEmailModal(byId('estimates', el.datase
 // Botones: email y contrato en la propuesta y en el estimado.
 const _propRoute = ROUTES.proposal;
 ROUTES.proposal = id => { const html = _propRoute(id), e = db.estimates.find(x => x.id === id); if (!e || !e.proposal) return html;
-  const sent = (e.emails || []).slice(-1)[0];
+
   return html.replace('<button class="btn primary" onclick="window.print()">', `<a class="btn" href="#/agreement/${e.id}">📄 Agreement${e.status === 'approved' ? ' ✓' : ''}</a>${e.status !== 'approved' && e.status !== 'declined' ? `<button class="btn ok" data-act="propEmail" data-id="${e.id}">✉ Email to customer</button>` : ''}<button class="btn primary" onclick="window.print()">`)
-    .replace('<div id="portalInfo"', `${sent ? `<div class="small muted mb no-print">Last emailed to ${esc(sent.to)} · ${fDate(sent.at)} ${fTime(sent.at)} (${esc(sent.via)})</div>` : ''}<div id="portalInfo"`); };
+    .replace('<div id="portalInfo"', `${proposalProgress(e)}<div id="portalInfo"`); };
 const _estRoute2 = ROUTES.estimate;
 ROUTES.estimate = id => { const html = _estRoute2(id), e = db.estimates.find(x => x.id === id); if (!e || !e.proposal) return html;
   return html.replace('<a class="btn" href="#/proposal/', `${e.status !== 'approved' && e.status !== 'declined' ? `<button class="btn ok" data-act="propEmail" data-id="${e.id}">✉ Email proposal</button>` : ''}<a class="btn" href="#/agreement/${e.id}">📄 Agreement${e.status === 'approved' ? ' ✓' : ''}</a><a class="btn" href="#/proposal/`); };
