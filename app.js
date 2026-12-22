@@ -696,9 +696,63 @@ ROUTES['pipeline:after'] = () => {
     col.addEventListener('drop', e => { e.preventDefault(); col.classList.remove('over'); const l = db.leads.find(x => x.id === e.dataTransfer.getData('text/plain')); if (!l || l.stage === col.dataset.stage || col.dataset.stage === '__other') return; if (col.dataset.stage === 'lost') { const r = prompt('Why was this lead lost? (required)'); if (!r || !r.trim()) return; l.lostReason = r.trim(); } l.stage = col.dataset.stage; l.stageAt = iso(new Date()); log(`Lead "${l.title}" → ${leadStageName(l)}`); emit('lead.stage', 'lead', l, { to: l.stage }); save(); render(); });
   });
 };
-function leadModal(l, pipe) {
+function proposalContactMatch(v) {
+  const norm=x=>String(x||'').trim().toLowerCase();
+  const phone=x=>String(x||'').replace(/\D/g,'').replace(/^1(?=\d{10}$)/,'');
+  const email=norm(v.email), tel=phone(v.phone);
+  const found=db.customers.filter(c=>(email && norm(c.email)===email) || (tel.length>=10 && phone(c.phone)===tel));
+  const c=found[0];
+  if (!c) return null;
+  if (found.length!==1 || c.archived || norm(c.name)!==norm(v.name) ||
+      (email && c.email && norm(c.email)!==email) || (tel && c.phone && phone(c.phone)!==tel)) return false;
+  return c;
+}
+function proposalDeal(e) {
+  return db.leads.find(l=>l.customerId===e.customerId && l.estimateId===e.id) ||
+    db.leads.find(l=>l.customerId===e.customerId && l.id && l.id===e.proposal?.input?.leadId && !l.estimateId);
+}
+function proposalDealDraft(e,prior) {
+  const pub=e.agreement?.pub || e.proposal?.pub;
+  const valid=k=>PIPELINES[k] && !PIPELINES[k].marketing && PIPELINES[k].division===e.division;
+  const pipeline=[prior?.pipeline,e.division,...Object.keys(PIPELINES)].find(valid);
+  if (!pipeline || !pub || !db.customers.some(c=>c.id===e.customerId)) return null;
+  const stages=PIPELINES[pipeline].stages;
+  const stage=e.status==='approved' ? (stages.find(x=>x[0]==='won'||x[2]==='won')?.[0] || 'won') :
+    (stages.find(x=>x[0]==='proposal')?.[0] || stages[0][0]);
+  const details=(pub.services||[]).map(s=>[s.title,s.headline].filter(Boolean).join(' · '));
+  return {id:'proposal-'+e.id,estimateId:e.id,customerId:e.customerId,owner:prior?.owner||e.salesRepId||'',
+    title:e.title,division:e.division,pipeline,stage,value:num(pub.total),source:cust(e.customerId).source||'Proposal',
+    createdAt:iso(new Date()),history:[],notes:[e.number,...details,e.notes].filter(Boolean).join('\n')};
+}
+function ensureApprovedDeal(e,j) {
+  if (e.status!=='approved') return;
+  const existing=proposalDeal(e), draft=e.proposal?.pub ? proposalDealDraft(e,existing) : null;
+  if (!draft && !existing) return;
+  if (!draft && existing) { if (existing.stage!=='won') { existing.stage='won'; existing.stageAt=iso(new Date()); emit('lead.stage','lead',existing,{to:'won'}); } return existing; }
+  const l=existing||draft, before=existing?.stage;
+  if (!existing && db.leads.some(x=>x.id===l.id)) return;
+  Object.assign(l,{pipeline:draft.pipeline,division:e.division,value:draft.value,owner:draft.owner});
+  l.estimateId=e.id; l.jobId=j.id; l.stage=draft?.stage||'won';
+  if (e.proposal?.input) e.proposal.input.leadId=l.id;
+  if (before===l.stage) return l;
+  l.stageAt=e.approvedAt||iso(new Date());
+  (l.history ||= []).unshift({ts:l.stageAt,by:me(),text:'Approved '+e.number+' · '+money2(l.value)});
+  if (!existing) { db.leads.unshift(l); emit('lead.created','lead',l); }
+  emit('lead.stage','lead',l,{to:l.stage});
+  return l;
+}
+function proposalAction(e) {
+  if (!e.proposal?.pub || !propsOn() || !routeAllowed('deal') || e.archived) return '';
+  const l=proposalDeal(e);
+  if (isSales() && (!cloud.techId || (e.salesRepId||l?.owner)!==cloud.techId)) return '';
+  if (l) return `<a class="btn sm" href="#/deal/${encodeURIComponent(l.id)}">View Deal</a>`;
+  return e.status==='declined'?'':`<button class="btn sm primary" data-act="proposalDeal" data-id="${esc(e.id)}">Create Deal</button>`;
+}
+function leadModal(l, pipe, origin) {
   const isNew = !l;
   l = l || { owner: isSales() ? cloud.techId : '', id: uid(), pipeline: PIPELINES[pipe] && !PIPELINES[pipe].marketing ? pipe : '', stage: (PIPELINES[pipe] || PIPELINES.solar).entry, createdAt: iso(new Date()), division: PIPELINES[pipe] && PIPELINES[pipe].division ? PIPELINES[pipe].division : (state.div !== 'all' ? state.div : 'solar'), value: 0, source: 'Google', next: ymd(addDays(new Date(), 1)) };
+  if (origin) Object.assign(l,proposalDealDraft(origin));
+  const originStatus=origin?.status;
   let dealGet = null;
   const m = form({
     title: isNew ? 'New Deal' : 'Deal: ' + esc(l.title),
@@ -712,16 +766,24 @@ function leadModal(l, pipe) {
       { k: 'value', label: 'Estimated value ($)', type: 'number', value: l.value },
       { k: 'pipeKey', label: 'Pipeline', type: 'select', options: Object.entries(PIPELINES).map(([k, v]) => [k, v.name]), value: leadPipe(l) },
       { k: 'stage', label: 'Stage', type: 'select', options: stageOptionsForPipe(leadPipe(l)), value: l.stage },
-      { k: 'source', label: 'Lead source', type: 'select', options: SOURCES, value: srcEN(l.source) },
+      { k: 'source', label: 'Lead source', type: 'select', options: [...new Set([...SOURCES,srcEN(l.source)].filter(Boolean))], value: srcEN(l.source) },
       { k: 'next', label: 'Next follow-up', type: 'date', value: l.next },
       { k: 'notes', label: 'Notes', type: 'textarea', full: true, value: l.notes },
     ],
     extraFoot: isNew ? '' : `<button class="btn danger" id="ldDel" style="margin-right:auto">Delete</button>${leadPipe(l) === 'marketing' ? `<button class="btn" id="ldToSales">→ Move to ${DIV[l.division] ? DIV[l.division].name : 'Sales'} Pipeline</button>` : ''}<button class="btn" id="ldEst">→ Create proposal</button>`,
     onSave(v, bg) {
+      if (origin && (origin.status!==originStatus || !proposalAction(origin) || db.leads.some(x=>x.id===l.id) || !db.estimates.includes(origin) || proposalDeal(origin) || v.customerId!==origin.customerId ||
+          v.division!==origin.division || PIPELINES[v.pipeKey]?.division!==origin.division || origin.status==='declined' || !propsOn() || !routeAllowed('deal'))) {
+        toast('Review the linked proposal, customer and service before creating this deal.'); return false;
+      }
       if (v.customerId === '__new') { if (!v.newName) { toast('Enter the new customer\'s name'); return false; } const c = newCustomer({ name: v.newName, phone: v.newPhone, email: v.newEmail, ...splitAddr(v.newAddress), source: v.source }); v.customerId = c.id; }
       delete v.newName; delete v.newPhone; delete v.newEmail; delete v.newAddress; if (!v.category) delete v.category;
       const pk2 = v.pipeKey; delete v.pipeKey; v.pipeline = PIPELINES[pk2] && !PIPELINES[pk2].marketing ? pk2 : (l.pipeline || '');
       const prevStage = l.stage; const needNow = v.stage !== prevStage ? stageNeeds({ ...l, ...v }, v.stage) : []; if (needNow.length) { toast(`“${esc(stageOptionsForPipe(pk2).find(x => x[0] === v.stage)?.[1] || v.stage)}” needs: ${needNow.map(k => STAGE_FIELDS[k][0]).join(', ')}. Move it from the board or the deal panel to fill them in.`); return false; } if (v.stage === 'lost' && prevStage !== 'lost') { const r = prompt('Why was this lead lost? (required)'); if (!r || !r.trim()) { toast('A lost reason is required'); return false; } l.lostReason = r.trim(); } Object.assign(l, v); if (dealGet) { l.deal = dealGet(); const k = dealCalc(leadDiv(l), l.deal, dealOwnerId(l), l.value); if (k.solar && k.price) l.value = k.net; }
+      if (origin) {
+        (origin.proposal.input ||= {}).leadId=l.id;
+        if (origin.status==='approved') Object.assign(l,{value:num(origin.proposal.pub.total),stage:proposalDealDraft(origin).stage,jobId:origin.jobId});
+      }
       if (isNew) { l.stageAt = l.createdAt; db.leads.unshift(l); log(`New deal: ${cust(l.customerId).name} (${DIV[l.division].name})`); toast('Deal created'); emit('lead.created', 'lead', l);
         const pend = bg && $$('[data-ld-cat]', bg).flatMap(i => [...i.files].map(f => [i.dataset.ldCat, f]));
         if (pend && pend.length) setTimeout(async () => { for (const cat of [...new Set(pend.map(x => x[0]))]) await docUploadFiles('lead', l, pend.filter(x => x[0] === cat).map(x => x[1]), cat); }, 0); }
@@ -917,8 +979,8 @@ ROUTES.estimates = () => {
   <div class="grid g4 mb">${kpi('Drafts', all.filter(e => e.status === 'draft').length, money(sum('draft')))}${kpi('Sent', all.filter(e => e.status === 'sent').length, money(sum('sent')) + ' pending')}${kpi('Approved', all.filter(e => e.status === 'approved').length, money(sum('approved')))}${kpi('Declined', all.filter(e => e.status === 'declined').length, money(sum('declined')))}</div>
   ${salesPanel(all)}
   <div class="card"><div class="toolbar">${[['all', 'All'], ...Object.entries(EST_ST).map(([k, v]) => [k, v[0]])].map(([k, v]) => `<button class="btn sm ${f === k ? 'primary' : ''}" data-act="filt" data-f="est" data-v="${k}">${v}</button>`).join('')}</div>
-  <div class="table-wrap"><table><thead><tr><th>#</th><th>Customer</th><th>Title</th><th>Division</th><th>Options</th><th>Date</th><th class="right">Amount</th><th>Status</th></tr></thead><tbody>
-  ${list.map(e => `<tr class="click" data-go="#/estimate/${e.id}"><td class="b">${e.number}</td><td>${custLink(e.customerId)}</td><td>${esc(e.title)}</td><td>${divPill(e.division)}</td><td>${e.options.length}</td><td>${fDate(e.createdAt)}</td><td class="right b">${e.options.length > 1 && e.status !== 'approved' ? money(Math.min(...e.options.map(o => totalOf(o.items)))) + '–' : ''}${money(e.status === 'approved' ? estTotal(e) : estMax(e))}</td><td>${pill(EST_ST, e.status)}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No estimates</td></tr>'}
+  <div class="table-wrap"><table><thead><tr><th>#</th><th>Customer</th><th>Title</th><th>Division</th><th>Options</th><th>Date</th><th class="right">Amount</th><th>Status</th><th>Deal</th></tr></thead><tbody>
+  ${list.map(e => `<tr class="click" data-go="#/estimate/${e.id}"><td class="b">${e.number}</td><td>${custLink(e.customerId)}</td><td>${esc(e.title)}</td><td>${divPill(e.division)}</td><td>${e.options.length}</td><td>${fDate(e.createdAt)}</td><td class="right b">${e.options.length > 1 && e.status !== 'approved' ? money(Math.min(...e.options.map(o => totalOf(o.items)))) + '–' : ''}${money(e.status === 'approved' ? estTotal(e) : estMax(e))}</td><td>${pill(EST_ST, e.status)}</td><td>${proposalAction(e)}</td></tr>`).join('') || '<tr><td colspan="9" class="empty">No estimates</td></tr>'}
   </tbody></table></div></div>`;
 };
 ROUTES.estimate = id => {
@@ -962,7 +1024,7 @@ function linkedEstimateJob(e) {
 }
 function jobFromEstimate(e) {
   const existing=linkedEstimateJob(e);
-  if (existing) { e.jobId=existing.id; return existing; }
+  if (existing) { e.jobId=existing.id; ensureApprovedDeal(e,existing); return existing; }
   if (e.jobId || e.status!=='approved' || !e.options?.[e.selected??0]?.items?.length) return null;
   const k = e.selected ?? 0, items = e.options[k].items.map(x => ({ ...x, id: uid() }));
   const j = { id: uid(), number: nextNum('job'), customerId: e.customerId, division: e.division, title: e.title, techIds: [], start: null, duration: e.division === 'hvac' ? 6 : 8, status: 'unscheduled', items, checklist: CHECKLISTS[e.division].map(t => ({ id: uid(), t, done: false })), photos: [], notes: e.notes, estimateId: e.id, createdAt: iso(new Date()) };
@@ -984,9 +1046,7 @@ function jobFromEstimate(e) {
     hist(j,'Approved proposal '+e.number+' · '+money2(pub.total)+(e.approvedVia==='portal'?' · signed online':' · approved internally'));
   }
   db.jobs.unshift(j); e.jobId = j.id;
-  const leads=db.leads.filter(l=>l.customerId===e.customerId);
-  const lead=leads.find(l=>l.estimateId===e.id) || leads.find(l=>l.id && l.id===e.proposal?.input?.leadId && !l.estimateId);
-  if (lead && lead.stage !== 'won') { lead.stage = 'won'; lead.stageAt = iso(new Date()); emit('lead.stage', 'lead', lead, { to: 'won' }); }
+  ensureApprovedDeal(e,j);
   return j;
 }
 
@@ -1002,14 +1062,14 @@ async function processPortal() {
     for (let e of db.estimates) {
       if (e.status === 'approved' && e.approvedVia === 'portal' && !e.jobId && !portalSeen.has('a' + e.id)) {
         const existing=linkedEstimateJob(e);
-        if (existing) { e.jobId=existing.id; changed=true; continue; }
+        if (existing) { e.jobId=existing.id; ensureApprovedDeal(e,existing); changed=true; continue; }
         if (!e.options?.[e.selected??0]?.items?.length) continue;
         const { data: mine, error } = await cloud.sb.rpc('opsboss_lock', { p_key: 'est-approved:' + e.id });
         if (error || !mine) continue;
         e=db.estimates.find(row=>row.id===e.id && row.customerId===e.customerId);
         if (!e || e.approvedVia!=="portal" || e.status!=='approved' || e.jobId) continue;
         const linked=linkedEstimateJob(e);
-        if (linked) { e.jobId=linked.id; changed=true; continue; }
+        if (linked) { e.jobId=linked.id; ensureApprovedDeal(e,linked); changed=true; continue; }
         const j = jobFromEstimate(e);
         if (!j) continue;
         changed=true;
@@ -5982,7 +6042,9 @@ ROUTES.deal = id => {
   const tasks = leadTasks(l), ev = dealEvents(l), jobs = db.jobs.filter(j => j.customerId === c.id), ests = db.estimates.filter(e => e.customerId === c.id), others = db.leads.filter(x => x.customerId === c.id && x.id !== l.id);
   const lastAct = ev.find(e => e.cat !== 'stage') || ev[0], fil = state.tabs.dealF || 'all', evF = ev.filter(e => fil === 'all' || e.cat === fil);
   const field = (label, inner) => `<div class="df"><div class="df-l">${label}</div><div class="df-v">${inner}</div></div>`;
+  const linkedProposal=db.estimates.find(e=>e.id===l.estimateId && e.customerId===l.customerId && e.proposal?.pub);
   const left = `<div class="card deal-side"><div class="card-b">
+      ${linkedProposal && propsOn() && routeAllowed('proposal') ? `<div class="row mb"><a class="btn sm" href="#/proposal/${encodeURIComponent(linkedProposal.id)}">${esc(linkedProposal.number)} · Service details</a><a class="btn sm" href="#/agreement/${encodeURIComponent(linkedProposal.id)}">Contract ↗</a></div>` : ''}
       <div class="deal-id"><span class="deal-av">${initials(c.name)}</span><div style="min-width:0"><div class="deal-title">${esc(l.title || c.name)}</div><a class="small" href="#/customer/${c.id}">${esc(c.name)}</a></div></div>
       ${visitTools(l)}
       <div class="deal-amt">${money(l.value)}</div><div class="small muted">${esc(P.name)} · <b style="color:var(--text)">${esc(leadStageName(l))}</b></div>
@@ -7292,6 +7354,10 @@ function qbSave(go) {
   if (!c.sv.length || !c.total) { toast('Add a service with a price first'); return null; }
   const issues = qbReview(q, c);
   if (issues.length) { toast(issues[0]); return null; }
+  const previous=q.id && db.estimates.find(e=>e.id===q.id);
+  if (previous && previous.customerId!==q.customerId && proposalDeal(previous)) { toast('Use a new proposal for a different customer.'); return null; }
+  if (previous && proposalDeal(previous)) q.leadId=proposalDeal(previous).id;
+  if (q.leadId && !db.leads.some(l=>l.id===q.leadId && l.customerId===q.customerId && (!l.estimateId || l.estimateId===q.id))) q.leadId='';
   const pub = qbPub(q, c), items = c.sv.flatMap(s => s.items).map(it => ({ id: uid(), ...it, price: Math.round(it.price * 100) / 100, cost: Math.round(it.cost * 100) / 100 }));
   for (const x of c.extras) items.push({ id: uid(), name: x.name, price: x.price, cost: x.cost, qty: 1 });
   if (c.bundle) items.push({ id: uid(), name: 'Bundle savings (multiple services)', qty: 1, price: -c.bundle, cost: 0 });
@@ -7510,7 +7576,7 @@ function proposalProgress(e) {
   const open=['draft','sent'].includes(e.status);
   const expired=e.validUntil && e.validUntil < ymd(new Date());
   const label=!open ? (e.status==='approved'?'Approved':'Declined') : expired ? 'Expired · review pricing before sharing' : e.status==='sent' ? 'Awaiting decision' : e.signingLinkCreatedAt ? 'Signing link created · sharing unconfirmed' : 'Draft';
-  return `<div class="card mb no-print"><div class="card-b"><b>${label}</b>
+  return `<div class="card mb no-print"><div class="card-b"><b>${label}</b> ${proposalAction(e)}
     ${open && e.validUntil ? ' · Valid through '+fDate(e.validUntil) : ''}
     ${sent ? `<div class="small muted">Last email · ${esc(sent.to)} · ${fDate(sent.at)} ${fTime(sent.at)} (${esc(sent.via)})</div>` : ''}
     ${open && pending ? `<div class="row mt">Email app opened for ${esc(pending.to)}. Check your Sent folder.
@@ -9146,6 +9212,13 @@ NAV_GROUPS.forEach(g => { g.items = g.items.filter(r => r !== 'quote'); });
 NAV_PARENT.quote = 'estimates'; NAV_PARENT.proposal = 'estimates';
 { const _est = ROUTES.estimates; ROUTES.estimates = () => _est().replace('<h1>Estimates</h1>', '<h1>Proposals</h1>').replace('Good / Better / Best proposals with financing', 'Every proposal you have drafted, sent or signed').replace('<button class="btn primary" data-act="newEstimate">＋ Estimate</button>', `<button class="btn primary" data-act="newEstimate">${ico('plus')} New proposal</button>`); }
 { const _e = ROUTES.estimate; ROUTES.estimate = id => _e(id).replace(/>Estimates<\/a>/g, '>Proposals</a>').replace('Estimate not found', 'Proposal not found'); }
+ACT.proposalDeal = el => {
+  const e=byId('estimates',el.dataset.id);
+  if (!e || !proposalAction(e) || !proposalDealDraft(e)) return toast('Review the proposal and service pipeline.');
+  const l=proposalDeal(e);
+  if (l) { location.hash='#/deal/'+encodeURIComponent(l.id); return; }
+  leadModal(null,e.division,e);
+};
 ACT.newEstimate = el => { if (!propsOn()) return openNexisProposal(); QB = null; const c = el && el.dataset && el.dataset.cust; location.hash = '#/quote' + (c ? '?customer=' + c : ''); };
 ACT.pvEst = el => { if (!propsOn()) return openNexisProposal(); const l = db.leads.find(x => x.id === el.dataset.id); if (!l) return; PV().open = ''; QB = null; location.hash = '#/quote?lead=' + l.id; };
 function propsMenus() {
@@ -9168,7 +9241,10 @@ function qbUX() {
     const c0 = db.customers.find(c => c.id === q.customerId); $('.cp-sum', host).innerHTML = c0 ? custCard(c0) : '';
     custPicker($('.cp-box', host), { value: q.customerId, placeholder: 'Search a customer or add a new one…', onPick(cid, typed) {
       if (cid !== '__new') { q.customerId = cid; const y = scrollY; render(); scrollTo(0, y); return; }
-      form({ title: 'New customer', fields: [{ k: 'name', label: 'Full name', required: true, value: /\d{5,}|@/.test(typed) ? '' : typed }, { k: 'phone', label: 'Phone', type: 'tel', value: /^[\d\s()+.-]{7,}$/.test(typed) ? typed : '' }, { k: 'email', label: 'Email', type: 'email', value: /@/.test(typed) ? typed : '' }, { k: 'address', label: 'Address', full: true, ph: 'Street, city, ZIP' }], saveLabel: 'Add customer', onSave(v) { const c = newCustomer({ name: v.name, phone: v.phone, email: v.email, ...splitAddr(v.address), source: 'Proposal' }); q.customerId = c.id; toast('Customer added ✓'); } });
+      form({ title: 'New customer', fields: [{ k: 'name', label: 'Full name', required: true, value: /\d{5,}|@/.test(typed) ? '' : typed }, { k: 'phone', label: 'Phone', type: 'tel', value: /^[\d\s()+.-]{7,}$/.test(typed) ? typed : '' }, { k: 'email', label: 'Email', type: 'email', value: /@/.test(typed) ? typed : '' }, { k: 'address', label: 'Address', full: true, ph: 'Street, city, ZIP' }], saveLabel: 'Add customer', onSave(v) { const match=proposalContactMatch(v);
+        if (match===false) { toast('A contact already uses this phone or email. Search and select the correct record.'); return false; }
+        const c=match||newCustomer({name:v.name,phone:v.phone,email:v.email,...splitAddr(v.address),source:'Proposal'});
+        q.customerId=c.id; toast(match?'Existing contact linked':'Customer added ✓'); } });
     } });
   }
   const svcRow = $('[data-act="qbSvc"]', root) && $('[data-act="qbSvc"]', root).parentNode;
