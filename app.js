@@ -9626,6 +9626,34 @@ function topDecisions(C) {
   return out.sort((a, b) => b.amt - a.amt).slice(0, 5);
 }
 
+function projectControl(j) {
+  const F=finOf(j), after=overheadOf(j,F).after;
+  const budget=j.fin.budget ? F.revisedCost : null;
+  const over=budget===null ? null : Math.round((F.projected-budget)*100)/100;
+  const vendor=sumBy(billLines(j).filter(l=>!l.bill.paidAt),l=>l.amount);
+  const category=k=>num(F.byCat[k])+num(F.byCat['__c_'+k]);
+  return {j,F,after,budget,over,vendor,materials:category('Materials')+category('Equipment'),subs:category('Subcontract')};
+}
+function projectControlCard(jobs) {
+  if (!canMoney()) return '';
+  const rows=jobs.map(projectControl).sort((a,b)=>Math.min(a.after,0)-Math.min(b.after,0) || Math.max(0,b.over)-Math.max(0,a.over));
+  const losses=rows.filter(r=>r.after<-.009).length, overruns=rows.filter(r=>r.over>0).length;
+  const flagged=r=>r.after<-.009 || r.over>0 || r.budget===null;
+  const visible=state.filters.costRisk ? rows.filter(flagged) : rows;
+  return `<section class="card mb"><div class="card-h"><h3>Project cost review</h3>
+    <button class="btn sm" data-act="costRisk">${state.filters.costRisk?'Show all':'Show exceptions'} (${rows.filter(flagged).length})</button></div>
+    <div class="card-b"><div class="grid g3">
+    ${kpi('After overhead',money2(sumBy(rows,r=>r.after)),losses+' projected losses')}
+    ${kpi('Projected overruns',money2(sumBy(rows,r=>Math.max(0,r.over))),overruns+' over budget')}
+    ${kpi('Unpaid vendor lines',money2(sumBy(rows,r=>r.vendor)),rows.filter(r=>r.budget===null).length+' without locked budget')}</div>
+    <p class="small muted">Projects in the selected period and service. Budget includes approved changes. Forecast includes posted costs, open commitments and remaining work. Materials and subs include commitments. Vendor amounts use unpaid Tasquill bill lines only.</p></div>
+    <div class="table-wrap"><table><thead><tr><th>Project</th><th>After overhead</th><th>Over budget</th><th>Budget</th><th>Posted</th><th>Committed</th><th>Remaining</th><th>Forecast</th><th>Materials & equipment</th><th>Subs</th><th>Receivable</th><th>Vendor due</th></tr></thead><tbody>
+    ${visible.map(({j,F,after,over,budget,materials,subs,vendor})=>`<tr><td><a href="#/job/${encodeURIComponent(j.id)}">${esc(j.number)} · ${esc(cust(j.customerId).name)}</a></td>
+    <td class="${after<0?'down':''}">${money2(after)}</td><td class="${over>0?'down':''}">${over===null?'Not locked':money2(Math.max(0,over))}</td>
+    <td>${budget===null?'—':money2(budget)}</td>${[F.actual,F.committed,F.remaining,F.projected,materials,subs,F.ar,vendor].map(n=>`<td>${money2(n)}</td>`).join('')}</tr>`).join('') || '<tr><td colspan="12">No matching projects.</td></tr>'}
+    </tbody></table></div></section>`;
+}
+ACT.costRisk=()=>{state.filters.costRisk=!state.filters.costRisk;render();};
 ROUTES.command = () => {
   if (!canMoney()) return head('Not available', '') + '<div class="card"><div class="empty">The command center is for owners, finance and operations.</div></div>';
   DR = {};
@@ -9684,7 +9712,8 @@ ROUTES.command = () => {
     <div class="table-wrap"><table><thead><tr><th>${esc((CC_DIMS.find(d => d[0] === dim) || CC_DIMS[0])[1])}</th><th class="right">Projects</th><th class="right">Sales</th><th class="right">Profit</th><th class="right">Margin</th></tr></thead><tbody>
     ${PB.map((x, i) => `<tr><td class="b">${drillLink('ccp' + i, x.k, x.rows, esc(x.k))}</td><td class="right">${x.n}</td><td class="right">${money(x.rev)}</td><td class="right b ${x.gross < 0 ? 'down' : 'up'}">${money(x.gross)}</td><td class="right">${pct2(x.pct)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No projects in this period.</td></tr>'}
     </tbody><tfoot><tr><td class="b">Aggregate</td><td class="right b">${pj.length}</td><td class="right b">${money(tRev)}</td><td class="right b">${money(tGross)}</td><td class="right b">${pct2(tRev ? tGross / tRev : 0)}</td></tr></tfoot></table></div>
-    <div class="card-b small muted">Aggregate margin = total profit ÷ total sales of the group (not an average of percentages). Open projects use their forecast.</div></div>`;
+    <div class="card-b small muted">Aggregate margin = total profit ÷ total sales of the group (not an average of percentages). Open projects use their forecast.</div></div>
+  ${projectControlCard(pj)}`;
 };
 Object.assign(ACT, {
   ccScroll: el => { const t = document.getElementById(el.dataset.k); if (t) t.scrollIntoView({ behavior: 'smooth' }); },
