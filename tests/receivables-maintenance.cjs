@@ -540,6 +540,14 @@ const associated={...unrelated,id:'associated',estimateId:signedDemo.id};
 db.leads.unshift(unrelated,associated);
 const countBefore=db.jobs.length;
 const converted=jobFromEstimate(signedDemo);
+assert.equal(converted.rebates[0].amount,16000);
+assert.equal(converted.rebates[0].payee,'nexis');
+assert.equal(projectExposure(converted,finOf(converted)).unfiled,16000);
+assert.ok(html.includes('Project funding'));
+const sampleRebate={payee:'nexis',amount:5000,status:'approved',program:'ms_hp',received:1200};
+const exposure=projectExposure({rebates:[sampleRebate,{...sampleRebate,payee:'customer'},{...sampleRebate,program:'heat_loan'},{...sampleRebate,status:'paid'}]},
+  {collected:3000,paidOut:2500,actual:3500,committed:800,projected:5400,revisedCost:5000});
+assert.deepEqual(exposure,{cash:500,outstanding:1800,gap:1300,over:400,approved:3800,waiting:3800,received:2400,short:3800,unfiled:0});
 assert.equal(converted.fin.budget.price,signedDemo.proposal.pub.total);
 assert.equal(unrelated.stage,'proposal');
 assert.equal(associated.stage,'won');

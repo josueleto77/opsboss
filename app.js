@@ -972,6 +972,12 @@ function jobFromEstimate(e) {
     const tasks=j.ops.tasks[j.ops.stage] || j.checklist;
     const review=t=>tasks.push({id:uid(),t,done:false,owner:''});
     for (const service of pub.services||[]) review('Confirm scope and equipment · '+service.title+' · '+service.headline);
+    if (pub.credit || pub.rebate) {
+      j.rebates=j.rebates||[];
+      if (!j.rebates.some(r=>r.program==='ms_hp')) j.rebates.push({id:uid(),program:'ms_hp',payee:pub.credit?'nexis':'customer',
+        status:'todo',amount:num(pub.credit||pub.rebate),createdAt:iso(new Date()),sourceEstimate:e.id,
+        notes:(pub.rebateName||'Mass Save')+' · verify eligibility and payee before applying.'});
+    }
     if (pub.credit || pub.rebate) review((pub.rebateName || 'Mass Save')+' · '+money2(pub.credit||pub.rebate)+(pub.credit?' already deducted — verify reimbursement, do not deduct again':' customer claim — verify eligibility'));
     if (pub.payments?.some(x=>x.title?.includes('HEAT Loan'))) review('Confirm cash or HEAT Loan and verify authorization before scheduling');
     hist(j,'Approved proposal '+e.number+' · '+money2(pub.total)+(e.approvedVia==='portal'?' · signed online':' · approved internally'));
@@ -1431,7 +1437,7 @@ function finOf(j) {
   byCat['Own labor'] += labor;
   pos.forEach(p => { byCat['__c_' + (p.category || 'Other')] = num(byCat['__c_' + (p.category || 'Other')]) + Math.max(0, num(p.amount) - poBilled(p)); });
   byCat.Commissions += commPaid; if (commOpen) byCat.__c_Commissions = num(byCat.__c_Commissions) + commOpen;
-  return { base, baseCost, coPrice, coCost, revenue, revisedCost: baseCost + coCost, actual: actual + commPaid, paidOut: paidOut + commPaid, committed: committed + commOpen, remaining, remainingAuto: !f.remainingSet, projected, gross, pct, billed, tax, collected, ar, unbilled: Math.max(0, revenue - billed), byCat, invs };
+  return { commPaid, commOpen, base, baseCost, coPrice, coCost, revenue, revisedCost: baseCost + coCost, actual: actual + commPaid, paidOut: paidOut + commPaid, committed: committed + commOpen, remaining, remainingAuto: !f.remainingSet, projected, gross, pct, billed, tax, collected, ar, unbilled: Math.max(0, revenue - billed), byCat, invs };
 }
 function finStatus(j) {
   const F = finOf(j), invs = F.invs;
@@ -1543,10 +1549,36 @@ function projSpecs(j) {
     <label class="f">Project owner<input class="inp" list="ownerList" data-act-input="projField" data-id="${j.id}" data-k="owner" value="${esc(j.owner || '')}"><datalist id="ownerList">${db.techs.map(t => `<option value="${esc(t.name)}">`).join('')}</datalist></label>
   </div></div></div>`;
 }
+const companyIncentive=r=>r.payee==='nexis' && r.program!=='heat_loan' && !r.archived;
+const rebateBalance=r=>companyIncentive(r) && ['applied','approved'].includes(r.status) ? Math.max(0,num(r.amount)-Math.max(0,num(r.received))) : 0;
+function projectExposure(j,F) {
+  const records=(j.rebates||[]).filter(companyIncentive);
+  const waiting=sumBy(records,rebateBalance);
+  const approved=sumBy(records.filter(r=>r.status==='approved'),rebateBalance);
+  const received=sumBy(records,r=>Math.max(0,num(r.received)));
+  const unfiled=sumBy(records.filter(r=>r.status==='todo'),r=>Math.max(0,num(r.amount)-num(r.received)));
+  const short=sumBy(records.filter(r=>['denied','paid'].includes(r.status)),r=>Math.max(0,num(r.amount)-num(r.received)));
+  const cash=F.collected-F.paidOut;
+  const outstanding=Math.max(0,F.actual-F.paidOut)+F.committed;
+  return {waiting,approved,received,unfiled,short,cash,outstanding,gap:Math.max(0,outstanding-cash),over:Math.max(0,F.projected-F.revisedCost)};
+}
+function fundingPanel(projects) {
+  if (!canRates() || !projects.length) return '';
+  const rows=projects.map(({j,F})=>({j,F,...projectExposure(j,F)})).sort((a,b)=>b.gap-a.gap || b.short-a.short || b.waiting-a.waiting);
+  const total=k=>sumBy(rows,r=>r[k]);
+  const cell=(v,note='',risk=false)=>`<td class="right"><b class="${risk?'down':''}">${money2(v)}</b><div class="small muted">${note}</div></td>`;
+  return `<div class="card mb"><div class="card-h"><h3>Project funding</h3><a href="#/rebates">Review incentives →</a></div>
+  <div class="card-b"><div class="grid g4">${kpi('Funding gaps',money2(total('gap')),'Before future collections')}${kpi('Company rebates pending',money2(total('waiting')),money2(total('approved'))+' approved')}${kpi('Still to apply',money2(total('unfiled')),'Verify assignment')}${kpi('Rebate shortfalls',money2(total('short')),'Denied or closed below estimate')}</div></div>
+  <div class="table-wrap"><table><thead><tr><th>Project</th>${['Net cash','Unpaid + committed','Funding gap','Over budget','Commissions','Rebates pending','Rebates received'].map(t=>`<th class="right">${t}</th>`).join('')}</tr></thead>
+  <tbody>${rows.map(r=>`<tr><td><a href="#/job/${encodeURIComponent(r.j.id)}">${esc(r.j.number)}</a><div class="small muted">${esc(r.j.title)}</div></td>
+  ${cell(r.cash,'To date',r.cash<0)}${cell(r.outstanding)}${cell(r.gap,'',r.gap>0)}${cell(r.over,'Projected',r.over>0)}
+  ${cell(r.F.commOpen,money2(r.F.commPaid)+' paid')}${cell(r.waiting,money2(r.unfiled)+' to apply')}${cell(r.received,r.short?money2(r.short)+' short':'',r.short>0)}</tr>`).join('')}</tbody></table></div>
+  <div class="card-b small muted">Net cash uses invoice receipts less recorded payouts, including labor. Gaps cover unpaid costs and commitments per project before future receipts. Approved commissions are already included. Rebates are tracked separately from cash and profit to avoid duplicate receipts. HEAT Loan funds and customer incentives are excluded from rebate totals.</div></div>`;
+}
 function projFinancials(j) {
   const F = finOf(j), f = j.fin, row = (l, v, cls = '', hint = '') => `<tr><td>${l}${hint ? `<div class="small muted">${hint}</div>` : ''}</td><td class="right b ${cls}">${v}</td></tr>`;
   const pos = (db.pos || []).filter(p => p.projectId === j.id), lines = billLines(j);
-  return `<div class="grid g-2-1"><div>
+  return `${fundingPanel([{j,F}])}<div class="grid g-2-1"><div>
     <div class="card"><div class="card-h"><h3>Profitability</h3>${f.budget ? `<span class="small muted">Original budget locked ${fDate(f.budget.lockedAt)}</span>` : `<button class="btn sm primary" data-act="lockBudget" data-id="${j.id}">🔒 Lock original budget</button>`}</div><div class="table-wrap"><table>
       ${row('Original contract', money2(F.base))}${row('+ Approved change orders', money2(F.coPrice))}${row('Approved contract value (expected revenue)', money2(F.revenue), '', `Taxes collected for remittance shown separately: ${money2(F.tax)}`)}
       ${row('Actual cost', money2(F.actual), '', `Paid so far ${money2(F.paidOut)}`)}${row('+ Pending commitments', money2(F.committed), '', 'Approved POs / subcontracts not yet billed')}
@@ -1713,6 +1745,7 @@ ROUTES.finance = () => {
     <div class="card"><div class="card-h"><h3>Needs attention</h3></div><div class="card-b">${[...losses.map(x => `<div class="list-item click" data-go="#/job/${x.j.id}" style="cursor:pointer"><span class="pill bad">Loss</span><div style="flex:1">${x.j.number} · ${esc(x.j.title)}</div><b class="down">${money(x.F.gross)}</b></div>`), ...doneUnbilled.map(x => `<div class="list-item click" data-go="#/job/${x.j.id}" style="cursor:pointer"><span class="pill warn">Done, not invoiced</span><div style="flex:1">${x.j.number} · ${esc(x.j.title)}</div><b>${money(x.F.unbilled)}</b></div>`)].join('') || '<div class="muted small">Nothing urgent ✓</div>'}</div></div>
     <div class="card"><div class="card-h"><h3>Cash by week</h3></div><div class="table-wrap"><table><thead><tr><th>Week of</th><th class="right">Collected</th><th class="right">Paid out</th><th class="right">Net</th><th class="right">Expected in</th></tr></thead><tbody>${Object.entries(weeks).map(([k, v]) => `<tr${k === ymd(weekStart(new Date())) ? ' style="font-weight:700"' : ''}><td>${fDate(parseLocal(k))}</td><td class="right">${money(v.in)}</td><td class="right">${money(v.out)}</td><td class="right ${v.in - v.out < 0 ? 'down' : ''}">${money(v.in - v.out)}</td><td class="right muted">${v.expected ? money(v.expected) : ''}</td></tr>`).join('')}</tbody></table></div></div>
   </div>
+  ${fundingPanel(projects)}
   <div class="card"><div class="card-h"><h3>Projects</h3></div><div class="table-wrap"><table><thead><tr><th>Project</th><th>Ops</th><th>Finance</th><th class="right">Contract</th><th class="right">Projected cost</th><th class="right">Gross</th><th class="right">Invoiced</th><th class="right">Collected</th><th class="right">Balance</th></tr></thead><tbody>
   ${projects.map(({ j, F, fs }) => `<tr class="click" data-go="#/job/${j.id}"><td><div class="b">${j.number} · ${esc(j.title)}</div><div class="small muted">${esc(cust(j.customerId).name)} · ${DIV[j.division] ? DIV[j.division].name : ''}</div></td><td class="small">${esc(stageLabel(j))}</td><td><span class="pill ${fs[1]}">${esc(fs[0])}</span></td><td class="right">${money(F.revenue)}</td><td class="right">${money(F.projected)}</td><td class="right b ${F.gross < 0 ? 'down' : 'up'}">${money(F.gross)}<div class="small">${pct2(F.pct)}</div></td><td class="right">${money(F.billed)}</td><td class="right">${money(F.collected)}</td><td class="right b">${money(F.ar)}</td></tr>`).join('')}
   </tbody></table></div></div>`;
@@ -5716,9 +5749,9 @@ ROUTES.rebates = () => {
   const all = allRebates().filter(({ j }) => divOK(j));
   const todo = all.filter(x => x.r.status === 'todo'), wait = all.filter(x => rebateWaiting(x.r)).sort((a, b) => rebateDays(b.r) / (rebateLimit(b.r) || 1) - rebateDays(a.r) / (rebateLimit(a.r) || 1));
   const paid = all.filter(x => x.r.status === 'paid' && (!x.r.paidAt || daysSince(x.r.paidAt) <= 60)), late = wait.filter(x => rebateLate(x.r)), yr = String(new Date().getFullYear());
-  const owedUs = wait.filter(x => x.r.payee === 'nexis'), ta = rebateTurnaround();
+  const owedUs = wait.filter(x => rebateBalance(x.r)>0), ta = rebateTurnaround();
   return head('Rebates & incentives', 'Mass Save, HEAT Loan, SMART, ConnectedSolutions and more — from application to payment', `<button class="btn" data-act="rebatePrograms">Programs</button>`) + `
-  <div class="grid g4 mb">${kpi('To apply', todo.length)}${kpi('Waiting on programs', wait.length, late.length ? `<span class="down">${late.length} late</span>` : 'all within time')}${canMoney() ? kpi('Owed to us', money(sumBy(owedUs, x => num(x.r.amount))), `${owedUs.length} rebate${owedUs.length === 1 ? '' : 's'}`) : ''}${canMoney() ? kpi(`Received in ${yr}`, money(sumBy(all.filter(x => x.r.status === 'paid' && x.r.payee === 'nexis' && String(x.r.paidAt || '').startsWith(yr)), x => num(x.r.received || x.r.amount)))) : kpi('Customers’ incentives in progress', wait.filter(x => x.r.payee === 'customer').length)}</div>
+  <div class="grid g4 mb">${kpi('To apply', todo.length)}${kpi('Waiting on programs', wait.length, late.length ? `<span class="down">${late.length} late</span>` : 'all within time')}${canMoney() ? kpi('Company rebates pending', money2(sumBy(owedUs, x => rebateBalance(x.r))), `${owedUs.length} rebate${owedUs.length === 1 ? '' : 's'}`) : ''}${canMoney() ? kpi(`Closed rebates received in ${yr}`, money(sumBy(all.filter(x => x.r.status === 'paid' && companyIncentive(x.r) && String(x.r.paidAt || '').startsWith(yr)), x => num(x.r.received)))) : kpi('Customers’ incentives in progress', wait.filter(x => x.r.payee === 'customer').length)}</div>
   <div class="card mb"><div class="card-h"><h3>⚑ To apply <span class="muted small">${todo.length}</span></h3></div>${rebTable(todo, 'Nothing to apply for.')}</div>
   <div class="card mb"><div class="card-h"><h3>⏳ Waiting on the program <span class="muted small">${wait.length}</span></h3><span class="small muted">Applied or approved, not paid yet · sorted by how late</span></div>${rebTable(wait, 'Nothing waiting.')}</div>
   <div class="grid g2"><div class="card"><div class="card-h"><h3>✓ Paid (last 60 days) <span class="muted small">${paid.length}</span></h3></div>${rebTable(paid, 'None yet.')}</div>
