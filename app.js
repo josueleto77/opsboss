@@ -535,6 +535,7 @@ function render() {
   const fn = !routeAllowed(route || 'home') ? () => head('Not available', '') + `<div class="card"><div class="empty">This page isn’t available for your role (${esc(ROLE_LABEL[cloud.role] || cloud.role)}). Ask an admin if you need access.</div></div>` : (ROUTES[route] || ROUTES.dashboard);
   $('#view').innerHTML = fn(id) || '';
   billingBanner();
+  if (route==='home' && cloud.on && cloud.sb && !['tech','sub'].includes(myRole())) refreshProposalViews();
   const after = ROUTES[route + ':after']; after && after(id);
 }
 window.addEventListener('hashchange', () => { $('#sidebar').classList.remove('open'); render(); window.scrollTo(0, 0); });
@@ -5980,13 +5981,53 @@ const tdDue = due => { if (!due) return ''; const n = tdDays(due); return n < 0 
 const tdBtn = (label, attrs, primary) => `<button class="btn sm ${primary ? 'primary' : ''}" ${attrs}>${label}</button>`;
 const tdLink = (label, href, primary, ext) => `<a class="btn sm ${primary ? 'primary' : ''}" href="${href}"${ext ? ' target="_blank" rel="noopener"' : ''}>${label}</a>`;
 const techName = id => (tech(id) || {}).name || '';
+const proposalViews=new WeakMap();
+let proposalReadBusy=false, proposalReadAfter=0;
+function proposalOpened(e,links) {
+  const sent=Date.parse(e.emails?.slice(-1)[0]?.at || e.sentAt);
+  return links.reduce((last,x)=>{
+    const at=Date.parse(x.last_viewed_at);
+    return x.record_id===e.id && !x.revoked && at>=sent && at<=Date.now() ? Math.max(last,at) : last;
+  },0);
+}
+async function refreshProposalViews() {
+  if (proposalReadBusy || Date.now()<proposalReadAfter) return;
+  const rows=salesQueueContext().proposals.filter(x=>salesOwnerVisible(x.ownerId) && !x.e.pendingEmail);
+  if (!rows.length) return;
+  proposalReadBusy=true;
+  proposalReadAfter=Date.now()+60000;
+  let changed=false;
+  try {
+    for (let i=0;i<rows.length;i+=80) {
+      const page=rows.slice(i,i+80);
+      const {data,error}=await cloud.sb.from('opsboss_portal_links').select('record_id,last_viewed_at,revoked')
+        .eq('kind','estimate').in('record_id',page.map(x=>x.e.id)).order('last_viewed_at',{ascending:false,nullsFirst:false});
+      if (error || !data) break;
+      for (const {e} of page) {
+        const at=proposalOpened(e,data);
+        if ((proposalViews.get(e)||0)!==at) { proposalViews.set(e,at); changed=true; }
+      }
+    }
+  } catch (_) { /* Keep date-based reminders available offline. */ }
+  finally { proposalReadBusy=false; }
+  if (changed && (!location.hash || location.hash.split('?')[0]==='#/home')) remoteRender();
+}
 function salesFocus(e) {
   const date=e.emails?.slice(-1)[0]?.at || e.sentAt;
   const age=date && Number.isFinite(Date.parse(date)) ? Math.max(0,daysSince(date)) : null;
   const left=e.validUntil ? tdDays(e.validUntil) : NaN;
   const expired=left<0, expiring=left>=0 && left<=3;
   const label=expired?'Expired · review pricing':left===0?'Expires today':left===1?'Expires tomorrow':expiring?'Expires in '+left+' days':age===null?'Verify send date':'Last sent '+age+'d ago';
-  return {label,expired,expiring,grp:left<=1 || age>=7?'urgent':expiring || age===null || age>=3?'today':'soon'};
+  if (e.pendingEmail) return {label:'Confirm email delivery before following up',expired,expiring,verify:true,grp:'today'};
+  const opened=proposalViews.get(e);
+  const viewed=opened && opened>=Date.parse(date);
+  const reminder=e.followReminder;
+  const deferred=reminder && reminder.sent===date && reminder.day>ymd(new Date()) && !expired && !(left<=1);
+  if (deferred) return {label:'Follow up '+fDate(reminder.day)+' · '+label,grp:'soon',deferred:true,expiring};
+  const due=reminder && reminder.sent===date && reminder.day<=ymd(new Date());
+  const action=expired?'':viewed?'Link viewed · follow up on signature':age===null?'':age>=3?'Check receipt and follow up':due?'Follow up today':'Awaiting signature';
+  return {label:action?label+' · '+action:label,expired,expiring,grp:left<=1 || age>=7?'urgent':expiring || due || viewed || age===null || age>=3?'today':'soon'};
+
 }
 function salesQueueContext() {
   const sent=db.estimates.filter(e=>e.status==='sent' && !e.archived);
@@ -6038,8 +6079,9 @@ function todayItems() {
     const logCall=l && !CLOSED.includes(l.stage) && !l.archived && canManageVisit(l);
     add({key:'est:'+e.id,area:'sales',kind:'Proposal',grp:focus.grp,div:e.division,ownerId,owner:techName(ownerId),who:esc(c.name),
       what:`${esc(e.number)} · ${focus.label} · ${money(estMax(e))}`,due:'',href,expiring:focus.expiring,
-      acts:(!focus.expired && c.phone?tdLink('✆ Call','tel:'+esc(c.phone)):'')+
-        (!focus.expired && logCall?tdBtn('Log call / book visit',`data-act="tdLog" data-id="${esc(l.id)}"`,true):'')+tdLink(focus.expired?'Review pricing':'Open',href)});
+      acts:focus.verify?tdLink('Verify send',e.proposal?'#/proposal/'+encodeURIComponent(e.id):href,true):(!focus.expired && c.phone?tdLink('✆ Call','tel:'+esc(c.phone)):'')+
+        (!focus.expired && logCall?tdBtn('Log call / book visit',`data-act="tdLog" data-id="${esc(l.id)}"`,true):'')+tdLink(focus.expired?'Review pricing':'Open',href)+
+        (!focus.expired && !focus.expiring && focus.grp!=='soon' && !['tech','sub'].includes(myRole())?tdBtn('Remind tomorrow',`data-act="tdRemind" data-id="${esc(e.id)}"`):'')});
   });
   // ── Operations ──
   db.jobs.filter(j => !['cancelled', 'completed'].includes(j.status) && !(j.ops && j.ops.closed)).forEach(j => {
@@ -6273,6 +6315,14 @@ function tdLogModal(l, taskId) {
   });
 }
 Object.assign(ACT, {
+  tdRemind: el => {
+    const row=salesQueueContext().proposals.find(x=>x.e.id===el.dataset.id && salesOwnerVisible(x.ownerId));
+    if (!row || ['tech','sub'].includes(myRole())) return;
+    const e=row.e, focus=salesFocus(e);
+    if (focus.expiring || focus.expired || focus.verify || focus.grp==='soon') return;
+    e.followReminder={day:ymd(addDays(new Date(),1)),sent:e.emails?.slice(-1)[0]?.at || e.sentAt,by:me()};
+    save(); render(); toast('Follow-up moved to tomorrow');
+  },
   tdTab: el => { state.filters.tdTab = el.dataset.v; render(); },
   tdKind: el => { state.filters.tdKind = state.filters.tdKind === el.dataset.v ? '' : el.dataset.v; if (state.filters.tdKind) state.filters.tdTab = 'week'; render(); },
   tdMore: el => { const k = 'tdN_' + el.dataset.g; state.filters[k] = (num(state.filters[k]) || TD_PAGE) + TD_PAGE; render(); },
