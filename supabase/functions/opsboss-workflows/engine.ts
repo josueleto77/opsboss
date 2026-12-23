@@ -51,7 +51,7 @@ export class Engine {
     for (const c of colls) this.db[c] = [];
     for (const r of rows) { if (r.coll === 'settings') { if (r.id === 'main') this.settings = r.data || {}; continue; } (this.db[r.coll] = this.db[r.coll] || []).push(r.data); }
     if (this.settings.tz) this.tz = this.settings.tz;
-    this.events = (await rest(`opsboss_records?company_id=eq.${this.cid}&coll=eq.wfevents&data->>done=eq.false&select=data&order=id&limit=500`).catch(() => [])).map((r: Rec) => r.data);
+    this.events = (await rest(`opsboss_records?company_id=eq.${this.cid}&coll=eq.wfevents&data->>done=eq.false&select=data&order=id&limit=500`)).map((r: Rec) => r.data);
     const [g] = await rest(`opsboss_integrations?company_id=eq.${this.cid}&key=eq.ghl&select=value`).catch(() => []);
     this.ghl = g?.value || {};
   }
@@ -370,6 +370,25 @@ export class Engine {
   }
 
   /* Triggers checked every run */
+  estimateTimers(days: number): [Rec,number,string][] {
+    if (this.events.length >= 500) return [];
+    const latest=new Map<string,number>();
+    for (const c of this.db.customers) latest.set(c.id,Date.parse(c.lastWorkflowReplyAt) || 0);
+    for (const ev of this.events) {
+      if (ev.type !== 'customer.replied' || ev.kind !== 'customer') continue;
+      const at=Date.parse(ev.ts);
+      latest.set(ev.recId,Math.max(latest.get(ev.recId)||0,Number.isFinite(at)?at:Infinity));
+    }
+    const today=ymdTz(this.now,this.tz);
+    const result: [Rec,number,string][]=[];
+    for (const e of this.db.estimates) {
+      if (e.status!=='sent' || e.archived || e.pendingEmail || !latest.has(e.customerId) || (e.validUntil && String(e.validUntil).slice(0,10)<today)) continue;
+      const sent=Math.max(Date.parse(e.sentAt)||0,...(e.emails||[]).map((m:Rec)=>Date.parse(m.at)||0));
+      if (!sent || (latest.get(e.customerId)||0)>=sent) continue;
+      result.push([e,sent+days,'x']);
+    }
+    return result;
+  }
   timers() {
     const now = Date.now(); const KIND: Rec = { 'time.estimate_no_reply': 'estimate', 'time.lead_stale': 'lead', 'time.invoice_overdue': 'invoice', 'time.job_completed_ago': 'job', 'time.plan_visit_due': 'plan', 'time.contact_date': 'customer', 'time.appt_before': 'customer' };
     const todo: [Rec, string, Rec, string, string?][] = [];
@@ -377,7 +396,7 @@ export class Engine {
       const type = wf.trigger?.type; if (!wf.active || !KIND[type]) continue;
       const days = num(wf.trigger.days) * DAY, since = new Date(wf.activatedAt || wf.createdAt).getTime() - DAY, local = (d: string) => startOfDay(String(d).slice(0, 10), this.tz).getTime();
       let cands: [Rec, number, string][] = [];
-      if (type === 'time.estimate_no_reply') cands = this.db.estimates.filter(e => e.status === 'sent').map(e => [e, new Date(e.sentAt || e.createdAt).getTime() + days, 'x']);
+      if (type === 'time.estimate_no_reply') cands = this.estimateTimers(days);
       if (type === 'time.lead_stale') cands = this.db.leads.filter(l => !['won', 'lost', 'notint'].includes(l.stage)).map(l => [l, new Date(l.stageAt || l.createdAt).getTime() + days, l.stage]);
       if (type === 'time.invoice_overdue') cands = this.db.invoices.filter(i => this.invStatus(i) === 'overdue' && !i.disputed).map(i => [i, local(i.due) + days, i.due]);
       if (type === 'time.job_completed_ago') cands = this.db.jobs.filter(j => j.status === 'completed').map(j => [j, new Date(j.completedAt || j.start || j.createdAt).getTime() + days, 'x']);
@@ -422,15 +441,34 @@ export class Engine {
     return out.filter(([, at]) => at >= Date.now() - 3 * DAY);
   }
   // Events written by webhooks (customer replied, form submitted, appointments, inbound webhook).
+  matchesReply(en: Rec, ev: Rec) {
+    if (ev.type !== 'customer.replied' || ev.kind !== 'customer' || en.status !== 'waiting' ||
+        !String(en.waitKey || '').endsWith('#r')) return false;
+    const at = Date.parse(ev.ts);
+    if (!Number.isFinite(at) || !(at <= Date.parse(en.waitUntil)) ||
+        (en.replyAfter && !(at >= Date.parse(en.replyAfter)))) return false;
+    const record = this.recOf(en.kind, en.recId);
+    return !!record && !!ev.recId && (en.kind === 'customer' ? record.id : record.customerId) === ev.recId;
+  }
   async processEvents() {
     for (const ev of this.events) {
       if (!(await this.lock(`wfev:${ev.id}`))) continue;
       try {
         const rec = this.recOf(ev.kind, ev.recId);
         if (rec) {
-          if (ev.type === 'customer.replied') {
-            for (const en of this.db.enrollments.filter(e => e.status === 'waiting' && String(e.waitKey || '').endsWith('#r') && (!e.replyAfter || e.replyAfter <= ev.ts))) {
-              const r2 = this.recOf(en.kind, en.recId); if (!r2 || (this.info(en.kind, r2).c || {}).id !== rec.id) continue;
+          if (ev.type === 'customer.replied' && ev.kind === 'customer') {
+            const at=Date.parse(ev.ts);
+            if (Number.isFinite(at) && at>(Date.parse(rec.lastWorkflowReplyAt)||0)) {
+              rec.lastWorkflowReplyAt=iso(new Date(at));
+              this.mark('customers',rec);
+            }
+            for (const en of this.db.enrollments.filter(e => this.matchesReply(e, ev))) {
+              if (!this.db.workflows.some(w => w.id === en.wfId && w.active)) {
+                en.replied = true;
+                this.mark('enrollments', en);
+                continue;
+              }
+              if (!(await this.lock(`enr:${en.id}:${en.waitKey}:${en.waitUntil}`))) continue;
               en.replied = true; this.stats.resumed++; this.advance(en);
             }
           }
@@ -473,14 +511,17 @@ export class Engine {
 
   async run() {
     await this.load();
-    if (!this.db.workflows.some(w => w.active)) { for (const ev of this.events) { ev.done = true; ev.doneAt = iso(new Date()); this.mark('wfevents', ev); } if (this.events.length) await this.flush(); return { skipped: 'no active workflows' }; }
+    // Honor the reply timestamp, not the time the worker woke up.
+    await this.processEvents();
     // 1) Resume enrollments whose wait is over (same lock key as the app, so they never run twice).
     for (const en of this.db.enrollments.filter(e => e.status === 'waiting' && e.waitUntil && new Date(e.waitUntil).getTime() <= Date.now())) {
+      if (!this.db.workflows.some(w => w.id === en.wfId && w.active)) continue;
+      // A full batch may leave qualifying replies in the queue.
+      if (String(en.waitKey || '').endsWith('#r') &&
+          (this.events.length >= 500 || this.events.some(ev => !ev.done && this.matchesReply(en, ev)))) continue;
       if (!(await this.lock(`enr:${en.id}:${en.waitKey}:${en.waitUntil}`))) continue;
       this.stats.resumed++; this.advance(en);
     }
-    // 1b) Events from webhooks (replies resume "wait for a reply" steps, then their own triggers run).
-    await this.processEvents();
     // 2) New enrollments from time, criteria and "created outside the app" triggers.
     for (const [wf, kind, rec, lockKey, mark] of [...this.timers(), ...this.criteria(), ...this.created()] as [Rec, string, Rec, string, string?][]) {
       if (!(await this.lock(lockKey))) continue;

@@ -17,8 +17,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=20261222b">
-</head>
+<link rel="stylesheet" href="styles.css?v=20261223-release">
+<style>.co-brand .co-logo:has(img),.co-head .co-logo:has(img){border-radius:7px;width:64px;padding:3px;background:white;overflow:hidden}.co-logo:has(img) img{min-height:0;min-width:0}.sidebar .co-brand{border-bottom:3px solid var(--company-accent,var(--border))}</style></head>
 <body>
 <div id="app">
   <aside class="sidebar" id="sidebar" aria-label="Main menu">
@@ -31,11 +31,13 @@
       <div class="dropdown" id="newMenu" role="menu">
         <button data-new="customer" role="menuitem"><span data-ico="users"></span>Customer</button>
         <button data-new="lead" role="menuitem"><span data-ico="userPlus"></span>Deal</button>
-        <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Estimate</button>
+        <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Proposal</button>
         <button data-new="job" role="menuitem"><span data-ico="briefcase"></span>Job</button>
         <button data-new="invoice" role="menuitem"><span data-ico="receipt"></span>Invoice</button>
       </div>
     </div>
+    <input id="navSearch" type="search" placeholder="Find a page" aria-label="Find a page" aria-controls="navMatches" autocomplete="off">
+    <nav id="navMatches" aria-label="Matching pages" hidden></nav>
     <nav id="nav"></nav>
     <div class="sidebar-foot">
       <button class="btn primary sm full" id="installBtn" hidden style="margin-bottom:8px">Install app</button>
@@ -64,7 +66,7 @@
 <div class="dropdown fab-menu" id="fabMenu" role="menu">
   <button data-new="customer" role="menuitem"><span data-ico="users"></span>Customer</button>
   <button data-new="lead" role="menuitem"><span data-ico="userPlus"></span>Deal</button>
-  <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Estimate</button>
+  <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Proposal</button>
   <button data-new="job" role="menuitem"><span data-ico="briefcase"></span>Job</button>
   <button data-new="invoice" role="menuitem"><span data-ico="receipt"></span>Invoice</button>
 </div>
@@ -72,9 +74,9 @@
 <div id="modalRoot"></div>
 <div id="toastRoot"></div>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
-<script src="config.js?v=20261222b"></script>
-<script src="proposal-view.js?v=20261222b"></script>
-<script src="cwo-view.js?v=20261222b"></script>
-<script src="app.js?v=20261222b"></script>
+<script src="config.js?v=20261223-release"></script>
+<script src="proposal-view.js?v=20261223-release"></script>
+<script src="cwo-view.js?v=20261223-release"></script>
+<script src="app.js?v=20261223-release"></script>
 </body>
 </html>
