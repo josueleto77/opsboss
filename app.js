@@ -501,7 +501,7 @@ function form({ title, fields, onSave, saveLabel = 'Save', cancelLabel = 'Cancel
     },
   });
 }
-const custOptions = () => [...db.customers].sort((a, b) => a.name.localeCompare(b.name)).map(c => [c.id, c.name]);
+const custOptions = () => [...pickerCustomers()].sort((a, b) => a.name.localeCompare(b.name)).map(c => [c.id, c.name]);
 const divOptions = () => Object.entries(DIV).map(([k, v]) => [k, v.name]);
 const techOptions = () => [['', '— Unassigned —'], ...db.techs.map(t => [t.id, t.name])];
 const confirmDlg = (msg, yes) => { return modal({ title: 'Confirm', body: `<p>${msg}</p>`, foot: `<button class="btn" data-dismiss>Cancel</button><button class="btn primary" id="cfYes">Confirm</button>`, onMount(bg, close) { $('#cfYes', bg).onclick = () => { close(); yes(); save(); render(); }; } }); };
@@ -527,17 +527,28 @@ const ROLE_DENY = {
   ops: ['accounting', 'commissions', 'audit'], purchasing: ['accounting', 'commissions', 'audit'],
   ops_manager: ['accounting', 'commissions', 'audit'],
 };
-const routeAllowed = r => { if (PROP_ROUTES.includes(r) && !propsOn()) return false; if (r === 'companies' || r === 'platform' || r === 'agency') return cloud.on && (cloud.platform || cloud.superadmin); if (r === 'mydocs') return !cloud.on || ['tech', 'sub'].includes(cloud.role); if (r === 'compdocs') return !cloud.on || ['owner', 'admin', 'ops', 'ops_manager', 'office', 'finance'].includes(cloud.role); if (r === 'setup') return !cloud.on || ['owner', 'admin'].includes(cloud.role); if (r === 'mycomm') return cloud.on ? cloud.role === 'sales' || (!!cloud.techId && !['tech', 'sub'].includes(cloud.role)) : false; if (!cloud.on || !cloud.role) return true; const a = roleAllowList(); if (a) return a.includes(r); return !(ROLE_DENY[cloud.role] || []).includes(r); };
+const routeAllowed = r => { if(compactRole())return compactAllowed(r); if(["coverage","photoSetup"].includes(r))return canAdmin(); if (PROP_ROUTES.includes(r) && !propsOn()) return false; if (r === 'companies' || r === 'platform' || r === 'agency') return cloud.on && (cloud.platform || cloud.superadmin); if (r === 'mydocs') return !cloud.on || ['tech', 'sub'].includes(cloud.role); if (r === 'compdocs') return !cloud.on || ['owner', 'admin', 'ops', 'ops_manager', 'office', 'finance'].includes(cloud.role); if (r === 'setup') return !cloud.on || ['owner', 'admin'].includes(cloud.role); if (r === 'mycomm') return cloud.on ? cloud.role === 'sales' || (!!cloud.techId && !['tech', 'sub'].includes(cloud.role)) : false; if (!cloud.on || !cloud.role) return true; const a = roleAllowList(); if (a) return a.includes(r); return !(ROLE_DENY[cloud.role] || []).includes(r); };
 function render() {
   leadTaskIdx = null;
   const [route, id] = (location.hash.slice(2).split('?')[0] || 'home').split('/');
-  applyPipelines(); renderNav(); renderBell();
+  applyPipelines();
+  document.body.classList.toggle('compactRole',!!compactRole());
+  if(compactRole()){
+    state.div='all';compactNav();
+    $('#view').innerHTML=compactPage(route,id);
+    if(compactAllowed(route)){
+      if(route==='mycomm')ROUTES['mycomm:after']();
+      if(route==='integrations')integLoad();
+    }
+    return;
+  }
+  renderNav(); renderBell();
   const fn = !routeAllowed(route || 'home') ? () => head('Not available', '') + `<div class="card"><div class="empty">This page isn’t available for your role (${esc(ROLE_LABEL[cloud.role] || cloud.role)}). Ask an admin if you need access.</div></div>` : (ROUTES[route] || ROUTES.dashboard);
   $('#view').innerHTML = fn(id) || '';
   billingBanner();
   nexisLinks($('#view'));
   if (route==='home' && cloud.on && cloud.sb && !['tech','sub'].includes(myRole())) refreshProposalViews();
-  const after = ROUTES[route + ':after']; after && after(id);
+  const after = ROUTES[route + ':after']; routeAllowed(route) && after && after(id);
 }
 window.addEventListener('hashchange', () => { $('#sidebar').classList.remove('open'); render(); window.scrollTo(0, 0); });
 
@@ -772,6 +783,7 @@ function leadModal(l, pipe, origin) {
     ],
     extraFoot: isNew ? '' : `<button class="btn danger" id="ldDel" style="margin-right:auto">Delete</button>${leadPipe(l) === 'marketing' ? `<button class="btn" id="ldToSales">→ Move to ${DIV[l.division] ? DIV[l.division].name : 'Sales'} Pipeline</button>` : ''}<button class="btn" id="ldEst">→ Create proposal</button>`,
     onSave(v, bg) {
+      if(isSales()&&(!cloud.techId||(v.customerId!=='__new'&&!pickerCustomers().some(c=>c.id===v.customerId))))return false;
       if (origin && (origin.status!==originStatus || !proposalAction(origin) || db.leads.some(x=>x.id===l.id) || !db.estimates.includes(origin) || proposalDeal(origin) || v.customerId!==origin.customerId ||
           v.division!==origin.division || PIPELINES[v.pipeKey]?.division!==origin.division || origin.status==='declined' || !propsOn() || !routeAllowed('deal'))) {
         toast('Review the linked proposal, customer and service before creating this deal.'); return false;
@@ -805,7 +817,7 @@ function leadModal(l, pipe, origin) {
     docBox.addEventListener('change', e => { const i = e.target.closest('[data-ld-cat]'); if (!i) return; const f = i.closest('.ld-doc').querySelector('.ld-doc-f'); f.textContent = [...i.files].map(x => x.name).join(', ') || 'No file'; f.classList.toggle('muted', !i.files.length); i.closest('.ld-doc').classList.toggle('ok', !!i.files.length); });
   }
   const fillStages = () => { const cur = sSel.value, opts = stageOptionsForPipe(pSel.value); sSel.innerHTML = opts.map(([k, v]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${esc(v)}</option>`).join(''); if (!opts.some(o => o[0] === cur)) sSel.value = opts[0][0]; };
-  dealGet = dealPriceBox(m, l);
+  if(!isSales())dealGet = dealPriceBox(m, l);
   if (pSel && sSel) pSel.onchange = () => { const P = PIPELINES[pSel.value]; if (P && P.division && dSel) dSel.value = P.division; fillStages(); drawDocBox(); };
   if (dSel && pSel) dSel.onchange = () => { const cur = PIPELINES[pSel.value]; if (cur && cur.division && cur.division !== dSel.value && PIPELINES[dSel.value]) { pSel.value = dSel.value; fillStages(); } drawDocBox(); };
   if (!isNew) {
@@ -2247,9 +2259,12 @@ ROUTES.pricebook = () => {
 };
 
 /* ───────────── EQUIPO ───────────── */
-ROUTES.team = () => {
+ROUTES.team = group => {
+  const filterGroup=Object.hasOwn(teamGroups,group);
+  const people=db.techs.filter(t => filterGroup?teamGroup(t)===group:state.div === 'all' || t.division === state.div);
+  const others=filterGroup&&canAdmin()?(cloud.members||[]).filter(m=>m.email&&teamGroup(m)===group&&!db.techs.some(t=>t.email?.toLowerCase()===m.email.toLowerCase())):[];
   const ws = weekStart(new Date());
-  return head('Team', 'People, app access and this week’s workload', `${canAdmin() && cloud.on ? '<button class="btn" data-act="inviteUser">✉ Invite user</button>' : ''}<button class="btn primary" data-act="newTech">＋ Team member</button>`) + `<div class="grid g3">${db.techs.filter(t => state.div === 'all' || t.division === state.div).map(t => {
+  return head(filterGroup?teamGroups[group]:'Team', 'People, app access and this week’s workload', `${canAdmin() && cloud.on ? '<button class="btn" data-act="inviteUser">✉ Invite user</button>' : ''}<button class="btn primary" data-act="newTech">＋ Team member</button>`) + `<div class="grid g3">${others.map(m=>`<div class="card"><div class="card-b"><b>${esc(m.name||m.email)}</b><p>${esc(ROLE_LABEL[m.role]||m.role)}</p>${esc(m.email)}</div></div>`).join('')+(people.length||others.length?'':'<div class="empty">No members in this group yet.</div>')+people.map(t => {
     const wk = db.jobs.filter(j => j.techIds.includes(t.id) && j.start && new Date(j.start) >= ws && new Date(j.start) < addDays(ws, 7)), hrs = wk.reduce((s, j) => s + num(j.duration), 0);
     const today = db.jobs.filter(j => j.techIds.includes(t.id) && j.start && sameDay(j.start, new Date()));
     const cur = today.find(j => ['enroute', 'inprogress'].includes(j.status));
@@ -2312,7 +2327,7 @@ async function loadCompanyAccess(){
 ROUTES.settings = () => {
   const s = db.settings;
   const f = (k, l, type = 'text', step) => `<label class="f">${l}<input class="inp" type="${type}" ${step ? `step="${step}"` : ''} data-act-input="setting" data-k="${k}" value="${esc(s[k])}"></label>`;
-  return head('Settings', 'Company info, tax, financing and backups') + `
+  return head('Settings', 'Company info, tax, financing and backups') + `<div class="row mb">${appInstall()}${canAdmin()?'<a class="btn" href="#/photoSetup">Required photos</a><a class="btn" href="#/coverage">Warranty packages</a>':''}</div>
   <div class="grid g2">
     <div class="card"><div class="card-h"><h3>Company</h3>${cloud.on && cloud.company && !cloud.company.home ? '<span class="pill brand">Your Tasquill workspace</span>' : ''}</div><div class="card-b form">
       <div class="qb-ph full"><div class="th">${/^https:\/\//.test(s.logo || '') ? `<img src="${esc(s.logo)}" alt="">` : '<span>No logo</span>'}</div><div class="bd"><b>Logo</b><span class="small muted">Shown in the customer portal, proposals and emails. PNG with a transparent background works best.</span><div class="row">${canAdmin() || !cloud.on ? upBtn('company.logo') : ''}${s.logo && canAdmin() ? '<button class="btn sm ghost" data-act="coLogoDel">Remove</button>' : ''}</div></div></div>
@@ -2323,9 +2338,6 @@ ROUTES.settings = () => {
         <label class="check"><input type="checkbox" data-act-input="settingBool" data-k="paymentsEnabled" ${s.paymentsEnabled ? 'checked' : ''}><span><b>Accept card / ACH payments (Stripe)</b> in the portal</span></label>
         <p class="small muted">Needs your Stripe keys (below, in <b>Integration keys</b>). When off, customers can still view, sign and approve; they just won’t see the Pay button.</p>
         <label class="f">Other payment methods (shown in the portal)<textarea class="inp" data-act-input="setting" data-k="payInstructions" placeholder="e.g. Zelle: payments@yourcompany.com · Checks payable to ${esc(s.company || 'your company')}">${esc(s.payInstructions || '')}</textarea></label>
-      </div></div>
-      <div class="card mb"><div class="card-h"><h3>📷 Required photos</h3></div><div class="card-b"><p class="small muted">One photo per line. Start a line with <code>?</code> to make it optional. Jobs can’t be completed until every required photo is taken. Adjust to your financier’s checklist (PPA / lease / loan).</p>
-        ${['survey', 'solar', 'hvac', 'roofing'].map(k => `<label class="f mt">${PHOTO_PACKS[k]}<textarea class="inp" style="min-height:${k === 'roofing' ? 70 : 150}px;font-size:12.5px" data-act-input="photoReqs" data-k="${k}" ${canAdmin() ? '' : 'disabled'} placeholder="${k === 'roofing' ? 'No checklist yet — add lines to enable one' : ''}">${esc(((db.settings.photoReqs && db.settings.photoReqs[k]) || PHOTO_DEFAULTS[k] || []).join('\n'))}</textarea></label>`).join('')}
       </div></div>
       <div class="card"><div class="card-h"><h3>Tax & financing</h3></div><div class="card-b form">${f('taxRate', 'Sales tax (%)', 'number', '0.01')}${f('apr', 'Financing APR (%)', 'number', '0.01')}${f('term', 'Term (months)', 'number')}</div></div>
       ${cloud.on ? `<div class="card mt"><div class="card-h"><h3>HighLevel (SMS, email & calls)</h3><span class="pill ${ghlOn() ? 'ok' : ''}">${ghlOn() ? 'Connected' : 'Not connected'}</span></div><div class="card-b">
@@ -2595,7 +2607,7 @@ ROUTES.tasks = () => {
 };
 
 /* ───────────── Búsqueda / paleta de comandos ───────────── */
-function openPalette() {
+function openPalette() { if(compactRole())return;
   const pages = NAV.filter(n => n[0] !== 'sec').map(n => ({ label: n[2], type: 'Page', go: '#/' + n[0] }));
   const actions = [['New deal', 'newLead'], ['New customer', 'newCustomer'], ['New proposal', 'newEstimate'], ['New job', 'newJob'], ['New invoice', 'newInvoice']].map(([label, act]) => ({ label: '＋ ' + label, type: 'Action', act }));
   const records = () => [
@@ -2860,7 +2872,8 @@ const INPUT = {
   setting: el => { db.settings[el.dataset.k] = el.type === 'number' ? num(el.value) : el.value; save(); if(el.dataset.k==='brandColor') portalChrome(); },
   calc: el => { const [g, k] = el.dataset.k.split('.'); state.tools[g][k] = num(el.value); const pos = el.dataset.k; render(); const n = $(`[data-k="${pos}"]`); if (n) { n.focus(); } },
   reqPhoto: async el => {
-    const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = photoReqs(pack, j).find(r => r.id === el.dataset.req), files = [...el.files];
+    const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = el.dataset.req==="extra-shot"?{id:"extra-shot",label:"Project photo"}:photoReqs(pack, j).find(r => r.id === el.dataset.req), files = [...el.files];
+    if(compactRole()&&(!compactAllowed("photos")||!myWorkRows().includes(j)))return;
     if (!req || !files.length) return;
     const lbl = el.closest('label'); if (lbl) lbl.firstChild.textContent = '⏳ Uploading… ';
     let n = 0; for (const f of files) { try { await savePhoto(j, req, f, pack); n++; } catch (e) { toast('Photo not saved: ' + (e.message || e)); } }
@@ -2927,7 +2940,7 @@ const isStandalone = () => matchMedia('(display-mode: standalone)').matches || n
 const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 function renderInstall() {
   const b = $('#installBtn'); if (!b) return;
-  b.hidden = isStandalone() || !(installEvt || isIOS() || /android/i.test(navigator.userAgent));
+  b.hidden = isStandalone();
 }
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; renderInstall(); });
 window.addEventListener('appinstalled', () => { installEvt = null; renderInstall(); toast('Tasquill installed ✓'); });
@@ -3005,7 +3018,7 @@ function renderUserBox() {
   } else if (CFG.url) b.innerHTML = `<div class="me-box"><span class="me-av" aria-hidden="true">D</span><div class="me-txt"><div class="me-name">Demo mode</div><div class="me-role"><button class="btn ghost sm" data-act="exitDemo" style="padding:0;min-height:0">Sign in</button></div></div><div class="me-acts">${theme}</div></div>`;
   else b.innerHTML = `<div class="me-box"><div class="me-txt"></div><div class="me-acts">${theme}</div></div>`;
 }
-function start() { p3Init(); p4Init(); setTimeout(() => permitSweep().then(rebateSweep).catch(() => {}), 4000); if (!window.__psTimer) window.__psTimer = setInterval(() => permitSweep().then(rebateSweep).catch(() => {}), 600000); if (cloud.on) { setTimeout(() => { uqRefresh(); uqFlush(); }, 2500); if (!window.__uqTimer) window.__uqTimer = setInterval(() => uqFlush(), 120000); } if (cloud.on) cloud.sb.from('opsboss_members').select('name,email').then(({ data }) => { cloud.members = data || []; renderUserBox(); }); setTimeout(alertScan, 4000); if (!window.__alTimer) window.__alTimer = setInterval(alertScan, 30 * 60 * 1000); renderUserBox(); renderInstall(); render(); setTimeout(processPortal, 1200); setTimeout(processGhlLeads, 1400); setTimeout(wfTimers, 1500); if (!window.__wfTimer) window.__wfTimer = setInterval(wfTimers, 60 * 1000); }
+function start() { p3Init(); p4Init(); setTimeout(() => permitSweep().then(rebateSweep).catch(() => {}), 4000); if (!window.__psTimer) window.__psTimer = setInterval(() => permitSweep().then(rebateSweep).catch(() => {}), 600000); if (cloud.on) { setTimeout(() => { uqRefresh(); uqFlush(); }, 2500); if (!window.__uqTimer) window.__uqTimer = setInterval(() => uqFlush(), 120000); } if (cloud.on) cloud.sb.from('opsboss_members').select('name,email,role').then(({ data }) => { cloud.members = data || []; renderUserBox(); if(location.hash.startsWith("#/team/"))render(); }); setTimeout(alertScan, 4000); if (!window.__alTimer) window.__alTimer = setInterval(alertScan, 30 * 60 * 1000); renderUserBox(); renderInstall(); render(); setTimeout(processPortal, 1200); setTimeout(processGhlLeads, 1400); setTimeout(wfTimers, 1500); if (!window.__wfTimer) window.__wfTimer = setInterval(wfTimers, 60 * 1000); }
 function authScreen(mode = 'login', msg = '', kind = 'bad') {
   const el = $('#auth'); el.hidden = false;
   const logo = `<div class="logo" style="width:44px;height:44px">${LOGO_GLYPH}</div>`;
@@ -3947,8 +3960,6 @@ function p4SettingsCard() {
   return `<div class="card mt"><div class="card-h"><h3>Field, handover & warranties</h3></div><div class="card-b">
     <p class="small muted">Serial numbers the crew must record before handover (one per line).</p>
     ${['solar', 'hvac', 'roofing'].map(k => `<label class="f mt">${DIV[k].name} — required serials<textarea class="inp" style="min-height:70px;font-size:12.5px" data-act-input="p4Serials" data-k="${k}" ${dis}>${esc((s.serialReqs[k] || []).join('\n'))}</textarea></label>`).join('')}
-    <p class="small muted mt">Warranties started automatically when an installation is completed. One per line: <code>Name | Provider | Years | register</code> (add “register” when the manufacturer requires registration).</p>
-    ${['solar', 'hvac', 'roofing'].map(k => `<label class="f mt">${DIV[k].name} — warranties<textarea class="inp" style="min-height:90px;font-size:12.5px" data-act-input="p4Warr" data-k="${k}" ${dis}>${esc((s.warrantyDefaults[k] || []).map(w => [w[0], w[1], w[2], w[3] ? 'register' : ''].filter(x => x !== '').join(' | ')).join('\n'))}</textarea></label>`).join('')}
     ${canRates() ? `<div class="form mt"><label class="f">Service labor rate charged to customers ($/h)<input class="inp" type="number" data-act-input="setting" data-k="serviceRate" value="${esc(s.serviceRate)}" ${dis}></label><label class="f">Parts markup on service invoices (%)<input class="inp" type="number" data-act-input="setting" data-k="partsMarkup" value="${esc(s.partsMarkup)}" ${dis}></label><label class="f">Default loaded labor cost ($/h)<input class="inp" type="number" data-act-input="setting" data-k="laborRate" value="${esc(s.laborRate || 45)}" ${dis}></label></div>` : ''}
   </div></div>`;
 }
@@ -4964,6 +4975,7 @@ function pvCard(l, P) {
   </div>`;
 }
 function moveLeadStage(l, to) {
+  if(isSales()&&!myWorkRows().includes(l))return false;
   if (!l || l.stage === to || to === '__other') return false;
   const need = stageNeeds(l, to);
   if (need.length) { stageRulesModal(l, to, need, () => { if (moveLeadStage(l, to)) { render(); toast('Moved to ' + leadStageName(l)); } }); return false; }
@@ -4996,7 +5008,7 @@ function pvHeader(pk, P, all, leads) {
   const open = leads.filter(l => !CLOSED.includes(l.stage)), stale = open.filter(l => ageCls(l) === 'bad').length, lateN = open.filter(l => { const n = nextStep(l); return n && n.late; }).length;
   const pipes = Object.entries(PIPELINES).map(([k, v]) => [k, v.name, db.leads.filter(l => k === 'marketing' || !v.division ? divOK(l) : true).filter(l => leadPipe(l) === k && !CLOSED.includes(l.stage)).length]);
   return `<div class="hs-head">
-    <div class="hs-row1"><h1 class="hs-title">Pipeline <select class="hs-btn hs-pipe" data-act-input="pvPipe" aria-label="Change pipeline" title="Change pipeline">${pipes.map(([k, n, c]) => `<option value="${esc(k)}" ${k === pk ? 'selected' : ''}>${esc(n)} (${c})</option>`).join('')}</select></h1>
+    <div class="hs-row1"><h1 class="hs-title">Pipeline <span class="pipePick"><select class="hs-btn hs-pipe" data-act-input="pvPipe" aria-label="Change pipeline" title="Change pipeline">${pipes.map(([k, n, c]) => `<option value="${esc(k)}" ${k === pk ? 'selected' : ''}>${esc(n)} (${c})</option>`).join('')}</select></span></h1>
       <div class="row" style="gap:8px"><div class="hs-menu"><button class="hs-icon" data-act="hsMenu" data-m="more" title="More" aria-label="More">${ico('more')}</button>${state.hsMenu === 'more' ? `<div class="hs-dd">${canEditSettings() ? '<a href="#/pipelinesEdit">Edit pipelines & stages</a>' : ''}<button data-act="pvExport">Export these deals (CSV)</button>${['owner', 'admin'].includes(cloud.role) || !cloud.on ? '<a href="#/settings">Import from HubSpot…</a>' : ''}</div>` : ''}</div>
       <div class="hs-menu">${canEditSettings() ? `<a class="btn" href="#/pipelinesEdit">${ico('edit')} Edit stages</a>` : ''}<button class="btn primary hs-add" data-act="hsMenu" data-m="add" aria-haspopup="menu">${ico('plus')} New deal</button>${state.hsMenu === 'add' ? `<div class="hs-dd right"><button data-act="newLead" data-pipe="${pk}">Create deal</button>${['owner', 'admin'].includes(cloud.role) || !cloud.on ? '<a href="#/settings">Import from HubSpot</a>' : ''}</div>` : ''}</div></div></div>
     <div class="hs-tabs"><button class="hs-tab ${!active ? 'on' : ''}" data-act="pvClear">All deals</button>${views.map(v => `<span class="hs-tab ${cur === v ? 'on' : ''}"><button data-act="pvApplyView" data-name="${esc(v.name)}">${esc(v.name)}</button><button class="x" data-act="pvDelView" data-name="${esc(v.name)}" title="Delete view">×</button></span>`).join('')}<button class="hs-tab add" data-act="pvSaveView" title="Save the current filters as a view">＋</button></div>
@@ -5229,7 +5241,7 @@ function docsCard(kind, rec, compact) {
 }
 const docRec = (kind, id) => kind === 'lead' ? db.leads.find(x => x.id === id) : db.jobs.find(x => x.id === id);
 async function docUpload(input) {
-  const kind = input.dataset.docUpload, rec = docRec(kind, input.dataset.id); if (!rec) return;
+  const kind = input.dataset.docUpload, rec = docRec(kind, input.dataset.id); if(compactRole()&&(!isSales()||kind!=="lead"||!myWorkRows().includes(rec)))return; if (!rec) return;
   if (!cloud.on) { toast('Sign in to upload documents'); input.value = ''; return; }
   const files = [...input.files]; input.value = '';
   await docUploadFiles(kind, rec, files, input.dataset.docCat || '');
@@ -5396,7 +5408,7 @@ async function gcalOverlay() {
 }
 
 /* ═════════════ Paquetes de fotos por tipo (site survey, solar, HVAC, roofing) ═════════════ */
-const PHOTO_PACKS = { survey: 'Site survey', solar: 'Solar install', hvac: 'HVAC install', roofing: 'Roofing' };
+const PHOTO_PACKS = { survey: 'Site survey', solar: 'Solar install', hvac: 'HVAC install', roofing: 'Roofing', electrical:'Electrical' };
 PHOTO_DEFAULTS.survey = PHOTO_DEFAULTS.survey || [
   'Front of house (address visible)',
   'Roof — each plane / array area',
@@ -8434,13 +8446,14 @@ function navBadges() {
   return { service: (db.tickets || []).filter(t => t.status === 'new').length, tasks: (db.tasks || []).filter(t => !t.done && !t.archived && t.due <= today).length, schedule: db.jobs.filter(j => j.status === 'unscheduled').length, invoices: db.invoices.filter(i => invStatus(i) === 'overdue').length, leads: db.leads.filter(l => l.stage === 'new').length, permits: db.permits.filter(p => ['todo', 'rejected'].includes(p.status)).length, exceptions: exN, money: exN, runs: (db.runs || []).filter(r => r.status === 'error').length };
 }
 let navOpen = null;
-function renderNav() {
+function renderNav() { if(compactRole())return compactNav();
+  const foot=$("#footSettings");if(foot)foot.href=routeAllowed("settings")?"#/settings":"#/me";
   const route = (location.hash.slice(2).split('?')[0] || 'home').split('/')[0], active = navActive(route), B = navBadges();
   if (!navOpen) { navOpen = {}; try { navOpen = JSON.parse(localStorage.getItem('tasquill.navOpen') || '{}') || {}; } catch (e) { navOpen = {}; } }
   const link = (r, sub) => `<a href="#/${r}" class="${active === r ? 'active' : ''}"${active === r ? ' aria-current="page"' : ''}>${sub ? '' : `<span class="ic">${ico(NAV_ICON[r] || 'more')}</span>`}<span>${NAV_LABEL[r] || (NAV_ITEMS[r] ? NAV_ITEMS[r][2] : r)}</span>${B[r] ? `<span class="badge" aria-label="${B[r]} pending">${B[r]}</span>` : ''}</a>`;
   const g1 = ['home', 'schedule', 'pipeline'].filter(navOK), g2 = ['customers', 'estimates', 'jobs', 'invoices', 'pricebook'].filter(navOK);
   const groups = NAV_GROUPS.map(g => ({ ...g, items: g.items.filter(navOK) })).filter(g => g.items.length);
-  const grp = g => { const has = g.items.includes(active), open = state.navG === undefined ? has : state.navG === g.k; return `<details class="nav-g${has ? ' has-active' : ''}" data-navg="${g.k}" ${open ? 'open' : ''}><summary><span class="ic">${ico(g.ic)}</span><span>${g.label}</span><span class="chev">${ico('chev')}</span></summary><div class="sub">${g.items.map(r => link(r, true)).join('')}</div></details>`; };
+  const grp = g => { const has = g.items.includes(active), open = state.navG === undefined ? has : state.navG === g.k; return `<details class="nav-g${has ? ' has-active' : ''}" data-navg="${g.k}" ${open ? 'open' : ''}><summary><span class="ic">${ico(g.ic)}</span><span>${g.label}</span><span class="chev">${ico('chev')}</span></summary><div class="sub">${g.items.map(r => link(r, true)+(r==='team'?teamLinks():'')).join('')}</div></details>`; };
   $('#nav').innerHTML = g1.map(r => link(r)).join('') + (g1.length && g2.length ? '<div class="nav-sep" role="separator"></div>' : '') + g2.map(r => link(r)).join('') + (groups.length ? '<div class="nav-sep" role="separator"></div>' : '') + groups.map(grp).join('');
   $$('#nav .nav-g').forEach(d => { d.ontoggle = () => { const k = d.dataset.navg; if (d.open) { state.navG = k; $$('#nav .nav-g').forEach(o => { if (o !== d && o.open) o.open = false; }); } else if (state.navG === k) state.navG = null; }; });
   $('#divFilter').innerHTML = [['all', 'All'], ...divOptions()].map(([k, v]) => `<button data-div="${k}" class="${state.div === k ? 'on' : ''}" aria-pressed="${state.div === k}">${k !== 'all' ? `<span class="div-dot d-${k}"></span> ` : ''}${v}</button>`).join('');
@@ -8458,7 +8471,7 @@ function renderNav() {
 // ── Chats panel (right): conversations from HighLevel replies, messages to send and website leads ──
 const chatState = { ch: 'all', unread: false };
 const chatOpenPref = () => { try { const v = localStorage.getItem('tasquill.chats'); return v === null ? null : v === '1'; } catch (e) { return null; } };
-const chatAllowed = () => !cloud.on || !['sub'].includes(cloud.role);
+const chatAllowed = () => !cloud.on || !['sub','sales'].includes(cloud.role);
 function chatThreads() {
   const by = {}, add = (key, m) => { (by[key] = by[key] || { key, cid: m.cid || '', name: m.name, msgs: [] }).msgs.push(m); };
   (db.tasks || []).forEach(t => {
@@ -9368,7 +9381,7 @@ function custPicker(box, { value, onPick, placeholder }) {
   let items = [], sel = 0;
   const draw = () => {
     const q = inp.value.trim().toLowerCase(), qd = digits(q);
-    const hits = q ? db.customers.filter(c => (c.name || '').toLowerCase().includes(q) || (c.email || '').toLowerCase().includes(q) || (qd.length >= 3 && digits(c.phone).includes(qd))).slice(0, 8) : db.customers.slice(0, 6);
+    const hits = q ? pickerCustomers().filter(c => (c.name || '').toLowerCase().includes(q) || (c.email || '').toLowerCase().includes(q) || (qd.length >= 3 && digits(c.phone).includes(qd))).slice(0, 8) : pickerCustomers().slice(0, 6);
     items = [...hits.map(c => ({ c })), { neu: true }]; sel = Math.min(sel, items.length - 1);
     list.innerHTML = items.map((x, i) => x.neu ? `<button type="button" class="cp-it new ${i === sel ? 'on' : ''}" data-i="${i}">${ico('userPlus')}<span><b>New customer${q ? ` “${esc(inp.value.trim())}”` : ''}</b><span class="small muted">Add their details below</span></span></button>` : `<button type="button" class="cp-it ${i === sel ? 'on' : ''}" data-i="${i}"><span class="av">${esc((x.c.name || '?').split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase())}</span><span><b>${esc(x.c.name)}</b><span class="small muted">${esc([x.c.phone, x.c.email, x.c.city].filter(Boolean).join(' · '))}</span></span></button>`).join('');
     list.hidden = false;
@@ -9421,7 +9434,7 @@ function leadFormUX(root, l, isNew) {
 /* ── Proposals sustituye a Estimates. Nexis Power (empresa interna) cotiza fuera de Tasquill. ── */
 const NEXIS_ROI='https://portal.nexispower.com/admin/pricing?tab=roi';
 function nexisProposals() {
-  if (propsOn() || cloud.company?.home!==true || !cloud.role || (cloud.acting?.id && cloud.acting.id!==cloud.company.id)) return false;
+  if (compactRole() || propsOn() || cloud.company?.home!==true || !cloud.role || (cloud.acting?.id && cloud.acting.id!==cloud.company.id)) return false;
   const allowed=roleAllowList();
   return allowed ? allowed.includes('estimates') : !(ROLE_DENY[cloud.role]||[]).includes('estimates');
 }
@@ -9685,7 +9698,7 @@ function photoEditor(src, { title = 'Edit photo', saveLabel = 'Save photo' } = {
 }
 // Al tomar una foto: se abre el editor (opcional) y luego se guarda con el sello de siempre.
 { const _rp = INPUT.reqPhoto; INPUT.reqPhoto = async el => {
-  const files = [...(el.files || [])]; if (files.length !== 1 || db.settings.photoEditOff) return _rp(el);
+  const files = [...(el.files || [])]; if (compactRole() || files.length !== 1 || db.settings.photoEditOff) return _rp(el);
   const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = photoReqs(pack, j).find(r => r.id === el.dataset.req); if (!j || !req) return;
   const blob = await photoEditor(files[0], { title: req.label, saveLabel: 'Save photo' });
   el.value = ''; if (!blob) return;
@@ -9763,7 +9776,7 @@ const INTEG = [
   { k: 'ghl', name: 'HighLevel', ic: 'sms', color: '#155eef', scope: 'co', roles: ['owner', 'admin'], what: 'Texts go out from the company number, and new HighLevel leads land in the pipeline.' },
   { k: 'hubspot', name: 'HubSpot', ic: 'plug', color: '#ff7a59', scope: 'co', roles: ['owner', 'admin'], what: 'Import contacts and deals from HubSpot.' },
 ];
-const integFor = () => INTEG.filter(x => x.scope === 'me' ? cloud.role !== 'customer' : (!cloud.on || x.roles.includes(cloud.role)));
+const integFor = () => INTEG.filter(x => compactRole()?(x.k==='gcal'?(isSales()||fieldAccess('calendar')):isSales()&&['gmail','outlook'].includes(x.k)):x.scope === 'me' ? cloud.role !== 'customer' : (!cloud.on || x.roles.includes(cloud.role)));
 const iState = {};
 function integCard(x) {
   const s = iState[x.k], on = s && s.connected, pill = !cloud.on ? '<span class="pill">Sign in</span>' : !s ? '<span class="pill">Checking…</span>' : s.error ? '<span class="pill bad">Error</span>' : on ? '<span class="pill ok">● Connected</span>' : s.configured === false ? '<span class="pill">Coming soon</span>' : '<span class="pill">Not connected</span>';
@@ -9849,7 +9862,7 @@ const MAIL_QUICK = [
   ['Scheduling', 'Hi {first},\n\nWe’re ready to schedule your project. What days work best for you this week or next?\n\nThanks,\n{me}\n{company}'],
 ];
 ACT.ctEmail = async el => {
-  const c = byId('customers', el.dataset.id); if (!c || !c.email) return;
+  const c = byId('customers', el.dataset.id); if(isSales()&&!pickerCustomers().includes(c))return; if (!c || !c.email) return;
   if (cloud.on) await connStatus();
   const via = mailOn(), fill = t => t.replace(/\{first\}/g, (c.name || '').split(' ')[0]).replace(/\{me\}/g, (repName() || '').split(' ')[0] || 'The team').replace(/\{company\}/g, db.settings.company || '');
   modal({ title: `Email ${esc(c.name)}`, body: `<div class="small muted mb">To ${esc(c.email)} · ${via ? `from your ${via === 'gmail' ? 'Gmail' : 'Outlook'}` : `opens your email app${cloud.on ? ' — <a href="#/integrations" data-dismiss>connect Gmail or Outlook</a> to send from here' : ''}`}</div>
@@ -11574,7 +11587,7 @@ function portalChrome() {
   const bell = $('#bellBtn'); if (bell) bell.classList.toggle('has-dot', !$('#bellN').hidden);
 }
 // Barra inferior móvil: Home, Conversations, Search, Calendar, Apps.
-{ const _rn2 = renderNav; renderNav = function () {
+{ const _rn2 = renderNav; renderNav = function () { if(compactRole())return compactNav();
   _rn2.apply(this, arguments);
   bindNavSearch();
   const tb = $('#tabbar'); if (tb) {
@@ -11680,7 +11693,8 @@ function mobileAgenda(today = ymd(new Date())) {
   for (const a of db.appts || []) {
     if (a.status !== 'booked' || !onDay(a.start)) continue;
     const lead = leads.get(a.leadId);
-    if (state.div !== 'all' && (!lead || !divOK(lead))) continue;
+    if (!compactRole() && state.div !== 'all' && (!lead || !divOK(lead))) continue;
+    if(compactRole()&&lead&&isSales()&&lead.owner!==rep)continue;
     if (own && (a.techId || (cloud.role === 'sales' && lead?.owner)) !== rep) continue;
     const deal = lead && navOK('deal') && (!own || lead.owner === rep);
     rows.push({start:a.start, label:a.title || (deal && lead.title) || 'Visit', href:deal ? '#/deal/'+encodeURIComponent(lead.id) : '#/schedule'});
@@ -11820,7 +11834,7 @@ const canSeeProfiles = () => !cloud.on || isAgency() || ['owner', 'admin'].inclu
 const SET_SOON = { email: 'Email Services', phone: 'Phone System', whatsapp: 'WhatsApp', objects: 'Objects', fields: 'Custom Fields', values: 'Custom Values', import: 'Import Data', scoring: 'Manage Scoring', domains: 'Domains & URL Redirects', tracking: 'External Tracking', tags: 'Tags', labs: 'Labs', brand: 'Brand Boards' };
 function setNavGroups() {
   const g = [
-    ['My business', [['bizprofile', 'Business Profile', 'home'], ['myprofile', 'My Profile', 'users'], ['settings', 'Company & billing', 'settings'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield'], ['pipelinesEdit', 'Opportunities & Pipelines', 'pipeline']]],
+    ['My business', [['bizprofile', 'Business Profile', 'home'], ['myprofile', 'My Profile', 'users'], ['settings', 'Company & billing', 'settings'], ['coverage','Warranty packages','shield'], ['photoSetup','Required photos','camera'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield'], ['pipelinesEdit', 'Opportunities & Pipelines', 'pipeline']]],
     ['Business services', [['integrations', 'Calendars & accounts', 'calendar'], ['setsoon/email', 'Email Services', 'mail'], ['setsoon/phone', 'Phone System', 'phone'], ['setsoon/whatsapp', 'WhatsApp', 'chat']]],
     ['Other settings', [['setsoon/fields', 'Custom Fields', 'form'], ['setsoon/values', 'Custom Values', 'form'], ['setsoon/import', 'Import Data', 'file'], ['setsoon/tags', 'Tags', 'star'], ['setsoon/scoring', 'Manage Scoring', 'chart'], ['setsoon/objects', 'Objects', 'book'], ['setsoon/domains', 'Domains & URL Redirects', 'globe'], ['setsoon/tracking', 'External Tracking', 'code'], ['setsoon/brand', 'Brand Boards', 'star'], ['setsoon/labs', 'Labs', 'sparkle']]],
   ];
@@ -12908,5 +12922,163 @@ function calApptCands(wf) {
 
 /* ── Ficha del contacto: botón "Book appointment" en la pestaña Appointments ── */
 Object.assign(ACT, { ctApptNew: el => calApptModal(null, { customerId: el.dataset.id }) });
+
+// Settings use the original checklist and handover formats for compatibility.
+const appInstall = () => isStandalone() ? '<span class="pill ok">App installed</span>' : '<button class="btn" id="installBtn">Install app</button>';
+function packageRow(w, row, enabled=true) {
+  const [name,provider,years,reg] = row;
+  return `<div class="pkgRow">
+  ${w?`<label><input type="checkbox" data-included ${enabled?'checked':''}> Include</label>`:''}
+  <label class="f">${w?'Warranty':'Photo'}<input class="inp" data-name value="${esc(name)}" placeholder="${w?'Workmanship':'Example – panel label'}"></label>
+  ${w?`<label class="f">Provider<input class="inp" data-provider value="${esc(provider||'')}"></label>
+  <label class="f">Years<input data-years type="number" min="1" step="1" class="inp" value="${esc(years??'')}"></label>
+  <label><input type="checkbox" data-reg ${reg?'checked':''}> Registration required</label>`:
+  `<label class="f">Requirement<select class="inp" data-mode><option>Required</option><option ${provider?'selected':''}>Optional</option></select></label>`}
+  <button type="button" class="btn sm" data-act="pkgRemove">Remove</button></div>`;
+}
+function packageList(w,k) {
+  const s=db.settings;
+  const rows=w?(s.warrantyDefaults?.[k]||[]):photoReqs(k).map(r=>[r.label,!r.required]);
+  const off=w?s.warrantyOff?.[k]||[]:[];
+  return `<details class="card mb" data-packedit="${k}" data-kind="${w?'w':'p'}"><summary class="card-h"><b>${PHOTO_PACKS[k]}</b><span class="pill">${w?rows.length+' included':rows.filter(a=>!a[1]).length+' required'} ▾</span></summary>
+  <fieldset class="card-b" style="border:0;min-width:0" ${canAdmin()?'':'disabled'}>
+  <div class="pkgRows">${rows.map(r=>packageRow(w,r)).join('')}${off.map(r=>packageRow(w,r,false)).join('')}</div>
+  <div class="row mt"><button class="btn" data-act="pkgAdd">＋ Add ${w?'warranty':'photo'}</button>
+  <button class="btn primary" data-act="pkgSave">Save package</button></div></fieldset></details>`;
+}
+function packagePage(w){
+  return setWrap(w?'coverage':'photoSetup',head(w?'Warranty packages':'Required photos',w?'Choose coverage for each service. Selected warranties start when the installation is completed.':'Choose the shots your crew needs. Required photos block completion. Changes also affect open projects.')+
+  Object.keys(PHOTO_PACKS).filter(k=>!w||k!=='survey').map(k=>packageList(w,k)).join(''));
+}
+ROUTES.coverage=()=>packagePage(true);
+ROUTES.photoSetup=()=>packagePage(false);
+ACT.pkgRemove=el=>{if(canAdmin())el.closest('.pkgRow').remove()};
+ACT.pkgAdd=el=>{
+  if(!canAdmin())return;
+  const box=el.closest('[data-packedit]'),rows=$('.pkgRows',box);
+  rows.insertAdjacentHTML('beforeend',packageRow(box.dataset.kind==='w',['']));
+  rows.lastElementChild.querySelector('[data-name]').focus();
+};
+ACT.pkgSave=el=>{
+  if(!canAdmin())return;
+  const box=el.closest('[data-packedit]'),k=box.dataset.packedit,w=box.dataset.kind==='w',s=db.settings;
+  const rows=[],off=[],seen=new Set();
+  for(const r of $$('.pkgRow',box)){
+    const n=$('[data-name]',r).value.trim(), provider=w?$('[data-provider]',r).value.trim():'';
+    const key=w?JSON.stringify([n,provider]).toLowerCase():pslug(n);
+    if(!n||!key||(!w&&key==='extra-shot')||seen.has(key)||(!w&&n.startsWith('?')))return toast('Use distinct, non-empty names');
+    seen.add(key);
+    if(w){
+      const y=Number($('[data-years]',r).value);
+      if(!provider||!Number.isInteger(y)||y<1||y>999)return toast('Enter a provider and whole years from 1 to 999');
+      ($('[data-included]',r).checked?rows:off).push([n,provider,y,$('[data-reg]',r).checked]);
+    }else rows.push(($('[data-mode]',r).value==='Optional'?'? ':'')+n);
+  }
+  if(w){(s.warrantyDefaults||={})[k]=rows;(s.warrantyOff||={})[k]=off}
+  else (s.photoReqs||={})[k]=rows;
+  save();box.outerHTML=packageList(w,k).replace('<details ','<details open ');toast('Package saved');
+};
+const teamGroups={sales:'Sales Reps',sub:'Subs',ops:'Ops'};
+function teamGroup(t){
+  const access=t.email&&(cloud.members||[]).find(m=>m.email&&m.email.toLowerCase()===t.email.toLowerCase());
+  const role=String(access?.role||t.role||'').toLowerCase();
+  return /^(sub|contractor|subcontractor)\b/.test(role)||(!access&&t.contractor)?'sub':/sales|setter|closer|representative|^rep$/.test(role)?'sales':
+    /ops|operation|office|scheduler|permit|project manager|dispatcher|purchasing/.test(role)?'ops':'';
+}
+function teamLinks(){
+  return (canAdmin()?`<a href="#/team" data-act="teamPlus"><span>＋ Add member</span></a>`:'')+
+    Object.entries(teamGroups).map(([k,v])=>`<a href="#/team/${k}"><span>${v}</span></a>`).join('');
+}
+ACT.teamPlus=()=>{if(canAdmin())cloud.on?inviteModal(null):techModal()};
+
+
+function compactRole(){return cloud.on&&['sales','sub'].includes(cloud.role)}
+function fieldAccess(k){return (cloud.perms||['projects','calendar','photos']).includes(k)}
+function myWorkRows(){
+  const t=cloud.techId;
+  if(!t||!compactRole())return [];
+  return isSales()?db.leads.filter(l=>l.owner===t&&!l.archived):
+    db.jobs.filter(j=>!j.archived&&Array.isArray(j.techIds)&&j.techIds.includes(t)).sort((a,b)=>String(a.start||'z').localeCompare(String(b.start||'z')));
+}
+function pickerCustomers(){
+  if(!isSales())return db.customers;
+  const ids=new Set(myWorkRows().map(l=>l.customerId));
+  return db.customers.filter(c=>ids.has(c.id));
+}
+function workCalendar(){
+  const days=Array.from({length:14},(_,i)=>ymd(addDays(new Date(),i)));
+  return head('My calendar','Next 14 days','<a href="#/integrations" class="btn">Calendar settings</a>')+
+    (days.map(day=>{
+      const items=mobileAgenda(day);
+      return items.length?`<div class="card mb"><div class="card-h"><b>${esc(fDate(parseLocal(day)))}</b></div>${items.map(a=>`<div class="list-item">${esc(new Date(a.start).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))} · ${esc(a.label)}</div>`).join('')}</div>`:'';
+    }).join('')||'<div class="empty">Nothing scheduled in the next 14 days</div>');
+}
+function compactTabs(){
+  const tabs=isSales()?[['home','Deals','pipeline'],['mycomm','Commissions','dollar'],['reports','Reports','chart']]:[['home',fieldAccess('projects')?'Projects':'My work','briefcase']];
+  if(compactAllowed("schedule"))tabs.splice(1,0,["schedule","Calendar","calendar"]);
+  return tabs.filter(([r])=>!(ROLE_DENY[cloud.role]||[]).includes(r)).concat([['integrations','Settings','settings']]);
+}
+function compactAllowed(r){
+  if((ROLE_DENY[cloud.role]||[]).includes(r))return false;
+  if(r==='schedule')return isSales()||fieldAccess('calendar');
+  if(['home','integrations','mywork'].includes(r))return true;
+  return isSales()?['deal','pipeline','mycomm','reports'].includes(r)&&!(r==='deal'&&ROLE_DENY.sales?.includes('pipeline')):
+  (['job','jobs'].includes(r)&&fieldAccess('projects'))||(r==='photos'&&fieldAccess('photos'));
+}
+function compactNav(){
+  const links=compactTabs().map(([r,label,ic])=>`<a href="#/${r}" class="${navParse(location.hash).r===r?'active on':''}">${ico(ic)}<span>${label}</span></a>`).join('');
+  $('#nav').innerHTML=links;$('#tabbar').innerHTML=links;
+}
+function myWorkCard(r){
+  const sales=isSales(), c=cust(r.customerId)||{}, id=esc(r.id), phone=String(c.phone||'').replace(/[^+0-9]/g,'');
+  const addr=[c.address,c.city,c.zip].filter(Boolean).join(', ');
+  const pk=!sales&&photoPackOf(r), st=!sales&&photoStatus(r,pk);
+  const photo=(req,label)=>`<label class="btn">${esc(label)}<input hidden type="file" accept="image/*" capture="environment" data-job="${id}" data-act-input="reqPhoto" data-pack="${pk}" data-req="${esc(req)}"></label>`;
+  return `<article class="card"><div class="card-b">
+    <span class="pill">${esc(sales?leadStageName(r):r.status)}</span><h3>${esc(c.name||r.title)}</h3>
+    <p>${esc(r.title)} · ${sales?money(r.value):esc(r.start?new Date(r.start).toLocaleString():'Unscheduled')}</p>
+    ${sales?`<label class="f">Deal stage<select class="inp" data-act-input="pvStage" data-id="${id}">${stageOptionsForPipe(leadPipe(r)).map(([key,label])=>`<option value="${esc(key)}" ${key===r.stage?'selected':''}>${esc(label)}</option>`).join('')}</select></label><div class="row mt">
+      ${phone?`<a class="btn" href="tel:${phone}">Call</a><a class="btn" href="sms:${phone}">Text</a>`:''}
+      ${c.email?`<button class="btn" data-act="ctEmail" data-id="${esc(c.id)}">Email</button>`:''}
+      <label class="btn primary">Take photo<input hidden type="file" capture="environment" accept="image/*" data-doc-upload="lead" data-id="${id}"></label></div>
+      <p class="small muted mt">${(r.docs||[]).filter(d=>d.type?.startsWith('image/')).length} photos · ${esc(r.next?'Follow up '+r.next:'No follow-up scheduled')}</p>`:
+    `${fieldAccess('projects')&&addr?`<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}" target="_blank" rel="noopener">${esc(addr)} ↗</a>`:''}
+    ${fieldAccess('photos')?`<div class="mt">${photoPacksFor(r).length>1?photoPackTabs(r,pk):''}<b>${st.requiredDone} / ${st.required} required photos</b>
+      <div class="row mt">${photo('extra-shot','Take photo')}</div>
+      ${st.total?`<details class="mt" ${st.missing.length?'open':''}><summary>Photo checklist</summary>${st.reqs.map(q=>`<div class="row mt">${photo(q.id,(st.shots.some(p=>p.reqId===q.id)?'✓ ':q.required?'':'Optional · ')+q.label)}</div>`).join('')}</details>`:''}</div>`:''}
+    ${fieldAccess('projects')?`<button class="btn mt" data-act="fieldNote" data-id="${id}">＋ Add note</button>`:''}`}
+    </div></article>`;
+}
+ACT.fieldNote=el=>{
+  const j=myWorkRows().find(x=>x.id===el.dataset.id);
+  if(!j||isSales()||!fieldAccess('projects'))return;
+  form({title:'Project note',fields:[{k:'note',type:'textarea',label:'Update for the office',required:true,full:true}],onSave(v){
+    if(!myWorkRows().includes(j)||isSales()||!fieldAccess('projects'))return false;
+    j.notes=[j.notes,'['+new Date().toLocaleString()+' · '+myName()+'] '+v.note].filter(Boolean).join('\n');
+    toast('Note added');
+  }});
+};
+function compactPage(route,id){
+  const sales=isSales(), denied=head('Not available','This page is outside your assignments.','<a href="#/home" class="btn">My work</a>');
+  if(!compactAllowed(route))return denied;
+  if(route==='integrations')return head('Settings','Personal connections',appInstall())+
+    '<div class="in-grid">'+integFor().map(integCard).join('')+'</div><button class="btn mt" data-act="signOut">Sign out</button>';
+  if(route==='mycomm')return ROUTES.mycomm();
+  if(route==='schedule')return workCalendar();
+  if(!cloud.techId)return head('Profile needed','Ask an administrator to link your sign-in email to a Team member.');
+  if(sales?!compactAllowed('pipeline'):!fieldAccess('projects')&&!fieldAccess('photos'))return denied;
+  const rows=myWorkRows();
+  if(route==='reports'){
+    const won=rows.filter(l=>leadCat(l)==='won'), open=rows.filter(l=>!['won','lost'].includes(leadCat(l)));
+    return head('My reports','All active and closed deals assigned to me')+`<div class="grid g3">${kpi('Open deals',open.length,money(sumBy(open,l=>num(l.value)))+' pipeline')+kpi('Won',won.length,money(sumBy(won,l=>num(l.value)))+' won')+kpi('Lost',rows.length-open.length-won.length,'')}</div>`;
+  }
+  const detail=['deal','job','photos'].includes(route);
+  const list=detail?rows.filter(r=>r.id===id):rows;
+  if(detail&&!list.length)return denied;
+  return head(sales?'My deals':'My projects','Assigned to me · '+list.length,sales?'<button class="btn primary" data-act="newLead">＋ New deal</button>':'')+
+    '<div class="grid g3 compactCards">'+(list.map(myWorkCard).join('')||'<p class="muted">Nothing assigned yet.</p>')+'</div>';
+}
+
+
 boot();
 })();

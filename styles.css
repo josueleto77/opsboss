@@ -1713,3 +1713,24 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .hs-title{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
 .hs-title .hs-pipe{font:inherit;font-size:clamp(16px,1.35vw,22px);height:auto;max-width:min(68vw,520px);color:var(--text);border-radius:9px;padding:5px 12px}
 @media(max-width:800px){.hs-row1{flex-wrap:wrap}.hs-title{width:100%}.hs-title .hs-pipe{min-width:0;flex:1}}
+
+.pipePick{position:relative;display:inline-flex;min-width:0;max-width:100%}
+.pipePick:after{content:"";position:absolute;right:17px;top:calc(50% - 7px);width:9px;height:9px;transform:rotate(45deg);border:solid currentColor;border-width:0 2px 2px 0;pointer-events:none}
+.hs-title .pipePick .hs-pipe{appearance:none;background:var(--card,#fff);border:1px solid var(--border);min-height:46px;padding:8px 46px 8px 15px;cursor:pointer;touch-action:manipulation;transition:box-shadow .14s,border-color .14s}
+.hs-title .pipePick .hs-pipe:is(:hover,:focus-visible){border-color:var(--brand);box-shadow:0 0 0 4px color-mix(in srgb,var(--brand) 14%,transparent)}
+.pkgRow{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:14px 0;border-bottom:1px solid var(--border);font-size:13px}
+.pkgRow .f{flex:1 1 145px;min-width:0}
+.pkgRow .f:has([data-years]){flex:0 1 85px}
+.pkgRow input[type=checkbox]{accent-color:var(--brand);width:18px;height:18px;vertical-align:middle}
+.pkgRow label,[data-packedit] summary{cursor:pointer}
+.pkgRow:has([data-included]:not(:checked)){background:var(--bg)}
+.compactRole :is(.create-wrap,#navSearch,#navMatches,#fab,#fabMenu,#chats,#searchBtn,#divFilter,#footSettings,.top-right>:not(#syncStatus),#backBtn,.co-head){display:none!important}
+.compactRole .top-right{margin-left:auto}
+.compactRole .compactCards{align-items:start}
+.compactCards .row{flex-wrap:wrap}
+.compactCards .btn{min-height:44px;max-width:100%;white-space:normal;height:auto;overflow-wrap:anywhere;cursor:pointer}
+.compactRole #tabbar a{flex:1}
+.compactRole #nav a{gap:10px}
+.compactCards summary{cursor:pointer;font-weight:600}
+@media(max-width:700px){.compactCards{grid-template-columns:1fr}.pipePick{flex:1}.pkgRow .f:has([data-name]){flex-basis:100%}.compactRole #tabbar{grid-template-columns:repeat(auto-fit,minmax(68px,1fr))}}
+

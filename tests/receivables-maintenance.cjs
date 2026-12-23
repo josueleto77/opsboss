@@ -25,7 +25,7 @@ db=seed();
  form=x=>spec=x;
  const lead={id:'ops-l',customerId:db.customers[0].id,division:'solar',title:'EV charger',stage:'new',pipeline:'solar',value:2500};
  db.leads.push(lead);
- assert.match(ROUTES.pipeline(),/hs-title[^>]*>Pipeline <select/);
+ assert.match(ROUTES.pipeline(),/hs-title[^>]*>Pipeline <span class="pipePick"><select/);
  const count=db.jobs.length;
  ACT.scheduleDeal({dataset:{id:lead.id}});
  assert.equal(spec.fields.find(x=>x.k==='projectService').value,'electrical');
@@ -624,7 +624,7 @@ assert.ok(quickList().some(q=>q.label==='New invoice'));
 cloud.on=true;cloud.role='tech';
 assert.ok(!appMatches('cash flow').some(x=>x[0]==='command'));
 assert.ok(!desktopPins().includes('#/command'));
-cloud.role='sales';cloud.company={home:true};
+cloud.role='sales_manager';cloud.company={home:true};
 assert.ok(quickList().some(q=>q.k==='proposal'));
 db=seed();cloud.on=false;state.div='all';p3Init();p4Init();
 const focusCustomer=db.customers[0];
@@ -719,7 +719,7 @@ assert.equal(db.jobs.length,countBefore+1);
 assert.equal(jobFromEstimate({...signedDemo,id:'invalid',jobId:null,selected:99}),null);
 }
 {
-  cloud.on=true; cloud.role='sales'; cloud.company={home:true};
+  cloud.on=true; cloud.role='sales_manager'; cloud.company={home:true};
   const opened=[];
   window={open:(...args)=>opened.push(args)};
   assert.ok(navOK('estimates'));
@@ -741,7 +741,7 @@ assert.equal(jobFromEstimate({...signedDemo,id:'invalid',jobId:null,selected:99}
   cloud.acting=null;
   cloud.role='tech';
   assert.equal(nexisProposals(),false);
-  cloud.role='sales';cloud.company={home:false};
+  cloud.role='sales_manager';cloud.company={home:false};
   assert.equal(nexisProposals(),false);
   assert.ok(propsOn());
   assert.ok(!dailyPriorities().includes(anchor.href));
@@ -749,6 +749,30 @@ assert.equal(jobFromEstimate({...signedDemo,id:'invalid',jobId:null,selected:99}
   ACT.newEstimate({dataset:{}});
   assert.equal(location.hash,'#/quote');
   assert.equal(opened.length,3);
+}
+{
+db=seed();p3Init();p4Init();applyPipelines();
+cloud.on=true;cloud.role='sales';cloud.techId='abc';cloud.company={home:true};
+const customer=db.customers[0].id;
+db.leads=[{title:'Private deal',owner:'abc',customerId:customer,id:'one',stage:'new',division:'solar',value:55}];
+assert.match(compactPage('home'),/Take photo/);
+assert.match(compactPage('reports'),/Open deals/);
+assert.equal(pickerCustomers().length,1);
+assert.equal(navOK('estimates'),false);
+for(const r of ['finance','team','jobs','settings','quote','agency','users','photoSetup','coverage'])assert.equal(routeAllowed(r),false);
+db.leads[0].owner='other';
+assert.match(compactPage('deal','one'),/Not available/);
+assert.equal(pickerCustomers().length,0);
+cloud.role='sub';cloud.perms=['projects','photos','calendar'];
+db.jobs=[{techIds:['abc'],id:'mine',title:'Work',customerId:customer,division:'solar',status:'scheduled'}];
+assert.match(compactPage('job','mine'),/Add note/);
+assert.match(compactPage('job','other'),/Not available/);
+assert.deepEqual(integFor().map(i=>i.k),['gcal']);
+assert.equal(routeAllowed('mycomm'),false);
+cloud.techId='';assert.equal(myWorkRows().length,0);
+cloud.role='owner';assert.match(ROUTES.coverage(),/data-years/);
+assert.match(ROUTES.photoSetup(),/Optional/);
+assert.match(ROUTES.team('sales'),/Sales Reps/);
 }
 console.log('OK');
 `;
