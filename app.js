@@ -539,6 +539,7 @@ function render() {
     if(compactAllowed(route)){
       if(route==='mycomm')ROUTES['mycomm:after']();
       if(route==='integrations')integLoad();
+      if(route==='schedule'||route==='calendar')personalGoogle();
     }
     return;
   }
@@ -549,6 +550,7 @@ function render() {
   nexisLinks($('#view'));
   if (route==='home' && cloud.on && cloud.sb && !['tech','sub'].includes(myRole())) refreshProposalViews();
   const after = ROUTES[route + ':after']; routeAllowed(route) && after && after(id);
+  if(routeAllowed(route)&&['schedule','calendar','calappts'].includes(route))personalGoogle();
 }
 window.addEventListener('hashchange', () => { $('#sidebar').classList.remove('open'); render(); window.scrollTo(0, 0); });
 
@@ -694,7 +696,7 @@ ROUTES.pipeline = () => {
   }).join('');
   const open = leads.filter(l => !CLOSED.includes(l.stage));
   const tabs = `<div class="tabs">${Object.entries(PIPELINES).map(([k, v]) => `<button data-act="filt" data-f="pipe" data-v="${k}" class="${pk === k ? 'on' : ''}">${v.division ? `<span class="div-dot d-${v.division}"></span> ` : ''}${v.name} <span class="muted">${db.leads.filter(l => k === 'marketing' || !v.division ? divOK(l) : true).filter(l => leadPipe(l) === k && !CLOSED.includes(l.stage)).length}</span></button>`).join('')}</div>`;
-  return head(P.name, pk === 'marketing' ? `${open.length} open marketing leads · new HighLevel leads land in Warm Leads` : `${open.length} open opportunities · ${money(open.reduce((s, l) => s + num(l.value), 0))} in play`, `${canEditSettings() ? '<a class="btn" href="#/pipelinesEdit">⚙ Edit pipelines</a>' : ''}<button class="btn primary" data-act="newLead" data-pipe="${pk}">＋ New deal</button>`) + tabs + `<div class="kanban fit${colsDef.length > 13 ? ' two' : ''}" style="--n:${colsDef.length > 13 ? Math.ceil(colsDef.length / 2) : colsDef.length}">${cols}</div>`;
+  return head(P.name, pk === 'marketing' ? `${open.length} open marketing leads · new HighLevel leads land in Warm Leads` : `${open.length} open opportunities · ${money(open.reduce((s, l) => s + num(l.value), 0))} in play`, `${canEditSettings() ? '<a class="btn" href="#/pipelinesEdit">⚙ Edit pipelines</a>' : ''}<button class="btn primary" data-act="newLead" data-pipe="${pk}">＋ Create New Opportunity</button>`) + tabs + `<div class="kanban fit${colsDef.length > 13 ? ' two' : ''}" style="--n:${colsDef.length > 13 ? Math.ceil(colsDef.length / 2) : colsDef.length}">${cols}</div>`;
 };
 ROUTES['pipeline:after'] = () => {
   $$('[data-lead]').forEach(el => {
@@ -766,7 +768,7 @@ function leadModal(l, pipe, origin) {
   const originStatus=origin?.status;
   let dealGet = null;
   const m = form({
-    title: isNew ? 'New Deal' : 'Deal: ' + esc(l.title),
+    title: isNew ? 'Create New Opportunity' : 'Deal: ' + esc(l.title),
     fields: [
       { k: 'customerId', label: 'Customer', type: 'select', options: [['__new', '＋ New customer…'], ...custOptions()], value: l.customerId || '__new' },
       { k: 'newName', label: 'Name (if new)', value: '' }, { k: 'newPhone', label: 'Phone (if new)', type: 'tel', value: '' },
@@ -2609,7 +2611,7 @@ ROUTES.tasks = () => {
 /* ───────────── Búsqueda / paleta de comandos ───────────── */
 function openPalette() { if(compactRole())return;
   const pages = NAV.filter(n => n[0] !== 'sec').map(n => ({ label: n[2], type: 'Page', go: '#/' + n[0] }));
-  const actions = [['New deal', 'newLead'], ['New customer', 'newCustomer'], ['New proposal', 'newEstimate'], ['New job', 'newJob'], ['New invoice', 'newInvoice']].map(([label, act]) => ({ label: '＋ ' + label, type: 'Action', act }));
+  const actions = [['Create New Opportunity', 'newLead'], ['New customer', 'newCustomer'], ['New proposal', 'newEstimate'], ['New job', 'newJob'], ['New invoice', 'newInvoice']].map(([label, act]) => ({ label: '＋ ' + label, type: 'Action', act }));
   const records = () => [
     ...db.customers.map(c => ({ label: c.name, sub: `${c.phone} · ${c.address}, ${c.city}`, type: 'Customer', go: '#/customer/' + c.id, hay: [c.name, c.phone, c.email, c.address, c.city, ...(c.equipment || []).map(e => e.serial), ...(c.properties || []).map(p => p.address)].join(' ') })),
     ...db.jobs.map(j => ({ label: `${j.number} · ${j.title}`, sub: cust(j.customerId).name, type: 'Job', go: '#/job/' + j.id })),
@@ -5010,7 +5012,7 @@ function pvHeader(pk, P, all, leads) {
   return `<div class="hs-head">
     <div class="hs-row1"><h1 class="hs-title">Pipeline <span class="pipePick"><select class="hs-btn hs-pipe" data-act-input="pvPipe" aria-label="Change pipeline" title="Change pipeline">${pipes.map(([k, n, c]) => `<option value="${esc(k)}" ${k === pk ? 'selected' : ''}>${esc(n)} (${c})</option>`).join('')}</select></span></h1>
       <div class="row" style="gap:8px"><div class="hs-menu"><button class="hs-icon" data-act="hsMenu" data-m="more" title="More" aria-label="More">${ico('more')}</button>${state.hsMenu === 'more' ? `<div class="hs-dd">${canEditSettings() ? '<a href="#/pipelinesEdit">Edit pipelines & stages</a>' : ''}<button data-act="pvExport">Export these deals (CSV)</button>${['owner', 'admin'].includes(cloud.role) || !cloud.on ? '<a href="#/settings">Import from HubSpot…</a>' : ''}</div>` : ''}</div>
-      <div class="hs-menu">${canEditSettings() ? `<a class="btn" href="#/pipelinesEdit">${ico('edit')} Edit stages</a>` : ''}<button class="btn primary hs-add" data-act="hsMenu" data-m="add" aria-haspopup="menu">${ico('plus')} New deal</button>${state.hsMenu === 'add' ? `<div class="hs-dd right"><button data-act="newLead" data-pipe="${pk}">Create deal</button>${['owner', 'admin'].includes(cloud.role) || !cloud.on ? '<a href="#/settings">Import from HubSpot</a>' : ''}</div>` : ''}</div></div></div>
+      <div class="hs-menu">${canEditSettings() ? `<a class="btn" href="#/pipelinesEdit">${ico('edit')} Edit stages</a>` : ''}<button class="btn primary hs-add" data-act="hsMenu" data-m="add" aria-haspopup="menu">${ico('plus')} Create New Opportunity</button>${state.hsMenu === 'add' ? `<div class="hs-dd right"><button data-act="newLead" data-pipe="${pk}">Create deal</button>${['owner', 'admin'].includes(cloud.role) || !cloud.on ? '<a href="#/settings">Import from HubSpot</a>' : ''}</div>` : ''}</div></div></div>
     <div class="hs-tabs"><button class="hs-tab ${!active ? 'on' : ''}" data-act="pvClear">All deals</button>${views.map(v => `<span class="hs-tab ${cur === v ? 'on' : ''}"><button data-act="pvApplyView" data-name="${esc(v.name)}">${esc(v.name)}</button><button class="x" data-act="pvDelView" data-name="${esc(v.name)}" title="Delete view">×</button></span>`).join('')}<button class="hs-tab add" data-act="pvSaveView" title="Save the current filters as a view">＋</button></div>
     <div class="hs-row3">
       <select class="hs-btn hs-qf" data-act-input="pvQf" aria-label="Search in">${[['name', 'Customer name'], ['job', 'Job # (exact)'], ['addr', 'Address']].map(([k, v]) => `<option value="${k}" ${(f.qf || 'name') === k ? 'selected' : ''}>${v}</option>`).join('')}</select><input class="inp hs-search" id="pvQ" placeholder="${{ job: 'Job number, e.g. J-1042', addr: 'Street, town or ZIP' }[f.qf] || 'Search ( / )'}" value="${esc(f.q)}" aria-label="Search deals">
@@ -5380,10 +5382,10 @@ Object.assign(ACT, {
   gcalConnect: async el => {
     if (el) { el.disabled = true; el.dataset.t = el.innerHTML; el.textContent = 'Opening Google…'; }
     const ret = (location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]) || 'settings';
-    try { const r = await gcalCall('connect', { ret }); location.href = r.url; }
+    try { const r = await gcalCall('connect', { ret: ['calendar','calappts'].includes(ret)?'schedule':ret }); location.href = r.url; }
     catch (e) { toast(/not_configured|GOOGLE_CLIENT/.test(e.message) ? 'Google Calendar isn’t switched on for Tasquill yet' : e.message); if (el) { el.disabled = false; el.innerHTML = el.dataset.t; } }
   },
-  gcalDisconnect: () => confirmDlg('Disconnect your Google Calendar? Events already copied stay in Google.', async () => { try { await gcalCall('disconnect'); gcalState = null; toast('Google Calendar disconnected'); gcalStatus(true); } catch (e) { toast(e.message); } }),
+  gcalDisconnect: () => confirmDlg('Disconnect your Google Calendar? Events already copied stay in Google.', async () => { try { await gcalCall('disconnect'); gcalState = null; gcalBusy.key=''; personalGoogle(); toast('Google Calendar disconnected'); gcalStatus(true); } catch (e) { toast(e.message); } }),
   gcalSync: async el => {
     el.disabled = true;
     try { const r = await gcalCall('sync'); const txt = (r.people || []).map(p => p.error ? `${p.name}: ${p.error}` : `${p.name}: ${p.made} new, ${p.changed} updated, ${p.removed} taken off`).join(' · '); toast(txt || 'Nothing to sync'); gcalState = null; gcalStatus(true); }
@@ -5580,7 +5582,7 @@ function homeSales() {
   const todo = open.filter(l => { const n = leadNext(l); return n && (n.late || n.due === ymd(new Date())); }).sort((a, b) => String((leadNext(a) || {}).due).localeCompare(String((leadNext(b) || {}).due)));
   const stuck = open.filter(l => ageCls(l) === 'bad' && !todo.includes(l)), none = open.filter(l => !leadNext(l));
   const row = l => { const c = cust(l.customerId), n = leadNext(l); return homeRow(`#/pipeline`, `${esc(c.name)} <span class="muted small">· ${money(l.value)}</span>`, `${esc(leadStageName(l))}${n ? ` · ${n.late ? '<span class="down">⚠ ' : ''}${esc(n.text)}${n.due ? ' · ' + shortDay(n.due) : ''}${n.late ? '</span>' : ''}` : ''}`, `<span class="age ${ageCls(l)}">${daysIn(l)}d</span>`).replace('href="#/pipeline"', `href="#/pipeline" data-act="homeDeal" data-id="${l.id}"`); };
-  return head(greet(), 'Your deals, what to do today and your commissions', `<button class="btn primary" data-act="newLead">＋ New deal</button>`) + `
+  return head(greet(), 'Your deals, what to do today and your commissions', `<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>`) + `
   <div class="grid g4 mb">${kpi('Open deals', open.length, money(sumBy(open, l => num(l.value))))}${kpi('To do today', todo.length, todo.filter(leadLate).length ? `<span class="down">${todo.filter(leadLate).length} overdue</span>` : 'on track')}${kpi('Won this month', won.length, money(sumBy(won, l => num(l.value))))}<div class="card kpi"><div class="l">Commissions owed to you</div><div class="v" id="homeComm">…</div><div class="s"><a href="#/mycomm">See details</a></div></div></div>
   <div class="grid g2">${homeList('Do today', todo.map(row), 'Nothing due today 🎉')}${homeList('Stuck too long in their stage', stuck.map(row), 'No stuck deals.')}</div>
   ${none.length ? `<div class="mt">${homeList('Deals without a next step', none.map(row), '')}</div>` : ''}`;
@@ -5592,7 +5594,7 @@ function homeOps() {
   const permits = db.permits.filter(p => ['todo', 'rejected', 'submitted'].includes(p.status));
   const overdue = db.invoices.filter(i => invStatus(i) === 'overdue'), tasks = (db.tasks || []).filter(x => !x.done && !x.archived && x.due && x.due <= t);
   let alerts = []; try { alerts = alertsAll().filter(a => !a.acked && a.sev !== 'info'); } catch (e) { alerts = []; }
-  return head(greet(), 'What needs attention today', `<button class="btn" data-act="newJob">＋ Project</button><button class="btn primary" data-act="newLead">＋ New deal</button>`) + `
+  return head(greet(), 'What needs attention today', `<button class="btn" data-act="newJob">＋ Project</button><button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>`) + `
   <div class="grid g4 mb">${kpi('Jobs today', today.length, `${today.filter(j => j.status === 'completed').length} done`)}${kpi('To schedule', unsched.length, '<a href="#/schedule">Open schedule</a>')}${kpi('Permits in progress', permits.length, `${permits.filter(p => p.status === 'rejected').length} rejected`)}${kpi('Overdue invoices', overdue.length, money(sumBy(overdue, invBal)))}</div>
   <div class="grid g2">
     ${homeList('Today on the schedule', today.map(j => { const c = cust(j.customerId); return homeRow(`#/job/${j.id}`, `${fT(j.start)} — ${esc(c.name)}`, `${esc(j.title)} · ${esc((j.techIds || []).map(x => (tech(x) || {}).name).filter(Boolean).join(', ') || 'unassigned')}`, pill(JOB_ST, j.status)); }), 'No jobs today.')}
@@ -5610,7 +5612,7 @@ function homeOwner() {
   const stuck = open.filter(l => ageCls(l) === 'bad').sort((a, b) => num(b.value) - num(a.value));
   let alerts = []; try { alerts = alertsAll().filter(a => !a.acked && a.sev !== 'info'); } catch (e) { alerts = []; }
   const won = db.leads.filter(l => l.stage === 'won' && String(l.stageAt || '').slice(0, 7) === month);
-  return head(greet(), 'The business at a glance', `<button class="btn primary" data-act="newLead">＋ New deal</button>`) + `
+  return head(greet(), 'The business at a glance', `<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>`) + `
   <div class="grid g4 mb">${kpi('Collected this month', money(paid), `${won.length} deals won · ${money(sumBy(won, l => num(l.value)))}`)}${kpi('Open pipeline', money(sumBy(open, l => num(l.value))), `${open.length} deals`)}${kpi('Jobs this week', installs.length, `${installs.filter(j => j.status === 'completed').length} completed`)}${kpi('Owed to us', money(sumBy(ar, invBal)), overdue.length ? `<span class="down">${money(sumBy(overdue, invBal))} overdue</span>` : 'nothing overdue')}</div>
   <div class="grid g2">
     ${homeList('Needs attention', alerts.map(a => homeRow('#/alerts', esc(a.title || ''), esc(a.text || '').slice(0, 90), `<span class="pill ${a.sev === 'bad' ? 'bad' : 'warn'}">!</span>`)), 'Nothing urgent 🎉', '<a class="btn sm" href="#/mywork">Inbox</a>')}
@@ -6450,7 +6452,7 @@ function todayView() {
   const shown = n => Math.max(TD_PAGE, num(f['tdN_' + n]) || TD_PAGE);
   const listOf = g => all.filter(x => x.grp === g).sort((a, b) => (a.sort || 0) - (b.sort || 0) || String(a.due || '9').localeCompare(String(b.due || '9')));
   const nowN = all.filter(x => ['urgent', 'today'].includes(x.grp)).length;
-  return head(greet(), nowN ? `${nowN} thing${nowN > 1 ? 's' : ''} to do today · most urgent first` : 'You’re all caught up for today', `<button class="btn" data-act="taskNew">＋ Task</button><button class="btn primary" data-act="newLead">＋ New deal</button>`) +
+  return head(greet(), nowN ? `${nowN} thing${nowN > 1 ? 's' : ''} to do today · most urgent first` : 'You’re all caught up for today', `<button class="btn" data-act="taskNew">＋ Task</button><button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>`) +
   `<div class="grid g4 mb">${todayKpis(items.filter(x => areas.includes(x.area) && (state.div === 'all' || !x.div || x.div === state.div))).join('')}</div>
   <div class="card mb"><div class="td-bar">
     <div class="tabs td-tabs">${[['now', 'Today', nowN], ['week', 'Next 7 days', all.filter(x => x.grp !== 'older').length], ['older', 'Older', all.filter(x => x.grp === 'older').length]].map(([k, l, n]) => `<button data-act="tdTab" data-v="${k}" class="${tab === k ? 'on' : ''}">${l} <span class="muted">${n}</span></button>`).join('')}</div>
@@ -8677,7 +8679,7 @@ function homeMain() {
   // Activity + schedule
   const acts = (db.activity || []).slice(0, 8);
   const sched = [...db.jobs.filter(j => j.start && j.status !== 'cancelled' && divOK(j) && sameDay(j.start, today)).map(j => ({ ts: j.start, href: '#/job/' + j.id, t: `${j.number} · ${cust(j.customerId).name}`, s: esc(j.title || '') + ((j.techIds || []).length ? ' · ' + j.techIds.map(id => (tech(id) || {}).name).filter(Boolean).map(esc).join(', ') : ' · Unassigned'), st: JOB_ST[j.status] })), ...(db.appts || []).filter(a => a.start && a.status !== 'cancelled' && sameDay(a.start, today)).map(a => ({ ts: a.start, href: a.leadId ? '#/deal/' + a.leadId : '#/schedule', t: a.title || 'Appointment', s: esc(a.assignedTo || ''), st: null }))].sort((a, b) => new Date(a.ts) - new Date(b.ts));
-  return `<div class="page-head"><div><h1>Hi, ${esc(myName() || 'there')}</h1><p>${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}</p></div><div class="row"><button class="btn" data-act="taskNew">${ico('plus')} Task</button><button class="btn primary" data-act="newLead">${ico('plus')} New deal</button></div></div>
+  return `<div class="page-head"><div><h1>Hi, ${esc(myName() || 'there')}</h1><p>${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}</p></div><div class="row"><button class="btn" data-act="taskNew">${ico('plus')} Task</button><button class="btn primary" data-act="newLead">${ico('plus')} Create New Opportunity</button></div></div>
   ${desktopPins()}${ownerOverview()}${dailyPriorities()}${banner}<div class="grid g4 mb hm-cards">${cards}</div>
   <div class="card mb"><div class="card-h"><h3>${HM_PERIODS.find(p => p[0] === P)[1]}</h3><select class="inp sm" style="width:auto" data-act-input="hmP" aria-label="Period">${HM_PERIODS.map(([k, v]) => `<option value="${k}" ${P === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="hm-week">${wk.map(([l, v, s]) => `<div><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('')}</div></div>
   ${techs.length ? `<div class="card mb"><div class="card-h"><h3>Team status</h3><div class="row"><div class="seg" role="group" aria-label="Day">${[['today', 'Today'], ['tomorrow', 'Tomorrow']].map(([k, v]) => `<button data-act="hmTeam" data-v="${k}" class="${(f.hmTeam || 'today') === k ? 'on' : ''}" aria-pressed="${(f.hmTeam || 'today') === k}">${v}</button>`).join('')}</div><button class="btn sm" data-act="hmMap">${ico('map')} ${showMap ? 'Hide map' : 'Map'}</button></div></div>
@@ -8761,7 +8763,7 @@ ROUTES.leads = () => {
   const owners = db.techs.filter(t => db.leads.some(l => l.owner === t.id));
   const row = l => { const c = l.customerId ? byId('customers', l.customerId) || {} : {}, k = leadCat(l), j = k === 'won' ? leadJob(l) : null, lc = leadLastContact(l), o = l.owner ? tech(l.owner) : null;
     return `<tr class="click" data-go="${j ? '#/job/' + j.id : '#/deal/' + l.id}" tabindex="0"><td><div class="b">${esc(c.name || l.title || '—')}</div><div class="small muted">${esc([c.phone, c.city].filter(Boolean).join(' · ')) || '&nbsp;'}</div></td><td>${esc(srcEN(l.source)) || '<span class="muted">—</span>'}</td><td><span class="chip ${k}">${LEAD_CHIP[k]}</span>${j ? ` <span class="small muted">· ${esc(j.number)}</span>` : ''}</td><td>${o ? `<span class="row" style="gap:6px;flex-wrap:nowrap">${avatar(o)}${esc(o.name)}</span>` : leadOwnerName(l) ? esc(leadOwnerName(l)) : '<span class="muted">Unassigned</span>'}</td><td class="right">${num(l.value) ? money(l.value) : '<span class="muted">—</span>'}</td><td>${lc ? `${fDate(lc)}<div class="small muted">${ago(lc)} ago</div>` : '<span class="muted">Never</span>'}</td></tr>`; };
-  return head('Leads', `${db.leads.filter(divOK).length} leads`, `<button class="btn" data-act="leadImport">${ico('upload')} Import</button><button class="btn primary" data-act="newLead">${ico('plus')} New deal</button>`) + `
+  return head('Leads', `${db.leads.filter(divOK).length} leads`, `<button class="btn" data-act="leadImport">${ico('upload')} Import</button><button class="btn primary" data-act="newLead">${ico('plus')} Create New Opportunity</button>`) + `
   <div class="tabs" role="tablist">${LEAD_TABS.map(([k, v]) => `<button role="tab" aria-selected="${tab === k}" data-act="ldTab" data-v="${k}" class="${tab === k ? 'on' : ''}">${v} <span class="muted">${k === 'all' ? base.length : counts[k] || 0}</span></button>`).join('')}</div>
   <div class="card"><div class="toolbar ld-tools">
     <label class="ld-search">${ico('search')}<input id="ldQ" type="search" placeholder="Search by name, phone or address" value="${esc(f.ldQ || '')}" aria-label="Search leads"></label>
@@ -9342,18 +9344,6 @@ function gcalReturn() {
   if (okc) { gcalState = null; gcalSoon(500); setTimeout(() => { gcalStatus(true); gcalState = null; }, 6000); }
   if (dest !== path) setTimeout(render, 0);
 }
-// Schedule: if your calendar isn't connected yet, the button is right there.
-{ const _sa = ROUTES['schedule:after']; ROUTES['schedule:after'] = async (...a) => {
-  const out = _sa ? _sa(...a) : undefined;
-  if (cloud.on && !['sub'].includes(cloud.role)) {
-    try {
-      if (!gcalState || Date.now() - gcalState.at > 30000) gcalState = { at: Date.now(), s: await gcalCall('status') };
-      const s = gcalState.s, bar = $('.sch-bar');
-      if (bar && s.configured && !s.connected && !$('#schGcal')) bar.insertAdjacentHTML('beforeend', `<button class="btn" id="schGcal" data-act="gcalConnect">${ico('google')} Connect Google Calendar</button>`);
-    } catch (e) { /* not available */ }
-  }
-  return out;
-}; }
 { const _rg = render; render = function () { const r = _rg.apply(this, arguments); try { gcalReturn(); } catch (e) { /* ignore */ } return r; }; }
 
 /* ═════════════ Mejoras fase 1: tipos de oportunidad, contactos, proposals, roles, calendario, móvil y Tas.ai ═════════════ */
@@ -11533,7 +11523,7 @@ const QUICK = [
   { k: 'message', label: 'New Message', ic: 'sms', ok: () => chatAllowed(), run: () => ACT.chatNew() },
   { k: 'proposal', label: 'New proposal', ic: 'file', ok: () => nexisProposals() || (propsOn() && navOK('quote')), run: () => !propsOn() ? openNexisProposal() : QB ? ACT.qbNew() : ACT.newEstimate({dataset:{}}) },
   { k: 'payment', label: 'New invoice', ic: 'dollar', ok: () => navOK('invoices'), run: () => ACT.newInvoice({ dataset: {} }) },
-  { k: 'opp', label: 'New Opportunity', ic: 'pipeline', ok: () => navOK('pipeline') || navOK('leads'), run: () => ACT.newLead({ dataset: {} }) },
+  { k: 'opp', label: 'Create New Opportunity', ic: 'pipeline', ok: () => navOK('pipeline') || navOK('leads'), run: () => ACT.newLead({ dataset: {} }) },
   { k: 'appt', label: 'New job', ic: 'calendar', ok: () => navOK('schedule') && navOK('jobs'), run: () => ACT.newJob({ dataset: {} }) },
   { k: 'ai', label: 'New Ask AI Chat', ic: 'sparkle', ok: () => true, run: () => openHelp() },
 ];
@@ -12636,7 +12626,7 @@ function calNew(type) {
 }
 
 // ── Sub-navegación de Calendars ──
-const calNav = active => `<nav class="ct-nav" aria-label="Calendar sections">${[['calendar', 'Calendar', 'calendar'], ['calappts', 'Appointments', 'clock'], ['schedule', 'Dispatch board', 'truck'], ['calsettings', 'Calendar settings', 'settings']].filter(([r]) => navOK(r))
+const calNav = active => calendarLink()+`<nav class="ct-nav" aria-label="Calendar sections">${[['calendar', 'Calendar', 'calendar'], ['calappts', 'Appointments', 'clock'], ['schedule', 'Dispatch board', 'truck'], ['calsettings', 'Calendar settings', 'settings']].filter(([r]) => navOK(r))
   .map(([r, l, i]) => `<a href="#/${r}" class="${r === active ? 'on' : ''}" ${r === active ? 'aria-current="page"' : ''}>${ico(i)}<span>${l}</span></a>`).join('')}</nav>`;
 { const _s = ROUTES.schedule; ROUTES.schedule = (...a) => calNav('schedule') + _s(...a); }
 
@@ -13005,28 +12995,71 @@ function pickerCustomers(){
   const ids=new Set(myWorkRows().map(l=>l.customerId));
   return db.customers.filter(c=>ids.has(c.id));
 }
+document.addEventListener('input',e=>{
+  if(e.target.id!=='assignedSearch'||!isSales())return;
+  const q=e.target.value.trim().toLowerCase(), phone=q.replace(/\D/g,'');
+  let n=0;
+  const rows=myWorkRows();
+  $$('.compactCards article').forEach((card,i)=>{
+    const l=rows[i],c=l&&cust(l.customerId);
+    const match=l&&([c?.name,c?.phone,c?.email,l.title,l.division,leadStageName(l)].join(' ').toLowerCase().includes(q)||
+      (phone.length>=3&&String(c?.phone||'').replace(/\D/g,'').includes(phone)));
+    card.hidden=!match;if(match)n++;
+  });
+  $('#assignedCount').textContent=n+' matches';
+});
+function calendarLink(){
+  return `<div class="card mb"><div class="card-b" id="personalGoogle">${cloud.on?'Checking Google Calendar…':'Sign in to connect Google Calendar'}</div></div>`;
+}
+async function personalGoogle(){
+  const box=$('#personalGoogle'),tid=cloud.techId;
+  if(!box||!cloud.on)return;
+  const valid=()=>box===$('#personalGoogle')&&tid===cloud.techId;
+  try{
+    const s=await gcalCall('status');
+    if(!valid())return;
+    if(!s.configured){box.textContent='Google Calendar is not configured. Contact your administrator.';return}
+    if(!s.connected){
+      box.innerHTML=`<button class="btn primary" data-act="gcalConnect">${ico('google')} Connect Google Calendar</button><p class="small muted">Sync assigned visits and projects and show your busy times.</p>`;
+      return;
+    }
+    box.innerHTML=`<div class="row" style="flex-wrap:wrap"><b>Google Calendar · ${esc(s.googleEmail||'Connected')}</b><button class="btn" data-act="personalSync">Sync now</button><button class="btn ghost" data-act="gcalDisconnect">Disconnect</button></div><div class="small muted">${s.lastError?esc(s.lastError):s.lastSync?'Last sync '+esc(new Date(s.lastSync).toLocaleString()):'Connected'}${!tid?' · Ask an admin to link your Team profile.':''}</div>`;
+    if(!tid||!['calendar','schedule'].includes(navParse(location.hash).r))return;
+    const [start,end]=compactRole()?[sod(new Date()),addDays(sod(new Date()),14)]:navParse(location.hash).r==='calendar'?calRange(CALV()):[sod(new Date()),addDays(sod(new Date()),7)];
+    const result=await gcalCall('busy',{from:iso(start),to:iso(end)});
+    const times=result.busy?.[tid]||[];
+    if(valid()&&times.length)box.insertAdjacentHTML('beforeend',`<details class="mt"><summary>My Google busy times (${times.length})</summary>${times.map(b=>`<div class="list-item">${esc(new Date(b.start).toLocaleString())} – ${esc(new Date(b.end).toLocaleString())}</div>`).join('')}</details>`);
+  }catch(err){if(valid())box.insertAdjacentHTML('beforeend','<div class="small">Google Calendar unavailable · '+esc(err.message)+' <button class="btn sm" data-act="retryCalendar">Retry</button></div>')}
+}
+ACT.retryCalendar=()=>render();
+ACT.personalSync=async el=>{
+  el.disabled=true;
+  try{await gcalCall('sync');gcalState=null;gcalBusy.key='';render()}
+  catch(err){toast(err.message);el.disabled=false}
+};
 function workCalendar(){
   const days=Array.from({length:14},(_,i)=>ymd(addDays(new Date(),i)));
-  return head('My calendar','Next 14 days','<a href="#/integrations" class="btn">Calendar settings</a>')+
+  return head('My calendar','Next 14 days','<a href="#/integrations" class="btn">Calendar settings</a>')+calendarLink()+
     (days.map(day=>{
       const items=mobileAgenda(day);
       return items.length?`<div class="card mb"><div class="card-h"><b>${esc(fDate(parseLocal(day)))}</b></div>${items.map(a=>`<div class="list-item">${esc(new Date(a.start).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))} · ${esc(a.label)}</div>`).join('')}</div>`:'';
     }).join('')||'<div class="empty">Nothing scheduled in the next 14 days</div>');
 }
 function compactTabs(){
-  const tabs=isSales()?[['home','Deals','pipeline'],['mycomm','Commissions','dollar'],['reports','Reports','chart']]:[['home',fieldAccess('projects')?'Projects':'My work','briefcase']];
+  const tabs=isSales()?[['leads','Leads','pipeline'],['mycomm','Commissions','dollar'],['reports','Reports','chart']]:[['home',fieldAccess('projects')?'Projects':'My work','briefcase']];
   if(compactAllowed("schedule"))tabs.splice(1,0,["schedule","Calendar","calendar"]);
   return tabs.filter(([r])=>!(ROLE_DENY[cloud.role]||[]).includes(r)).concat([['integrations','Settings','settings']]);
 }
 function compactAllowed(r){
   if((ROLE_DENY[cloud.role]||[]).includes(r))return false;
+  if(r==='calendar')return compactAllowed('schedule');
   if(r==='schedule')return isSales()||fieldAccess('calendar');
   if(['home','integrations','mywork'].includes(r))return true;
-  return isSales()?['deal','pipeline','mycomm','reports'].includes(r)&&!(r==='deal'&&ROLE_DENY.sales?.includes('pipeline')):
+  return isSales()?['leads','deal','pipeline','mycomm','reports'].includes(r)&&!(r==='deal'&&ROLE_DENY.sales?.includes('pipeline')):
   (['job','jobs'].includes(r)&&fieldAccess('projects'))||(r==='photos'&&fieldAccess('photos'));
 }
 function compactNav(){
-  const links=compactTabs().map(([r,label,ic])=>`<a href="#/${r}" class="${navParse(location.hash).r===r?'active on':''}">${ico(ic)}<span>${label}</span></a>`).join('');
+  const links=compactTabs().map(([r,label,ic])=>`<a href="#/${r}" class="${(navParse(location.hash).r===r||(r==='leads'&&['home','pipeline','deal','mywork'].includes(navParse(location.hash).r)))?'active on':''}">${ico(ic)}<span>${label}</span></a>`).join('');
   $('#nav').innerHTML=links;$('#tabbar').innerHTML=links;
 }
 function myWorkCard(r){
@@ -13064,7 +13097,7 @@ function compactPage(route,id){
   if(route==='integrations')return head('Settings','Personal connections',appInstall())+
     '<div class="in-grid">'+integFor().map(integCard).join('')+'</div><button class="btn mt" data-act="signOut">Sign out</button>';
   if(route==='mycomm')return ROUTES.mycomm();
-  if(route==='schedule')return workCalendar();
+  if(route==='schedule'||route==='calendar')return workCalendar();
   if(!cloud.techId)return head('Profile needed','Ask an administrator to link your sign-in email to a Team member.');
   if(sales?!compactAllowed('pipeline'):!fieldAccess('projects')&&!fieldAccess('photos'))return denied;
   const rows=myWorkRows();
@@ -13075,7 +13108,8 @@ function compactPage(route,id){
   const detail=['deal','job','photos'].includes(route);
   const list=detail?rows.filter(r=>r.id===id):rows;
   if(detail&&!list.length)return denied;
-  return head(sales?'My deals':'My projects','Assigned to me · '+list.length,sales?'<button class="btn primary" data-act="newLead">＋ New deal</button>':'')+
+  return head(sales?'My leads':'My projects','Assigned to me · '+list.length,sales?'<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>':'')+
+    (sales&&!detail?`<div class="row mb"><input class="inp" id="assignedSearch" type="search" placeholder="Search my leads by customer, phone or service" aria-label="Search my leads"><span class="small muted" id="assignedCount" aria-live="polite"></span></div>`:'')+
     '<div class="grid g3 compactCards">'+(list.map(myWorkCard).join('')||'<p class="muted">Nothing assigned yet.</p>')+'</div>';
 }
 
