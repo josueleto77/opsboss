@@ -20,6 +20,47 @@ assert.equal(palette.size,0);
 const check=String.raw`
 db=seed();
 {
+ const oldForm=form;
+ let spec;
+ form=x=>spec=x;
+ const lead={id:'ops-l',customerId:db.customers[0].id,division:'solar',title:'EV charger',stage:'new',pipeline:'solar',value:2500};
+ db.leads.push(lead);
+ assert.match(ROUTES.pipeline(),/hs-title[^>]*>Pipeline <select/);
+ const count=db.jobs.length;
+ ACT.scheduleDeal({dataset:{id:lead.id}});
+ assert.equal(spec.fields.find(x=>x.k==='projectService').value,'electrical');
+ const vals={customerId:lead.customerId,division:'electrical',projectService:'electrical',title:lead.title,date:'2027-01-22',time:'09:00',duration:2};
+ const bg={querySelectorAll:()=>[]};
+ spec.onSave(vals,bg);
+ const job=leadJob(lead);
+ assert.equal(job.division,'electrical');
+ assert.equal(job.status,'scheduled');
+ assert.equal(job.id,lead.jobId);
+ assert.match(ROUTES.jobs(),/EV charger/);
+ assert.match(ROUTES.job(job.id),/EV charger/);
+ ACT.scheduleDeal({dataset:{id:lead.id}});
+ spec.onSave({...vals,time:'11:00'},bg);
+ assert.equal(db.jobs.length,count+1);
+ assert.equal(job.id,leadJob(lead).id);
+ projInit(job);
+ job.fin.costs=[{category:'Materials',paid:true,amount:125.25},{category:'Subcontract',paid:false,amount:100}];
+ db.bills=[{paidAt:'2026-12-01',lines:[{projectId:job.id,category:'Subcontract',amount:204.12}]}];
+ compOf(job,true).commissions=[{status:'paid',amount:125.12},{status:'approved',amount:121}];
+ assert.equal(dealPayments(job).total,454.49);
+ assert.match(dealOperations(lead),/454.49/);
+ for(const [title,k] of [['Solar + Roof','combined'],['Roof replacement','roofing'],['Battery','solar'],['Heat pump','hvac'],['EV charger','electrical']])assert.equal(serviceBucket({title}),k);
+ const data={towns:['Example|2|1|100|20|0|120|30|20|5|55'],zones:[[10,30,40,50]]};
+ assert.equal(nxEstimate(data,'Example',0,'solar',30000).total,120);
+ assert.equal(nxEstimate(data,'Example',0,'solar',20000).total,230);
+ assert.equal(nxEstimate(data,'Example',0,'battery',17000).total,55);
+ assert.equal(nxEstimate(data,'',1,'added',10000).total,50);
+ assert.equal(nxEstimate(data,'',0,'added',10000),null);
+ assert.equal(nxSection('pricing'),'');
+ form=oldForm;
+ db=seed();
+}
+
+{
   const list=[{id:'a',name:'Blue <Team>',users:3},{id:'b',name:'Hidden',deletedAt:'today'}];
   assert.match(agencyDirectory(list,'BLUE'),/Blue &lt;Team&gt;/);
   assert.doesNotMatch(agencyDirectory(list),/Hidden/);

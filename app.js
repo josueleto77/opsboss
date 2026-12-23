@@ -1925,14 +1925,74 @@ function savePlanVisit(job, preset) {
   plan.nextVisit = ymd(addDays(parseLocal(preset.date), interval));
   return true;
 }
+// Electrical projects have their own operations flow without adding an unsupported proposal calculator.
+Object.defineProperty(DIV,'electrical',{value:{name:'Electrical',icon:'⚡',color:'#2563eb'}});
+CHECKLISTS.electrical=['Confirm scope and load','Permit approval','Electrical work','Inspection and closeout'];
+SERVICE_FLOW.electrical=[['review','Review',['Confirm scope and load']],['permit','Permits',['Permit approval']],['install','Installation',['Electrical work']],['inspection','Inspection',['Inspection and closeout']]];
+JOB_TYPES.electrical=[['Service upgrade',8],['Panel replacement',6],['EV charger',4]];
+const projectServices={solar:'Solar & batteries',combined:'Solar + Roof',roofing:'Roof',hvac:'HVAC',electrical:'Electrical'};
+function serviceBucket(j) {
+  if(Object.hasOwn(projectServices,j.projectService))return j.projectService;
+  const e=j.estimateId && db.estimates.find(x=>x.id===j.estimateId && x.customerId===j.customerId);
+  const types=(e?.proposal?.pub?.services||[]).map(s=>s.div);
+  const text=[j.title,...(j.jobTypes||[]),...types].join(' ');
+  const solar=/\b(solar|pv|batter(?:y|ies)|powerwall|bess)\b/i.test(text);
+  const roof=/\b(roof|roofing|reroof|shingles?)\b/i.test(text);
+  if(solar && roof)return 'combined';
+  if(types.includes('hvac')&&!types.includes('solar')&&!types.includes('roofing'))return 'hvac';
+  if(solar)return 'solar';
+  if(roof)return 'roofing';
+  if(/\b(hvac|heat pumps?|mini[- ]?splits?|furnace|air conditioning)\b/i.test(text))return 'hvac';
+  if(/\b(electrical|electric|wiring|ev charger|panel upgrade|subpanel|service upgrade)\b/i.test(text))return 'electrical';
+  if(/batter/i.test(j.division))return 'solar';
+  return j.division==='electric'?'electrical':j.division;
+}
+function serviceTabs(rows){
+  return '<div class="row mb" style="flex-wrap:wrap">'+Object.entries({all:'All services',...projectServices}).map(([k,label])=>
+    `<button class="btn sm ${(state.filters.projectService||'all')===k?'primary':''}" data-act="serviceFilter" data-k="${k}">${label} · ${rows.filter(j=>k==='all'||serviceBucket(j)===k).length}</button>`).join('')+'</div>';
+}
+const canScheduleDeal=()=>routeAllowed('jobs')&&(!cloud.on||['owner','admin','ops','ops_manager','office'].includes(cloud.role));
+function dealPayments(j){
+  const rows=[...billLines(j).filter(x=>x.bill.paidAt),...j.fin.costs.filter(x=>x.paid)];
+  const paid=category=>sumBy(rows.filter(x=>x.category===category),x=>Math.round(num(x.amount)*100))/100;
+  const commissions=commsOf(j).filter(c=>c.status==='paid');
+  const commission=sumBy(commissions,c=>Math.round(num(c.amount)*100))/100;
+  const contractor=paid('Subcontract'),material=paid('Materials');
+  return {commission,contractor,material,total:Math.round((commission+contractor+material)*100)/100};
+}
+function dealOperations(l){
+  if(!l.customerId)return '';
+  const j=leadJob(l);
+  const schedule=canScheduleDeal()&&(!j||['scheduled','unscheduled'].includes(j.status))?`<button class="btn sm" data-act="scheduleDeal" data-id="${esc(l.id)}">${j?.start?'Reschedule project':'Schedule project'}</button>`:'';
+  if(!j)return schedule;
+  const link=routeAllowed('job')?`<a class="btn sm" href="#/job/${esc(j.id)}">${esc(j.number)} · Project ↗</a>`:'';
+  if(!canRates())return schedule+link;
+  const p=dealPayments(projInit(j));
+  const pending=commsOf(j).filter(c=>c.status==='approved');
+  const button=(label,act,amount,cat='',id='')=>`<button class="btn sm" style="width:100%;justify-content:space-between;margin-top:6px;white-space:normal" data-act="${act}" data-paid-label="${esc(label)}" data-id="${esc(j.id)}" data-cat="${cat}" data-c="${esc(id)}"><span>${esc(label)}</span><b>${money2(amount)}</b></button>`;
+  return `<div class="mt mb"><div class="row">${link}${schedule}</div><h4>Payments recorded</h4>
+    <div class="row">Commission paid <b>${money2(p.commission)}</b></div>
+    ${pending.map(c=>button('Mark commission paid · '+c.rep,'commPaid',c.amount,'',c.id)).join('')}
+    <button class="btn sm ghost" data-act="commSim" data-id="${esc(j.id)}">Review commission</button>
+    ${button('Contractor paid +','addCost',p.contractor,'Subcontract')}
+    ${button('Material paid +','addCost',p.material,'Materials')}
+    <div class="row mt"><b>Total paid · 3 categories</b><b>${money2(p.total)}</b></div>
+    <small>Includes paid bills. Only add payments not already recorded.</small></div>`;
+}
+
+function scheduleService(l){
+  const service=serviceBucket({...l,title:l.title||PIPELINES[leadPipe(l)]?.name});
+  return projectServices[service]?service:'';
+}
 function jobModal(j, preset = {}) {
   const isNew = !j; j = j || {};
   const st = j.start ? new Date(j.start) : null;
   form({
-    title: isNew ? 'New job' : 'Edit job ' + j.number,
+    title: preset.deal ? 'Schedule project' : isNew ? 'New job' : 'Edit job ' + j.number,
     fields: [
       { k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: j.customerId || preset.customerId },
-      { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: j.division || preset.division || (state.div !== 'all' ? state.div : 'hvac') },
+      ...(preset.deal || j.projectService ? [{k:'projectService',label:'Project group',type:'select',options:Object.entries(projectServices),value:j.projectService || preset.service}] : []),
+      { k: 'division', label: 'Division', type: 'select', options: [...divOptions(),['electrical','Electrical']], value: j.division || preset.division || (state.div !== 'all' ? state.div : 'hvac') },
       { type: 'html', html: `<div class="f full"><span>Job type <span class="muted small">· select one or more</span></span><div id="jtBox">${jtChips(j.division || preset.division || (state.div !== 'all' ? state.div : 'hvac'), j.jobTypes || preset.jobTypes || [])}</div></div>` },
       { k: 'title', label: 'Job description', full: true, required: true, value: j.title || preset.title, ph: 'Pick job types above or type a description' },
       { k: 'date', label: 'Date', type: 'date', value: st ? ymd(st) : (preset.date || '') }, { k: 'time', label: 'Time', type: 'time', value: st ? hm(st) : '08:00' },
@@ -1943,6 +2003,12 @@ function jobModal(j, preset = {}) {
     ],
     mount(bg) {
       const box = $('#jtBox', bg), title = $('[name=title]', bg), dur = $('[name=duration]', bg), div = $('[name=division]', bg);
+      const group=$('[name=projectService]',bg);
+      if(group){
+        const syncGroup=()=>{div.value=group.value==='combined'?'solar':group.value;box.innerHTML=jtChips(div.value);};
+        if(isNew){group.onchange=syncGroup;div.onchange=()=>{group.value=div.value;};}
+        else if(preset.deal){group.disabled=true;div.disabled=true;}
+      }
       let autoTitle = !title.value || (j.jobTypes || []).join(' + ') === title.value, autoDur = isNew;
       title.addEventListener('input', () => autoTitle = !title.value); dur.addEventListener('input', () => autoDur = false);
       const sync = () => { const sel = $$('.jt.on', box).map(b => b.dataset.jt); if (autoTitle) title.value = sel.join(' + ');
@@ -1952,30 +2018,59 @@ function jobModal(j, preset = {}) {
     },
     onSave(v, bg) {
       const techIds = [v.tech1, v.tech2].filter((x, i, a) => x && a.indexOf(x) === i);
-      const start = v.date ? iso(parseLocal(v.date, v.time)) : null;
+      const start = v.date ? iso(parseLocal(v.date, v.time||'08:00')) : null;
       const jobTypes = $$('#jtBox .jt.on', bg).map(b => b.dataset.jt);
       const data = { customerId: v.customerId, division: v.division, title: v.title, jobTypes, duration: v.duration, techIds, start, notes: v.notes };
+      if(v.projectService){
+        data.projectService=v.projectService;
+        if(isNew)data.division=v.projectService==='combined'?'solar':v.projectService;
+      }
+      if(preset.deal){
+        const l=dealOf(preset.deal);
+        if(!canScheduleDeal()||!l||l.customerId!==v.customerId||!start||!Number.isFinite(Date.parse(start))||leadJob(l)?.id!==j.id){
+          toast('Check the date, linked customer and current project.');return false;
+        }
+        data.leadId=l.id;
+        l.jobId=j.id||uid();
+        if(isNew) data.id=l.jobId;
+        (l.history||=[]).unshift({ts:iso(new Date()),by:me(),text:'Project scheduled · '+v.date+' '+v.time});
+      }
       if (isNew) {
-        const nj = { id: uid(), ...data, status: start ? 'scheduled' : 'unscheduled', items: preset.items || [], checklist: CHECKLISTS[v.division].map(t => ({ id: uid(), t, done: false })), photos: [], estimateId: preset.estimateId || null, createdAt: iso(new Date()) };
+        const nj = { id: uid(), ...data, status: start ? 'scheduled' : 'unscheduled', items: preset.items || [], checklist: CHECKLISTS[data.division].map(t => ({ id: uid(), t, done: false })), photos: [], estimateId: preset.estimateId || null, createdAt: iso(new Date()) };
         if (preset.planId && !savePlanVisit(nj, preset)) {
           toast('Check the date, customer and plan. Reopen the membership if it was updated.');
           return false;
+        }
+        if(preset.deal){
+          const l=dealOf(preset.deal);
+          nj.salesRep=leadOwnerName(l);
+          const e=db.estimates.find(x=>x.id===l.estimateId&&x.customerId===l.customerId&&x.status==='approved');
+          if(e){nj.items=(e.options?.[e.selected??0]?.items||[]).map(item=>({...item,id:uid()}));e.jobId=nj.id;}
+          else if(num(l.value)>0)nj.items=[{id:uid(),name:v.title,qty:1,price:num(l.value),cost:0}];
         }
         nj.number = nextNum('job');
         setVisitTemplate(nj);
         db.jobs.unshift(nj); log(`Job ${nj.number} created: ${nj.title}`); toast('Job created'); emit('job.created', 'job', nj); setTimeout(() => location.hash = '#/job/' + nj.id);
       } else { if (j.start && start && j.start !== start) { projInit(j); hist(j, `Rescheduled from ${fDay(j.start)} ${fTime(j.start)} to ${fDay(start)} ${fTime(start)}`); j.reschedules = (j.reschedules || 0) + 1; } Object.assign(j, data); if (!start) j.status = 'unscheduled'; else if (j.status === 'unscheduled') j.status = 'scheduled'; }
+      if(preset.deal){
+        const linked=dealOf(preset.deal);
+        const scheduled=preset.stage||(!CLOSED.includes(linked.stage)&&PIPELINES[leadPipe(linked)]?.stages.find(([,name])=>/^(installation|project|job|install) scheduled$/i.test(name.trim()))?.[0]);
+        if(scheduled && !stageNeeds(linked,scheduled).length)moveLeadStage(linked,scheduled);
+      }
     },
   });
 }
 ROUTES.jobs = () => {
   const f = state.filters.job || 'open';
-  const all = db.jobs.filter(divOK);
+  const available = db.jobs.filter(j=>state.div==='all'||serviceBucket(j)===state.div||serviceBucket(j)==='combined'&&['solar','roofing'].includes(state.div));
+  if(state.div!=='all' && !available.some(j=>serviceBucket(j)===state.filters.projectService))state.filters.projectService='all';
+  const all = available.filter(j=>!state.filters.projectService || state.filters.projectService==='all'||serviceBucket(j)===state.filters.projectService);
   const list = all.filter(j => f === 'all' ? true : f === 'open' ? !['completed', 'cancelled'].includes(j.status) : j.status === f).sort((a, b) => (a.start ? new Date(a.start) : 9e15) - (b.start ? new Date(b.start) : 9e15));
   return head('Projects', `${all.filter(j => !['completed', 'cancelled'].includes(j.status)).length} open projects`, `<button class="btn" data-act="exportCsv" data-what="jobs">⇩ CSV</button><button class="btn primary" data-act="newJob">＋ Job</button>`) + `
+  ${serviceTabs(db.jobs.filter(j=>f==='all'||(f==='open'?!['completed','cancelled'].includes(j.status):j.status===f)))}
   <div class="card"><div class="toolbar">${[['open', 'Open'], ['all', 'All'], ...Object.entries(JOB_ST).map(([k, v]) => [k, v[0]])].map(([k, v]) => `<button class="btn sm ${f === k ? 'primary' : ''}" data-act="filt" data-f="job" data-v="${k}">${v} <span class="muted">${k === 'all' ? all.length : k === 'open' ? all.filter(j => !['completed', 'cancelled'].includes(j.status)).length : all.filter(j => j.status === k).length}</span></button>`).join('')}</div>
   <div class="table-wrap"><table class="jb-table"><thead><tr><th>#</th><th>Job</th><th>Customer</th><th>Scheduled</th><th>Crew</th><th>Progress</th><th class="right">Amount</th><th>Status</th></tr></thead><tbody>
-  ${list.map(j => { const done = j.checklist.filter(c => c.done).length; return `<tr class="click" data-go="#/job/${j.id}"><td class="b">${j.number}</td><td><div class="b">${esc(j.title)}</div>${divPill(j.division)}</td><td>${custLink(j.customerId)}<div class="small muted">${esc(cust(j.customerId).city || '')}</div></td><td>${j.start ? fDay(j.start) + '<div class="small muted">' + fTime(j.start) + ' · ' + j.duration + 'h</div>' : '<span class="muted">—</span>'}</td><td><div class="row">${j.techIds.map(t => avatar(tech(t))).join('') || '<span class="muted small">Unassigned</span>'}</div></td><td style="min-width:110px"><div class="progress"><div style="width:${j.checklist.length ? done / j.checklist.length * 100 : 0}%"></div></div><div class="small muted">${done}/${j.checklist.length}</div></td><td class="right">${money(totalOf(j.items))}</td><td>${pill(JOB_ST, j.status)}</td></tr>`; }).join('') || '<tr><td colspan="8" class="empty">No jobs</td></tr>'}
+  ${list.map(j => { const done = j.checklist.filter(c => c.done).length; return `<tr class="click" data-go="#/job/${j.id}"><td class="b">${j.number}</td><td><div class="b">${esc(j.title)}</div><span class="pill">${esc(projectServices[serviceBucket(j)]||j.division)}</span></td><td>${custLink(j.customerId)}<div class="small muted">${esc(cust(j.customerId).city || '')}</div></td><td>${j.start ? fDay(j.start) + '<div class="small muted">' + fTime(j.start) + ' · ' + j.duration + 'h</div>' : '<span class="muted">—</span>'}</td><td><div class="row">${j.techIds.map(t => avatar(tech(t))).join('') || '<span class="muted small">Unassigned</span>'}</div></td><td style="min-width:110px"><div class="progress"><div style="width:${j.checklist.length ? done / j.checklist.length * 100 : 0}%"></div></div><div class="small muted">${done}/${j.checklist.length}</div></td><td class="right">${money(totalOf(j.items))}</td><td>${pill(JOB_ST, j.status)}</td></tr>`; }).join('') || '<tr><td colspan="8" class="empty">No jobs</td></tr>'}
   </tbody></table></div></div>`;
 };
 function jobOverview(id) {
@@ -2545,6 +2640,18 @@ const ACT = {
   newCustomer: () => customerModal(null),
   editCustomer: el => customerModal(byId('customers', el.dataset.id)),
   newEstimate: el => newEstimateModal(el.dataset.cust),
+  serviceFilter: el=>{state.div='all';state.filters.projectService=el.dataset.k;render();},
+  scheduleDeal: el=>{
+    const l=dealOf(el.dataset.id);
+    if(!canScheduleDeal()||!l?.customerId)return;
+    const j=leadJob(l);
+    if(j&&!['scheduled','unscheduled'].includes(j.status))return;
+    const service=j?serviceBucket(j):scheduleService(l);
+    if(!j && (l.jobId || l.estimateId && db.estimates.some(e=>e.id===l.estimateId && (e.jobId||e.status!=='approved')))){
+      toast('Check the linked project or approve the estimate first.');return;
+    }
+    jobModal(j,{deal:l.id,stage:el.dataset.stage,customerId:l.customerId,title:l.title||projectServices[service],service,division:CHECKLISTS[service]?service:CHECKLISTS[l.division]?l.division:'solar',estimateId:l.estimateId||null});
+  },
   newJob: el => jobModal(null, { customerId: el.dataset.cust }),
   editJob: el => jobModal(byId('jobs', el.dataset.id)),
   newInvoice: el => form({ title: 'New invoice', fields: [{ k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: el.dataset.cust }, { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: state.div !== 'all' ? state.div : 'hvac' }], saveLabel: 'Create', onSave(v) { const i = createInvoice(v); setTimeout(() => location.hash = '#/invoice/' + i.id); } }),
@@ -4860,6 +4967,9 @@ function moveLeadStage(l, to) {
   if (!l || l.stage === to || to === '__other') return false;
   const need = stageNeeds(l, to);
   if (need.length) { stageRulesModal(l, to, need, () => { if (moveLeadStage(l, to)) { render(); toast('Moved to ' + leadStageName(l)); } }); return false; }
+  if(/^(installation|project|job|install) scheduled$/i.test(PIPELINES[leadPipe(l)]?.stages.find(x=>x[0]===to)?.[1]?.trim()||'') && !leadJob(l)?.start && canScheduleDeal()){
+    ACT.scheduleDeal({dataset:{id:l.id,stage:to}});return false;
+  }
   if (to === 'lost') { const r = prompt('Why was this lead lost? (required)'); if (!r || !r.trim()) return false; l.lostReason = r.trim(); }
   const from = leadStageName(l); l.stage = to; l.stageAt = iso(new Date());
   l.history = [{ ts: iso(new Date()), by: me(), text: `Stage ${from} → ${leadStageName(l)}` }, ...(l.history || [])].slice(0, 120);
@@ -4886,7 +4996,7 @@ function pvHeader(pk, P, all, leads) {
   const open = leads.filter(l => !CLOSED.includes(l.stage)), stale = open.filter(l => ageCls(l) === 'bad').length, lateN = open.filter(l => { const n = nextStep(l); return n && n.late; }).length;
   const pipes = Object.entries(PIPELINES).map(([k, v]) => [k, v.name, db.leads.filter(l => k === 'marketing' || !v.division ? divOK(l) : true).filter(l => leadPipe(l) === k && !CLOSED.includes(l.stage)).length]);
   return `<div class="hs-head">
-    <div class="hs-row1"><h1 class="hs-title">Pipeline <span class="muted">·</span> ${esc(P.name)}</h1>
+    <div class="hs-row1"><h1 class="hs-title">Pipeline <select class="hs-btn hs-pipe" data-act-input="pvPipe" aria-label="Change pipeline" title="Change pipeline">${pipes.map(([k, n, c]) => `<option value="${esc(k)}" ${k === pk ? 'selected' : ''}>${esc(n)} (${c})</option>`).join('')}</select></h1>
       <div class="row" style="gap:8px"><div class="hs-menu"><button class="hs-icon" data-act="hsMenu" data-m="more" title="More" aria-label="More">${ico('more')}</button>${state.hsMenu === 'more' ? `<div class="hs-dd">${canEditSettings() ? '<a href="#/pipelinesEdit">Edit pipelines & stages</a>' : ''}<button data-act="pvExport">Export these deals (CSV)</button>${['owner', 'admin'].includes(cloud.role) || !cloud.on ? '<a href="#/settings">Import from HubSpot…</a>' : ''}</div>` : ''}</div>
       <div class="hs-menu">${canEditSettings() ? `<a class="btn" href="#/pipelinesEdit">${ico('edit')} Edit stages</a>` : ''}<button class="btn primary hs-add" data-act="hsMenu" data-m="add" aria-haspopup="menu">${ico('plus')} New deal</button>${state.hsMenu === 'add' ? `<div class="hs-dd right"><button data-act="newLead" data-pipe="${pk}">Create deal</button>${['owner', 'admin'].includes(cloud.role) || !cloud.on ? '<a href="#/settings">Import from HubSpot</a>' : ''}</div>` : ''}</div></div></div>
     <div class="hs-tabs"><button class="hs-tab ${!active ? 'on' : ''}" data-act="pvClear">All deals</button>${views.map(v => `<span class="hs-tab ${cur === v ? 'on' : ''}"><button data-act="pvApplyView" data-name="${esc(v.name)}">${esc(v.name)}</button><button class="x" data-act="pvDelView" data-name="${esc(v.name)}" title="Delete view">×</button></span>`).join('')}<button class="hs-tab add" data-act="pvSaveView" title="Save the current filters as a view">＋</button></div>
@@ -4895,7 +5005,7 @@ function pvHeader(pk, P, all, leads) {
       <button class="hs-btn ${f.filters ? 'on' : ''}" data-act="pvToggle" data-k="filters">${ico('filter')} Filter${PV_KEYS.filter(k => k !== 'q' && f[k]).length ? ` (${PV_KEYS.filter(k => k !== 'q' && f[k]).length})` : ''}</button>
       <select class="hs-btn" data-act-input="pvSortSel" title="Sort by">${PV_SORTS.map(([k, t, d]) => `<option value="${k}|${d}" ${f.sort === k && f.dir === d ? 'selected' : ''}>⇅ Sort by: ${t}</option>`).join('')}${PV_SORTS.some(([k, , d]) => f.sort === k && f.dir === d) ? '' : `<option selected>⇅ Sort by: ${esc((PV_SORTS.find(x => x[0] === f.sort) || [, f.sort])[1])} (${f.dir > 0 ? '↑' : '↓'})</option>`}</select>
       <div class="hs-right">
-        <select class="hs-btn hs-pipe" data-act-input="pvPipe" title="Pipeline">${pipes.map(([k, n, c]) => `<option value="${k}" ${k === pk ? 'selected' : ''}>${esc(n)} (${c})</option>`).join('')}</select>
+
         <div class="hs-seg"><button data-act="pvView" data-v="board" class="${f.view === 'board' ? 'on' : ''}" title="Board view" aria-label="Board view">${ico('pipeline')}</button><button data-act="pvView" data-v="table" class="${f.view === 'table' ? 'on' : ''}" title="Table view" aria-label="Table view">${ico('menu')}</button></div>
         ${canEditSettings() ? `<a class="hs-icon" href="#/pipelinesEdit" title="Pipeline settings" aria-label="Pipeline settings">${ico('settings')}</a>` : ''}
         <button class="hs-icon" data-act="pvToggle" data-k="filters" title="${f.filters ? 'Hide' : 'Show'} filters">${f.filters ? '⌃' : '⌄'}</button>
@@ -4938,6 +5048,7 @@ function pvDrawer() {
   return `<div class="pv-scrim" data-act="pvClose"></div><aside class="pv-drawer" role="dialog" aria-label="Deal preview">
     <div class="pv-dh"><div style="min-width:0"><div class="small muted">${esc(P.name)}</div><h3>${esc(c.name)}</h3><div class="small">${esc(l.title)}</div></div><div class="row" style="gap:6px"><button class="btn sm" data-act="dealOpen" data-id="${l.id}">Open record ↗</button><button class="btn sm ghost" data-act="pvClose" aria-label="Close">✕</button></div></div>
     <div class="pv-db">
+      ${dealOperations(l)}
       <div class="pv-kpis"><div><div class="l">Value</div><div class="b">${money(l.value)}</div></div><div><div class="l">In stage</div><div class="b"><span class="age ${ageCls(l)}">${daysIn(l)} day${daysIn(l) === 1 ? '' : 's'}</span></div></div><div><div class="l">Created</div><div class="b">${l.createdAt ? shortDay(ymd(new Date(l.createdAt))) : '—'}</div></div></div>
       <label class="f">Stage<select class="inp" data-act-input="pvStage" data-id="${l.id}">${P.stages.map(([k, v]) => `<option value="${k}" ${k === l.stage ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>
       <div class="row" style="gap:8px"><label class="f" style="flex:1">Owner<select class="inp" data-act-input="pvOwner" data-id="${l.id}" ${isSales() ? 'disabled title="Assigned by your manager"' : ''}><option value="">${l.owner ? '— Unassigned' : esc(l.ownerName || '— Unassigned')}</option>${db.techs.map(t => `<option value="${t.id}" ${t.id === l.owner ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></label>
@@ -4972,7 +5083,7 @@ ROUTES.pipeline = () => {
   }).map((h, i) => (colHtml[colsDef[i][0]] = h)).join('');
   // Tablero al estilo HubSpot: todas las etapas abiertas en una fila con desplazamiento lateral.
   const body = f.view === 'table' ? pvTable(pk, P, leads) : `<div class="kanban hs" id="hsBoard">${cols}</div>`;
-  return pvHeader(pk, P, all, leads) + body + pvDrawer();
+  return pvHeader(pk, P, all, leads) + (cloud.on && cloud.role==='sales'?'<a class="btn sm mb" href="#/mycomm">My commissions · Owed &amp; paid</a>':'') + body + pvDrawer();
 };
 ROUTES['pipeline:after'] = () => {
   $$('[data-lead]').forEach(el => {
@@ -5353,6 +5464,7 @@ ROUTES['mycomm:after'] = async () => {
     if (cloud.on) { const { data, error } = await cloud.sb.rpc('opsboss_my_commissions'); if (error) throw error; list = data || []; }
     else list = db.jobs.flatMap(j => commsOf(projInit(j)).filter(c => c.status !== 'void').map(c => ({ ...c, jobId: j.id, number: j.number, title: j.title, customer: cust(j.customerId).name })));
   } catch (e) { box.innerHTML = `<div class="auth-msg bad">${esc(e.message)}</div>`; return; }
+  list=list.filter(c=>['approved','paid'].includes(c.status));
   myCommCache = list; if (!$('#mcBox')) return;
   const paid = list.filter(c => c.status === 'paid'), owed = list.filter(c => c.status === 'approved'), yr = String(new Date().getFullYear());
   const linked = !cloud.on || cloud.techId;
@@ -5647,6 +5759,7 @@ ROUTES.permits = () => {
   const avg = recent.length ? Math.round(recent.reduce((s, p) => s + (parseLocal(p.approvedAt) - parseLocal(p.submitted)) / DAY, 0) / recent.length) : null;
   const table = (rows, empty) => `<div class="table-wrap"><table><thead><tr><th>Type</th><th>Project</th><th>Town / utility</th><th>Waiting</th><th>Last follow-up</th><th>Status</th><th></th></tr></thead><tbody>${rows.map(permitRow).join('') || `<tr><td colspan="7"><div class="empty">${empty}</div></td></tr>`}</tbody></table></div>`;
   return head('Permits, interconnection & PTO', 'What is waiting on us, what is waiting on the town or utility, and how long each one usually takes', `<button class="btn" data-act="permitSlaEdit">Day limits</button><button class="btn primary" data-act="newPermit">＋ Permit</button>`) + `
+  ${nxSection('permits')}
   <div class="grid g4 mb">${kpi('Waiting on us', us.length, `${us.filter(p => p.status === 'rejected').length} need corrections`)}${kpi('Waiting on town / utility', them.length, late.length ? `<span class="down">${late.length} past the usual time</span>` : 'all within time')}${kpi('Inspections scheduled', insp.length)}${kpi('Avg. days to approval', avg == null ? '—' : avg, 'last 90 days')}</div>
   ${portalDirectory()}<div class="card mb"><div class="card-h"><h3>⚑ Waiting on us <span class="muted small">${us.length}</span></h3><span class="small muted">To submit or correct</span></div>${table(us, 'Nothing to submit.')}</div>
   <div class="card mb"><div class="card-h"><h3>⏳ Waiting on the town / utility <span class="muted small">${them.length}</span></h3><span class="small muted">Sorted by how late they are</span></div>${table(them, 'Nothing waiting.')}</div>
@@ -6052,6 +6165,7 @@ ROUTES.deal = id => {
       ${linkedProposal && propsOn() && routeAllowed('proposal') ? `<div class="row mb"><a class="btn sm" href="#/proposal/${encodeURIComponent(linkedProposal.id)}">${esc(linkedProposal.number)} · Service details</a><a class="btn sm" href="#/agreement/${encodeURIComponent(linkedProposal.id)}">Contract ↗</a></div>` : ''}
       <div class="deal-id"><span class="deal-av">${initials(c.name)}</span><div style="min-width:0"><div class="deal-title">${esc(l.title || c.name)}</div><a class="small" href="#/customer/${c.id}">${esc(c.name)}</a></div></div>
       ${visitTools(l)}
+      ${dealOperations(l)}
       <div class="deal-amt">${money(l.value)}</div><div class="small muted">${esc(P.name)} · <b style="color:var(--text)">${esc(leadStageName(l))}</b></div>
       <div class="deal-acts">${Object.entries(DEAL_KINDS).map(([k, [ic, lb]]) => `<button class="deal-act ${tab === 'activity' && kind === k ? 'on' : ''}" data-act="dealCompose" data-k="${k}"><span>${ic}</span>${lb}</button>`).join('')}</div>
     </div>
@@ -6871,7 +6985,8 @@ const PR_INC = {
 };
 const PR_STEPS = { solar: ['Site survey', 'We confirm roof, electrical and shading.'], roofing: ['Measure & materials', 'We confirm measurements and order your roof.'], hvac: ['Home visit', 'We confirm placement of every unit with you.'] };
 const PR = () => { const o = db.settings.pricing || {}, r = {}, D = coSwap(PR_DEF); for (const k of Object.keys(D)) r[k] = typeof D[k] === 'object' && !Array.isArray(D[k]) ? { ...D[k], ...(o[k] || {}) } : (o[k] ?? D[k]); return r; };
-const prAdders = d => { const o = ((db.settings.pricing || {}).adders || {})[d] || {}; return PR_ADD[d].map(a => { const x = [...a]; if (o[a[0]] != null && o[a[0]] !== '') x[3] = num(o[a[0]]); return x; }); };
+const prAdders = d => { const o = ((db.settings.pricing || {}).adders || {})[d] || {}; const extra = d==='solar' ? [['smallSystem','Small system','fix',0,'Below 4.5 kW'],['guardPanel','Standalone critter guard','ea',0,'Per panel'],['roofReplacement','Roof replacement','var',0]] : d==='roofing' ? [['cdxSq','CDX layover','sq',0],['deckSq','Re-deck','sq',0],['smallSky','Fixed skylight · small','ea',0],['largeSky','Fixed skylight · large','ea',0]] : [];
+  return [...PR_ADD[d],...extra.filter(x=>Object.hasOwn(o,x[0]) || x[0]==='roofReplacement'&&Object.hasOwn(o,'smallSystem'))].map(a => { const x = [...a]; if (o[a[0]] != null && o[a[0]] !== '') x[3] = num(o[a[0]]); return x; }); };
 const canPricing = () => !cloud.on || ['owner', 'admin', 'finance'].includes(cloud.role);
 const kw = w => (w / 1000).toLocaleString('en-US', { maximumFractionDigits: 2 });
 const btuT = b => num(b).toLocaleString('en-US') + ' BTU';
@@ -7408,9 +7523,93 @@ const PR_FIELDS = [
   ['HVAC', [['hvac.marginStd', 'Target margin — standard (%)'], ['hvac.marginPrem', 'Target margin — premium (%)'], ['hvac.comm', 'Rep commission (%)'], ['hvac.premBonus', 'Premium commission bonus (%)'], ['hvac.tax', 'Sales tax on materials (%)'], ['hvac.laborBase', 'Labor — per job ($)'], ['hvac.laborHead', 'Labor — per indoor unit ($)'], ['hvac.laborCond', 'Labor — per outdoor unit ($)'], ['hvac.lineSet', 'Line set per indoor unit ($)'], ['hvac.lineHide', 'Line-hide per indoor unit ($)'], ['hvac.cable', 'Cable per indoor unit ($)'], ['hvac.drain', 'Drain per indoor unit ($)'], ['hvac.pump', 'Condensate pump ($)'], ['hvac.wholeTon', 'Mass Save whole-home ($/ton)'], ['hvac.partialTon', 'Mass Save partial-home ($/ton)'], ['hvac.rebateCap', 'Rebate cap ($)'], ['hvac.heatTerm', 'HEAT Loan term (months)'], ['hvac.deposit', 'Deposit ($)'], ['hvac.warranty', 'Warranty text', 'text']]],
   ['Bundle & brand', [['bundle.per', 'Bundle discount per extra service ($)'], ['bundle.max', 'Bundle discount max ($)'], ['discountCapPct', 'Extra discount cap (%)'], ['brand.web', 'Website', 'text']]],
 ];
+const nxLabels={
+ hvac:['Standard margin %','Premium margin %','Plan A commission %','A per point %','A minimum %','Plan B commission %','B per point %','B minimum %'],
+ solar:['Dealer EPC $/W','Internal EPC $/W','Sungage fee % (reference only)','Sungage term (years)'],
+ roof:['Subcontract $/sq','Net margin %','Base override $/sq (0 = auto)','Base commission %','Commission at 35%','Commission at 40%','Plywood commission %','Commission per chimney $','Rep band $/sq','CDX $/sheet','CDX $/sq','Ledger $/ft','Re-deck $/sheet','Re-deck $/sq','Flashing $/chimney','Small skylight $','Large skylight $'],
+ savings:['Fuel escalation %','Heat pump operating cost %'], payments:['30/40/30 minimum $'],
+ roi:['Seasonal COP','Electricity $/kWh','Maintenance $/year','Labor warranty years','Buyout $'],
+ extras:['Bundle per service $','Bundle cap $','Discount cap %','Align rep $/W']
+};
+const nxKeys=['ground','trench','trenchFt','struct','metalRoof','smallSystem','critter','guardPanel','rafter','roofReplacement','steep','tech','consump','story3','align','smart','premium','mpu100','mpu200','swap100','swap200','meter','reloc','subpanel','ev'];
+function nxCatalog(v){
+  if(v?.adders?.length!==25||!Object.entries(nxLabels).every(([k,labels])=>v[k]?.length===labels.length&&v[k].every(n=>Number.isFinite(n)&&n>=0)))throw Error('Incomplete pricing version');
+  const roof=v.roof;
+  return {solar:{floor:v.solar[1]},roofing:{cost:roof[0],band:roof[8],tiers:[[40,roof[5]],[35,roof[4]],[0,roof[3]]]},
+    hvac:{marginStd:v.hvac[0],marginPrem:v.hvac[1],comm:v.hvac[2],premBonus:(v.hvac[1]-v.hvac[0])*v.hvac[3]},
+    bundle:{per:v.extras[0],max:v.extras[1]},discountCapPct:v.extras[2],
+    adders:{solar:Object.fromEntries(v.adders.map((a,i)=>[nxKeys[i],a[2]]).filter((_,i)=>v.adders[i][1]!=='variable')),
+      roofing:{cdx:roof[9],cdxSq:roof[10],boards:roof[11],fullDeck:roof[12],deckSq:roof[13],chimney:roof[14],smallSky:roof[15],largeSky:roof[16]}}};
+}
+function nxPricingView(v,admin){
+  const row=(l,x)=>`<div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)"><span>${esc(l)}</span><b>${esc(String(x))}</b></div>`;
+  return `<p>Nexis Power · Version 2 snapshot · No active discounts</p>
+    ${Object.entries(nxLabels).map(([k,labels])=>`<details class="mb"><summary class="b">${k.toUpperCase()}</summary>${labels.map((l,i)=>row(l,v[k][i])).join('')}</details>`).join('')}
+    ${admin?row('Domestic content holdback $/W · platform admin',admin.holdback):''}
+    <details class="mb"><summary class="b">Adders (${v.adders.length})</summary>${v.adders.map(([l,u,n])=>row(l,u==='variable'?'Per job':money2(n)+' / '+u)).join('')}</details>
+    <p class="small">Apply replaces matching solar floor, adders, roof costs and commission tiers, HVAC Plan A margins and bundle settings. Other fields are reference only. Saved contracts stay unchanged.</p>
+    <button class="btn primary" id="nxApply">Apply matching rates to pricing settings</button>`;
+}
+function nxEstimate(data,town,zone,kind,price){
+  const matched=data.towns.map(line=>line.split('|')).find(a=>a[0].toLowerCase()===town.trim().toLowerCase());
+  if(matched && ((kind==='solar'&&price===30000)||(kind==='battery'&&price===17000))){
+    const start=kind==='solar'?3:7;
+    return {total:Number(matched[start+3]),detail:matched.slice(start,start+3).map(Number),sample:true};
+  }
+  const layer=Number(matched?.[2]||zone),rates=data.zones[layer-1];
+  if(!rates||!Number.isFinite(price)||price<=0)return null;
+  const [rate,electric,battery,added]=rates;
+  const building=Math.round(price*rate/10)/100;
+  return {layer,total:kind==='solar'?building+electric:kind==='battery'?battery:added};
+}
+function nxPermitView(data,box){
+  box.innerHTML=`<form class="form"><label class="f">Town<input class="inp" name="town" list="nxTowns" placeholder="Woburn"><datalist id="nxTowns">${data.towns.map(s=>`<option value="${esc(s.split('|')[0])}"></option>`).join('')}</datalist></label>
+    <label class="f">Fallback distance from Boston City Hall<select class="inp" name="zone"><option value="">Select if town is missing</option>${['Under 6 mi','6–12 mi','12–20 mi','20–35 mi','35–60 mi','60+ mi'].map((l,i)=>`<option value="${i+1}">${l}</option>`).join('')}</select></label>
+    <label class="f">Job<select class="inp" name="kind"><option value="solar">Solar</option><option value="battery">Battery only</option><option value="added">Battery added to solar</option></select></label>
+    <label class="f">Contract value ($)<input class="inp" type="number" name="price" min="0.01" step="0.01" required value="30000"></label>
+    <button class="btn primary" type="submit">Estimate fees</button><div class="full" aria-live="polite" id="nxAmount"></div></form>
+    <p class="small muted">Budget estimates only · Dec 12, 2026. Town examples assume 8 kW, 20 panels at $30,000 or one $17,000 battery. Other values use distance bands. Use Nexis for ZIP codes, custom sizes and local rules.</p>`;
+  const form=box.querySelector('form'),out=box.querySelector('#nxAmount');
+  form.oninput=()=>out.textContent='';
+  form.elements.kind.onchange=()=>{form.elements.price.value=form.elements.kind.value==='solar'?30000:17000;};
+  form.onsubmit=e=>{
+    e.preventDefault();
+    const f=form.elements,r=nxEstimate(data,f.town.value,f.zone.value,f.kind.value,Number(f.price.value));
+    out.textContent=!r?'Choose a listed town or a distance band.':money2(r.total)+(r.sample?' · Town example · Building '+money2(r.detail[0])+' · Electrical '+money2(r.detail[1])+' · Fire '+money2(r.detail[2]):' · Zone '+r.layer+' estimate');
+  };
+}
+function nxSection(section){
+  if(!cloud.on||!cloud.company?.home||section==='pricing'&&!canAdmin())return '';
+  return `<div class="card mb"><div class="card-h"><button class="btn" data-act="nxReference" data-section="${section}">${section==='pricing'?'Pricing settings · Nexis':'Permit estimator'}</button><a target="_blank" rel="noopener noreferrer" href="https://portal.nexispower.com/admin/${section}">Open live Nexis ↗</a></div><div class="card-b" hidden></div></div>`;
+}
+ACT.nxReference=async el=>{
+  const section=el.dataset.section, box=el.closest('.card').querySelector('.card-b');
+  if(!nxSection(section))return;
+  if(!box.hidden){box.hidden=true;return;}
+  box.hidden=false;box.textContent='Loading…';
+  const company=cloud.company.id;
+  try{
+    const {data,error}=await cloud.sb.from('nexis_reference_v2').select('section,payload').eq('company_id',company).in('section',section==='pricing'?['pricing','admin']:['permits']);
+    if(error||!data?.length||company!==cloud.company.id)throw Error('Reference unavailable for this account.');
+    const rows=Object.fromEntries(data.map(x=>[x.section,x.payload]));
+    if(section==='permits')return nxPermitView(rows.permits,box);
+    const cfg=nxCatalog(rows.pricing);
+    box.innerHTML=nxPricingView(rows.pricing,rows.admin);
+    box.querySelector('#nxApply').onclick=()=>confirmDlg('Replace the matching pricing fields for Nexis Power? This affects future quotes and edits.',()=>{
+      if(!canAdmin()||!cloud.company?.home||company!==cloud.company.id)return;
+      const p=prStore();
+      for(const k of ['hvac','roofing','solar','bundle'])p[k]={...p[k],...cfg[k]};
+      p.adders=p.adders||{};
+      for(const k of ['solar','roofing'])p.adders[k]={...p.adders[k],...cfg.adders[k]};
+      p.discountCapPct=cfg.discountCapPct;
+      runLog('settings','Nexis V2 pricing applied');save();render();
+    });
+  }catch(e){box.textContent=e.message;}
+};
+
 function qbPricing() {
   const P = PR(), get = p => p.split('.').reduce((o, k) => o == null ? o : o[k], P);
-  return `<div class="auth-msg mb">${cloud.company && !cloud.company.home ? 'Set your own prices here.' : 'Prices come from the Nexis Command Center.'} Changes apply to new and edited proposals; saved proposals keep their price.</div>
+  return nxSection('pricing')+`<div class="auth-msg mb">Set your own prices here. Changes apply to new and edited proposals; saved proposals keep their price.</div>
   <div class="grid g2">${PR_FIELDS.map(([t, fs]) => `<div class="card mb"><div class="card-h"><h3>${t}</h3></div><div class="card-b qb-grid">${fs.map(([p, l, ty]) => `<label class="f ${ty === 'text' ? 'full' : ''}">${l}<input class="inp" data-act-input="prSet" data-p="${p}" ${ty === 'text' ? '' : ty === 'color' ? 'type="color"' : 'type="number" step="any"'} value="${esc(get(p))}"></label>`).join('')}</div></div>`).join('')}
   <div class="card mb"><div class="card-h"><h3>Roofing materials</h3><button class="btn sm" data-act="prMat">＋ Material</button></div><div class="card-b">${P.roofing.materials.map((m, i) => `<div class="qb-row"><input class="inp" data-act-input="prMatSet" data-i="${i}" data-f="0" value="${esc(m[0])}"><label class="small">$/sq<input class="inp sm" type="number" data-act-input="prMatSet" data-i="${i}" data-f="1" value="${m[1]}"></label><label class="small">floor<input class="inp sm" type="number" data-act-input="prMatSet" data-i="${i}" data-f="2" value="${m[2]}"></label>${i ? `<button class="btn ghost sm danger" data-act="prMatDel" data-i="${i}">✕</button>` : ''}</div>`).join('')}</div></div>
   ${['solar', 'roofing', 'hvac'].map(d => `<div class="card mb"><div class="card-h"><h3>${DIV[d].name} adders</h3></div><div class="card-b">${prAdders(d).filter(a => a[2] !== 'var').map(([k, n, u, p]) => `<div class="qb-l"><span>${esc(n)} <span class="small muted">${u === 'w' ? '$/W' : u === 'fix' ? 'flat $' : u === 'sq' ? '$/sq' : u === 'ft' ? '$/ft' : '$ each'}</span></span><input class="inp sm" style="width:100px;text-align:right" type="number" step="any" data-act-input="prAdd" data-d="${d}" data-k="${k}" value="${p}"></div>`).join('')}</div></div>`).join('')}</div>`;
@@ -8218,7 +8417,7 @@ const ico = (n, cls = '') => `<svg class="ico ${cls}" viewBox="0 0 24 24" fill="
 const hydrateIcons = (root = document) => $$('[data-ico]', root).forEach(el => { el.outerHTML = ico(el.dataset.ico); });
 
 // Menu: two fixed groups, then collapsible areas. Each link is shown only if the role may open it.
-const NAV_LABEL = { home: 'Home', schedule: 'Schedule', pipeline: 'Pipeline', customers: 'Customers', leads: 'Leads', estimates: 'Estimates', jobs: 'Jobs', invoices: 'Invoices', pricebook: 'Price book', mywork: 'My work', tasks: 'Tasks', alerts: 'Notifications', money: 'Overview', finance: 'Finance', accounting: 'Accounting (QuickBooks)', exceptions: 'Exceptions', purchasing: 'Purchasing & bills', commissions: 'Commissions', mycomm: 'My commissions', plans: 'Memberships', rebates: 'Rebates & incentives', workflows: 'Workflows', quote: 'Proposal builder', tools: 'Calculators', dashboard: 'Dashboard', boards: 'Team dashboards', reports: 'Reports', runs: 'Automation log', audit: 'Audit log', team: 'Team', field: 'Field work orders', permits: 'Permits & inspections', service: 'Service & warranties', compdocs: 'Company documents', mydocs: 'My documents', setup: 'Setup', settings: 'Settings', companies: 'Companies', platform: 'Platform' };
+const NAV_LABEL = { home: 'Home', schedule: 'Schedule', pipeline: 'Pipeline', customers: 'Customers', leads: 'Leads', estimates: 'Estimates', jobs: 'Projects', invoices: 'Invoices', pricebook: 'Price book', mywork: 'My work', tasks: 'Tasks', alerts: 'Notifications', money: 'Overview', finance: 'Finance', accounting: 'Accounting (QuickBooks)', exceptions: 'Exceptions', purchasing: 'Purchasing & bills', commissions: 'Commissions', mycomm: 'My commissions', plans: 'Memberships', rebates: 'Rebates & incentives', workflows: 'Workflows', quote: 'Proposal builder', tools: 'Calculators', dashboard: 'Dashboard', boards: 'Team dashboards', reports: 'Reports', runs: 'Automation log', audit: 'Audit log', team: 'Team', field: 'Field work orders', permits: 'Permits & inspections', service: 'Service & warranties', compdocs: 'Company documents', mydocs: 'My documents', setup: 'Setup', settings: 'Settings', companies: 'Companies', platform: 'Platform' };
 const NAV_ICON = { home: 'home', schedule: 'calendar', pipeline: 'pipeline', customers: 'users', leads: 'userPlus', estimates: 'file', jobs: 'briefcase', invoices: 'receipt', pricebook: 'book' };
 const NAV_GROUPS = [
   { k: 'inbox', label: 'Inbox', ic: 'inbox', items: ['mywork', 'tasks', 'alerts'] },
@@ -8521,7 +8720,10 @@ function leadCat(l) {
 }
 const LEAD_CHIP = { new: 'New', contacted: 'Contacted', estimate: 'Estimate sent', won: 'Won', lost: 'Lost' };
 const leadLastContact = l => { const c = l.customerId ? byId('customers', l.customerId) : null, ts = [...(l.history || []).map(h => h.ts), ...((c && c.log) || []).filter(x => ['call', 'sms', 'email', 'visit'].includes(x.kind)).map(x => x.ts)].filter(Boolean).sort().pop(); return ts || null; };
-const leadJob = l => db.jobs.find(j => j.leadId === l.id || (l.estimateId && j.estimateId === l.estimateId));
+const leadJob = l => {
+  const same=j=>j.customerId===l.customerId;
+  return (l.jobId&&db.jobs.find(j=>same(j)&&j.id===l.jobId)) || db.jobs.find(j=>same(j)&&j.leadId===l.id) || db.jobs.find(j=>same(j)&&l.estimateId&&j.estimateId===l.estimateId);
+};
 const LD_DATES = [['', 'Any date'], ['7', 'Last 7 days'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], ['365', 'Last 12 months']];
 function leadsFiltered() {
   const f = state.filters, q = String(f.ldQ || '').trim().toLowerCase(), qd = q.replace(/\D/g, '');
@@ -8979,6 +9181,7 @@ ROUTES.pricebook = () => {
     body = `<div class="toolbar ld-tools pb-tools"><span class="small muted">Discounts can be added to estimates, jobs and invoices from “From price book”.</span><span style="flex:1"></span><button class="btn primary sm" data-act="discNew">${ico('plus')} Discount</button></div>
       <div class="card"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Type</th><th class="right">Amount</th></tr></thead><tbody>${D.map(d => `<tr class="click" data-act="discEdit" data-id="${d.id}" tabindex="0"><td class="b">${esc(d.name)}</td><td>${d.type === 'pct' ? 'Percent of subtotal' : 'Fixed amount'}</td><td class="right">${d.type === 'pct' ? num(d.value) + '%' : money2(d.value)}</td></tr>`).join('') || '<tr><td colspan="3"><div class="empty">No discounts yet.</div></td></tr>'}</tbody></table></div></div>`;
   }
+  body=nxSection('pricing')+body;
   return head('Price book', 'Services, materials and pricing your team uses on estimates and jobs') + `<div class="tabs" role="tablist">${tabs.map(([k, v]) => `<button role="tab" aria-selected="${S.tab === k}" data-act="pbTab" data-v="${k}" class="${S.tab === k ? 'on' : ''}">${v}</button>`).join('')}</div>` + body;
 };
 ROUTES['pricebook:after'] = () => searchBind('#pbQ', v => { PBS().q = v; });
@@ -10327,8 +10530,8 @@ function allocCard(i) {
 { const _sa = ACT.stageAdvance; ACT.stageAdvance = el => { const j = projInit(byId('jobs', el.dataset.id)), f = flowOf(j); if (stageIdx(j) === f.length - 1) { const iss = allocIssues(j); if (iss.length) { modal({ title: 'Cannot close the project yet', body: `<p>These invoices are not fully split across the service orders. Split each one so the contract is counted once:</p>${iss.map(x => `<div class="list-item"><a class="b" href="#/invoice/${x.i.id}" data-dismiss>${esc(x.i.number)}</a><span class="small muted" style="flex:1;margin-left:8px">${esc(x.why)}</span></div>`).join('')}`, foot: '<button class="btn primary" data-dismiss>OK</button>' }); return; } } return _sa(el); }; }
 
 // Partidas de costo: proyecto, orden, fase, categoría, cantidad, unidad, tarifa, proveedor y comprobante.
-ACT.addCost = el => { const j = projInit(byId('jobs', el.dataset.id)), os = soOf(j);
-  form({ title: 'Add cost line', fields: [
+ACT.addCost = el => { if(el.dataset.paidLabel&&!canRates())return; const j = projInit(byId('jobs', el.dataset.id)), os = soOf(j);
+  form({ title: el.dataset.paidLabel||'Add cost line', fields: [
     { k: 'category', label: 'Category', type: 'select', options: COST_CATS, value: el.dataset.cat || 'Materials' },
     ...(os.length ? [{ k: 'orderId', label: 'Service order', type: 'select', options: [['', 'Whole project'], ...os.map(o => [o.id, soName(j, o)])] }] : []),
     { k: 'phase', label: 'Phase', type: 'select', options: [['', '—'], ...flowOf(j).map(s => [s[0], s[1]])], value: j.ops.stage },
@@ -10336,7 +10539,7 @@ ACT.addCost = el => { const j = projInit(byId('jobs', el.dataset.id)), os = soOf
     { k: 'amount', label: 'Amount ($) — or leave blank to use quantity × rate', type: 'number', step: '0.01' },
     { k: 'vendor', label: 'Vendor / paid to' }, { k: 'date', label: 'Date', type: 'date', value: ymd(new Date()) },
     { k: 'receipt', label: 'Receipt # or link', full: true }, { k: 'note', label: 'Note', full: true }],
-    onSave(v) { const amt = v.amount ? num(v.amount) : num(v.qty) * num(v.rate); if (!amt) { toast('Enter an amount or quantity × rate'); return false; }
+    onSave(v) { const amt = v.amount ? num(v.amount) : num(v.qty) * num(v.rate); if (!amt || !Number.isFinite(amt) || (el.dataset.paidLabel && amt<0.005)) { toast('Enter an amount or quantity × rate'); return false; }
       j.fin.costs.push({ id: uid(), category: v.category, orderId: v.orderId || '', phase: v.phase || '', qty: v.qty ? num(v.qty) : '', unit: v.unit, rate: v.rate ? num(v.rate) : '', amount: Math.round(amt * 100) / 100, vendor: v.vendor, date: v.date, receipt: v.receipt, note: v.note, by: me(), paid: true });
       hist(j, `Cost ${v.category} ${money2(amt)} ${v.vendor || ''}`); } }); };
 

@@ -60,7 +60,7 @@ a{color:var(--brand)}
 .dropdown.open{display:block}
 .dropdown button{display:block;width:100%;text-align:left;border:0;background:none;padding:8px 10px;border-radius:7px;cursor:pointer}
 .dropdown button:hover{background:var(--panel-2)}
-#view{padding:24px;outline:none;max-width:1500px;width:100%}
+#view{padding:24px;outline:none;max-width:none;width:100%;min-width:0}
 .mobile-only{display:none}
 
 /* Common */
@@ -1709,3 +1709,7 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
   .cal-fil .inp.sm { min-width: 0; flex: 1 1 140px; }
   .av-row { flex-direction: column; gap: 4px; } .av-rg .inp.sm { width: 104px; }
 }
+
+.hs-title{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
+.hs-title .hs-pipe{font:inherit;font-size:clamp(16px,1.35vw,22px);height:auto;max-width:min(68vw,520px);color:var(--text);border-radius:9px;padding:5px 12px}
+@media(max-width:800px){.hs-row1{flex-wrap:wrap}.hs-title{width:100%}.hs-title .hs-pipe{min-width:0;flex:1}}
