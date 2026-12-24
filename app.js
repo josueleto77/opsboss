@@ -10352,7 +10352,7 @@ function unbilledWork() {
 }
 // Cobros bloqueados: vencidos o en disputa, agrupados por quien paga (cliente, banco, programa o financiador).
 function blockedCollections() {
-  const g = {};
+  const g = Object.create(null);
   db.invoices.filter(i => !['void', 'draft'].includes(i.status) && invBal(i) > 0.009 && (invStatus(i) === 'overdue' || i.disputed)).forEach(i => {
     const p = finPayer(i), k = p || cust(i.customerId).name || 'Customer';
     const x = g[k] = g[k] || { payer: k, kind: p ? 'Financier / program' : 'Customer', invs: [], bal: 0 };
@@ -10431,69 +10431,92 @@ function projectControlCard(jobs) {
     </tbody></table></div></section>`;
 }
 ACT.costRisk=()=>{state.filters.costRisk=!state.filters.costRisk;render();};
+const ccSections=[['today','Today','checkSquare'],['cash','Cash flow','chart'],['billing','Billing','dollar'],['projects','Projects','briefcase'],['capacity','Capacity','team']];
+function ccSwitch(key){
+  if(!canMoney()||!ccSections.some(([k])=>k===key))return;
+  state.filters.ccSection=key;
+  $$('.ccDesk [data-cc-panel]').forEach(p=>p.hidden=p.dataset.ccPanel!==key);
+  $$('.ccDesk [data-act="ccSwitch"]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.k===key)));
+}
+ACT.ccSwitch=el=>ccSwitch(el.dataset.k);
+function ccBalanceChart(C){
+  const values=C.W.map(w=>w.bal), min=Math.min(0,...values),max=Math.max(0,...values),span=max-min||1;
+  const pos=v=>100*(max-v)/span;
+  return `<div class="ccTrend"><div class="ccTrendHead"><b>Weekly closing balance</b><span>Week 13 · ${money2(values.at(-1))}</span></div>
+  <div class="ccBars" style="--zero:${pos(0)}%" role="img" aria-label="Projected closing balances. Weekly amounts are listed below.">
+    ${C.W.map(w=>`<div title="${esc(fDate(w.s))} · ${money2(w.bal)}"><i class="${w.bal<0?'negative':''}" style="top:${pos(Math.max(0,w.bal))}%;height:${100*Math.abs(w.bal)/span}%"></i></div>`).join('')}
+  </div><div class="ccTrendHead muted small"><span>${fDate(C.W[0].s)}</span><span>Low · ${money2(C.low)}</span><span>${fDate(C.W.at(-1).s)}</span></div></div>`;
+}
 ROUTES.command = () => {
   if (!canMoney()) return head('Not available', '') + '<div class="card"><div class="empty">The command center is for owners, finance and operations.</div></div>';
   DR = {};
   const adverse = !!state.filters.ccAdv, C = cash13(adverse), U = unbilledWork(), B = blockedCollections(), M = marginRisk(), K = realCapacity(), T = topDecisions(C);
   const dim = state.filters.ccDim || 'division', svc = state.filters.ccSvc || '', per = state.filters.ccPer || '90';
   const since = per === 'all' ? 0 : Date.now() - num(per) * DAY;
-  const pj = ccJobs().filter(j => (!svc || j.division === svc) && new Date(signDate(j)).getTime() >= since), PB = profitBy(dim, pj), tRev = sumBy(PB, x => x.rev), tGross = sumBy(PB, x => x.gross);
+  const pj = ccJobs().filter(j => (!svc || serviceBucket(j) === svc) && new Date(signDate(j)).getTime() >= since), PB = profitBy(dim, pj), tRev = sumBy(PB, x => x.rev), tGross = sumBy(PB, x => x.gross);
   const uReady = U.filter(x => x.ready), cap0 = K.slice(0, 2), capPct = sumBy(cap0, w => w.cap) ? sumBy(cap0, w => w.hConf) / sumBy(cap0, w => w.cap) : 0;
   const cp = cashPlan(), priv = canRates();
-  return head('Command center', 'Where margin is leaking, what can be collected today and who has to act', `${nexisProposals()?'<a class="btn primary" href="'+NEXIS_ROI+'" target="_blank" rel="noopener noreferrer">Nexis Power · Proposals ↗</a>':''}<a class="btn sm" href="#/boards">Team dashboards</a>`) + `
-  <div class="card mb cc-top"><div class="card-h"><h3>Today’s 5 decisions</h3><span class="small muted">largest impact on cash or margin first</span></div><div class="card-b">
+  const current=ccSections.some(([k])=>k===state.filters.ccSection)?state.filters.ccSection:'today';
+  const outstanding=db.invoices.filter(i=>!['void','draft'].includes(i.status)&&invBal(i)>.009);
+  const section=k=>'<section data-cc-panel="'+k+'" id="cc-panel-'+k+'" '+(current===k?'':'hidden')+'>';
+  const metric=(label,value,sub,key,rows,tone='')=>{
+    DR[key]={title:label,rows};
+    return `<button type="button" class="card ccMetric" data-act="drill" data-k="${key}"><span>${esc(label)} ↗</span><strong class="${tone}">${esc(value)}</strong><small>${esc(sub)}</small></button>`;
+  };
+  return '<div class="ccDesk">'+head('Command center', new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'})+' · '+(state.div==='all'?'All services':esc(DIV[state.div]?.name||state.div)), `${nexisProposals()?'<a class="btn primary" href="'+NEXIS_ROI+'" target="_blank" rel="noopener noreferrer">Nexis Power · Proposals ↗</a>':''}<a class="btn sm" href="#/boards">Team dashboards</a>`) + `
+  <nav class="ccNav" aria-label="Command center views">${ccSections.map(([k,label,icon])=>`<button data-act="ccSwitch" data-k="${k}" aria-controls="cc-panel-${k}" aria-pressed="${current===k}">${ico(icon)}${label}</button>`).join('')}</nav>
+  ${adverse||C.stale?`<div class="ccNotice">${adverse?'Adverse scenario active. ':''}${!C.asOf?'Opening balance missing. Cash projections assume a zero opening balance.':C.stale?'Opening balance is over seven days old. Review before relying on the forecast.':''} <button class="btn sm" data-act="ccScroll" data-k="cc-cash">Review cash flow</button></div>`:''}
+  ${section('today')}
+  ${state.div!=='all'?'<p class="small muted mb">Invoices and collections cover the company. Project metrics follow the selected service. Use All for the full cash forecast.</p>':''}
+  <div class="grid g3 mb cc-tiles">
+    ${metric('Outstanding invoices',money(sumBy(outstanding,invBal)),outstanding.length+' unpaid · company total','cc-ar',outstanding.map(iRow))}
+    ${metric('Blocked collections', money(sumBy(B, b => b.bal)), `${B.length} payer${B.length === 1 ? '' : 's'} · overdue or disputed`, 'cc-t3', B.flatMap(b => b.invs.map(iRow)), B.length ? 'down' : '')}
+    ${metric('Unbilled work', money(sumBy(U, x => x.F.unbilled)), `${uReady.length} ready to invoice · ${U.length - uReady.length} waiting on paperwork`, 'cc-t2', U.map(x => drillRow(`${x.j.number} · ${x.j.title}`, x.ready ? `ready · ${x.days} d waiting` : 'needs ' + x.miss.map(m => m.label).join(', '), money(x.F.unbilled), '#/job/' + x.j.id)))}
+    ${metric('Margin at risk', money(sumBy(M, m => m.risk)), `${M.length} project${M.length === 1 ? '' : 's'} below contracted margin`, 'cc-t4', M.map(m => drillRow(`${m.j.number} · ${m.j.title}`, `${pct2(m.curPct)} → ${pct2(m.fcPct)}`, money(m.risk), '#/job/' + m.j.id)), M.length ? 'down' : '')}
+    ${metric('13-week cash · low point', C.asOf?money(C.low):'—', !C.asOf?'Set opening balance in Cash flow':C.neg ? `negative the week of ${fDate(C.neg.s)} · need ${money(C.need)}` : 'No negative weekly close', 'cc-t1', C.W.flatMap(w => [...w.inR,...w.outR]), C.neg ? 'down' : '')}
+    ${metric('Real capacity · next 2 weeks', sumBy(cap0,w=>w.cap)?pct(capPct):'—', `${sumBy(cap0, w => w.hConf)} h confirmed + ${sumBy(cap0, w => w.hTent)} h tentative of ${sumBy(cap0, w => w.cap)} h`, 'cc-t5', cap0.flatMap(w => [...w.conf, ...w.tent].map(j => drillRow(`${j.number} · ${j.title}`, `${j.start ? 'confirmed ' + fDate(j.start) : 'tentative ' + fDate(parseLocal(j.expectedInstall))}${w.blk.includes(j) ? ' · blocked' : ''}`, `${num(j.duration) || 8} h`, '#/job/' + j.id))))}
+  </div>
+  <div class="card mb cc-top"><div class="card-h"><h3>Today’s priorities</h3><span class="small muted">Up to 5 actions by financial impact</span></div><div class="card-b">
     ${T.map((d, i) => `<div class="cc-dec"><div class="cc-n">${i + 1}</div><div class="cc-body"><div class="b">${esc(d.title)}</div><div class="small muted">${esc(d.sub)}</div><div class="small cc-meta"><span class="pill ${d.kind === 'Cash' || d.kind === 'Margin' ? 'bad' : d.kind === 'Approval' ? 'warn' : 'info'}">${d.kind}</span> <b>${money(d.amt)}</b> · owner ${esc(d.owner)} · due ${fDate(parseLocal(d.due))}</div></div><div class="cc-act">${d.act}</div></div>`).join('') || '<div class="muted">Nothing urgent. ✓</div>'}
   </div></div>
-  <div class="grid g3 mb cc-tiles">
-    ${tile('13-week cash · low point', money(C.low), C.neg ? `negative the week of ${fDate(C.neg.s)} · need ${money(C.need)}` : 'stays positive', 'cc-t1', C.W.flatMap(w => w.outR), C.neg ? 'down' : '')}
-    ${tile('Unbilled work', money(sumBy(U, x => x.F.unbilled)), `${uReady.length} ready to invoice · ${U.length - uReady.length} waiting on paperwork`, 'cc-t2', U.map(x => drillRow(`${x.j.number} · ${x.j.title}`, x.ready ? `ready · ${x.days} d waiting` : 'needs ' + x.miss.map(m => m.label).join(', '), money(x.F.unbilled), '#/job/' + x.j.id)))}
-    ${tile('Blocked collections', money(sumBy(B, b => b.bal)), `${B.length} payer${B.length === 1 ? '' : 's'} · overdue or disputed`, 'cc-t3', B.flatMap(b => b.invs.map(iRow)), B.length ? 'down' : '')}
-    ${tile('Margin at risk', money(sumBy(M, m => m.risk)), `${M.length} project${M.length === 1 ? '' : 's'} below contracted margin`, 'cc-t4', M.map(m => drillRow(`${m.j.number} · ${m.j.title}`, `${pct2(m.curPct)} → ${pct2(m.fcPct)}`, money(m.risk), '#/job/' + m.j.id)), M.length ? 'down' : '')}
-    ${tile('Real capacity · next 2 weeks', pct(capPct), `${sumBy(cap0, w => w.hConf)} h confirmed + ${sumBy(cap0, w => w.hTent)} h tentative of ${sumBy(cap0, w => w.cap)} h`, 'cc-t5', cap0.flatMap(w => [...w.conf, ...w.tent].map(j => drillRow(`${j.number} · ${j.title}`, `${j.start ? 'confirmed ' + fDate(j.start) : 'tentative ' + fDate(parseLocal(j.expectedInstall))}${w.blk.includes(j) ? ' · blocked' : ''}`, `${num(j.duration) || 8} h`, '#/job/' + j.id))))}
-    ${tile('Aggregate margin', pct2(tRev ? tGross / tRev : 0), `${money(tGross)} profit ÷ ${money(tRev)} sales`, 'cc-t6', pj.map(j => pRow({ j, F: finOf(j) })))}
-  </div>
-
-  <div class="card mb" id="cc-cash"><div class="card-h"><h3>Company cash · 13 weeks</h3><div class="row">
+  </section>
+  ${section('cash')}<div class="card mb" id="cc-cash"><div class="card-h"><h3>Company cash · 13 weeks</h3><div class="row">
     <label class="check small"><input type="checkbox" data-act-input="ccAdv" ${adverse ? 'checked' : ''}> Adverse scenario <span class="muted">(financier pays 14 d late · materials +5%)</span></label>
     ${priv ? `<button class="btn sm" data-act="ccOpening">Opening balance</button><button class="btn sm" data-act="ccEntry">＋ Planned in/out</button>` : ''}</div></div>
     <div class="card-b small ${C.stale ? 'cc-stale' : 'muted'}">${priv ? `Opening balance <b>${money(C.opening)}</b>${C.asOf ? ` as of ${fDate(parseLocal(C.asOf))}${cp.by ? ' by ' + esc(cp.by) : ''}` : ''}. ${C.stale ? '⚠ Finance updates it every Friday — it is out of date.' : ''} Overdue invoices count at ${num(cp.probOverdue)}%.` : 'Opening balance and planned entries are visible to owner and finance only; this view starts at $0.'}
     ${priv && C.reserve > 0 ? `<div class="${C.breach ? 'cc-alert' : 'card-b small'}">Reserve target <b>${money2(C.reserve)}</b> · ${C.breach ? `Below target from ${fDate(C.breach.s)} · maximum shortfall ${money2(C.reserve - C.low)}` : 'All 13 weekly closing balances meet the target.'}</div>` : ''}
     ${C.neg ? `<div class="cc-alert">First negative week: <b>${fDate(C.neg.s)}</b> · minimum needed to cover it: <b>${money(C.need)}</b>${(() => { const top = Object.entries(C.neg.byProj).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([id, v]) => { const j = db.jobs.find(x => x.id === id); return j ? `<a href="#/job/${j.id}">${esc(j.number)}</a> ${money(v)}` : ''; }).filter(Boolean); return top.length ? ` · largest outflows that week: ${top.join(', ')}` : ''; })()}</div>` : ''}</div>
-    <div class="table-wrap"><table class="cc-cash"><thead><tr><th>Week of</th><th class="right">Probable in</th><th class="right">Out</th><th class="right">Net</th><th class="right">Balance</th></tr></thead><tbody>
+    ${ccBalanceChart(C)}<div class="table-wrap"><table class="cc-cash"><thead><tr><th>Week of</th><th class="right">Probable in</th><th class="right">Out</th><th class="right">Net</th><th class="right">Balance</th></tr></thead><tbody>
     ${C.W.map((w, i) => `<tr class="${w === C.neg ? 'neg' : ''}"><td>${fDate(w.s)}${i === 0 ? ' <span class="small muted">(+ overdue)</span>' : ''}</td><td class="right">${w.inR.length ? drillLink('cci' + i, 'Probable in · week of ' + fDate(w.s), w.inR, money(w.in)) : money(0)}</td><td class="right">${w.outR.length ? drillLink('cco' + i, 'Out · week of ' + fDate(w.s), w.outR, money(w.out)) : money(0)}</td><td class="right ${w.in - w.out < 0 ? 'down' : ''}">${money(w.in - w.out)}</td><td class="right b ${w.bal < 0 ? 'down' : ''}">${money(w.bal)}</td></tr>`).join('')}
     </tbody></table></div>
     ${priv && cp.entries.length ? `<div class="card-b"><div class="small b mb">Planned entries</div>${cp.entries.map(e => `<div class="list-item small"><span class="pill ${e.dir === 'in' ? 'ok' : 'warn'}">${e.dir === 'in' ? 'In' : 'Out'}</span><div style="flex:1">${esc(e.note || '')}<div class="muted">${fDate(parseLocal(e.date))}</div></div><b>${money(e.amount)}</b><button class="btn ghost sm danger" data-act="ccEntryDel" data-id="${e.id}">✕</button></div>`).join('')}</div>` : ''}
-  </div>
-
-  <div class="grid g2 mb">
+  </div></section>
+  ${section('billing')}<div class="grid g2 mb">
     <div class="card"><div class="card-h"><h3>Unbilled work</h3><span class="small muted">by amount and days waiting</span></div><div class="card-b">
       ${U.map(x => `<div class="list-item"><span class="pill ${x.ready ? 'ok' : 'warn'}">${x.ready ? 'Ready' : 'Needs docs'}</span><div style="flex:1;min-width:0"><a class="b" href="#/job/${x.j.id}">${esc(x.j.number)} · ${esc(cust(x.j.customerId).name)}</a><div class="small muted">${x.days} d waiting${x.ready ? '' : ' · needs ' + x.miss.map(m => esc(m.label.toLowerCase())).join(', ')}</div></div><b>${money(x.F.unbilled)}</b>${x.ready ? `<button class="btn sm ok" data-act="invoiceJob" data-id="${x.j.id}">$ Invoice</button>` : ''}</div>`).join('') || '<div class="muted small">Nothing waiting to be invoiced. ✓</div>'}
     </div></div>
     <div class="card"><div class="card-h"><h3>Blocked collections</h3><span class="small muted">by customer, bank, program or financier</span></div><div class="card-b">
       ${B.map(b => `<div class="list-item"><div style="flex:1;min-width:0"><div class="b">${esc(b.payer)} <span class="small muted">· ${b.kind}</span></div><div class="small muted">${b.invs.map(i => `<a href="#/invoice/${i.id}">${esc(i.number)}</a>`).join(', ')} · oldest due ${fDate(parseLocal(b.due))}</div><div class="small">Last contact: ${b.last.ts ? `${fDate(b.last.ts)} · ${esc(b.last.note || '')}` : '<span class="down">none</span>'}${b.missing ? ` · missing <b>${esc(b.missing)}</b>` : ''} · next: ${esc(b.owner || 'unassigned')}${b.last.next ? ' by ' + fDate(parseLocal(b.last.next)) : ''}</div></div><div class="right"><b>${money(b.bal)}</b><div><button class="btn sm" data-act="ccContact" data-ids="${b.invs.map(i => i.id).join(',')}">✆ Log contact</button></div></div></div>`).join('') || '<div class="muted small">No overdue or disputed balances. ✓</div>'}
     </div></div>
-  </div>
-
-  <div class="card mb"><div class="card-h"><h3>Margin at risk</h3><span class="small muted">original vs. contracted vs. forecast · sorted by dollars at risk</span></div><div class="table-wrap"><table class="cc-mr"><thead><tr><th>Project</th><th class="right">Original</th><th class="right">Contracted</th><th class="right">Forecast</th><th class="right">At risk</th><th>Reviewer</th><th></th></tr></thead><tbody>
-    ${M.map(m => `<tr><td><a class="b" href="#/job/${m.j.id}">${esc(m.j.number)}</a><div class="small muted">${esc(cust(m.j.customerId).name)} · ${DIV[m.j.division] ? DIV[m.j.division].name : ''}</div></td><td class="right">${money(m.orig)}<div class="small muted">${pct2(m.origPct)}</div></td><td class="right">${money(m.cur)}<div class="small muted">${pct2(m.curPct)}</div></td><td class="right ${m.fc < 0 ? 'down' : ''}">${money(m.fc)}<div class="small muted">${pct2(m.fcPct)}</div></td><td class="right b down">${money(m.risk)}</td><td class="small">${esc(ownerName(m.j) || 'Unassigned')}</td><td><button class="btn sm" data-act="ccWhy" data-id="${m.j.id}">Why?</button></td></tr>`).join('') || '<tr><td colspan="7" class="empty">Every project is at or above its contracted margin. ✓</td></tr>'}
-  </tbody></table></div></div>
-
-  <div class="card mb"><div class="card-h"><h3>Real capacity · next 6 weeks</h3><span class="small muted">${num(({ ...ALERT_DEFAULTS, ...(db.settings.alertRules || {}) }).dayCapacity)} h/day per person · tentative dates are kept apart from confirmed installs</span></div><div class="table-wrap"><table class="cc-cap"><thead><tr><th>Week of</th>${(K[0] ? K[0].by : []).map(b => `<th class="right">${esc(b.name)}</th>`).join('')}<th class="right">Total</th><th class="right">Blocked</th></tr></thead><tbody>
-    ${K.map((w, i) => `<tr><td>${fDate(w.s)}</td>${w.by.map(b => `<td class="right ${b.conf > b.cap ? 'down b' : ''}">${b.conf} h<span class="small muted"> + ${b.tent} tent.</span><div class="small muted">of ${b.cap} h</div></td>`).join('')}<td class="right b">${w.hConf} h<div class="small muted">+ ${w.hTent} h tentative · ${w.cap ? pct(w.hConf / w.cap) : '—'}</div></td><td class="right">${w.blk.length ? drillLink('ccb' + i, 'Blocked · week of ' + fDate(w.s), w.blk.map(j => drillRow(`${j.number} · ${j.title}`, 'permit or material delivery pending', '', '#/job/' + j.id)), w.blk.length + ' project' + (w.blk.length > 1 ? 's' : '')) : '<span class="muted">—</span>'}</td></tr>`).join('')}
-  </tbody></table></div></div>
-
-  <div class="card mb"><div class="card-h"><h3>Profitability</h3><div class="row">
+  </div></section>
+  ${section('projects')}<div class="ccSummary">${metric('Aggregate margin', tRev?pct2(tGross / tRev):'—', `${per==='all'?'All dates':per+' days'} · ${projectServices[svc]||'All selected services'} · ${money(tRev)} sales`, 'cc-t6', pj.map(j => pRow({ j, F: finOf(j) })))}</div><div class="card mb"><div class="card-h"><h3>Profitability</h3><div class="row">
     <select class="inp sm" data-act-input="ccDim">${CC_DIMS.map(([k, l]) => `<option value="${k}" ${dim === k ? 'selected' : ''}>By ${l.toLowerCase()}</option>`).join('')}</select>
-    <select class="inp sm" data-act-input="ccSvc"><option value="">All services</option>${Object.entries(DIV).map(([k, d]) => `<option value="${k}" ${svc === k ? 'selected' : ''}>${d.name}</option>`).join('')}</select>
+    <select class="inp sm" data-act-input="ccSvc"><option value="">All services</option>${Object.entries(projectServices).map(([k, d]) => `<option value="${k}" ${svc === k ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>
     <select class="inp sm" data-act-input="ccPer">${[['30', 'Signed last 30 days'], ['90', 'Signed last 90 days'], ['365', 'Signed last 12 months'], ['all', 'All projects']].map(([k, l]) => `<option value="${k}" ${per === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
     <div class="table-wrap"><table><thead><tr><th>${esc((CC_DIMS.find(d => d[0] === dim) || CC_DIMS[0])[1])}</th><th class="right">Projects</th><th class="right">Sales</th><th class="right">Profit</th><th class="right">Margin</th></tr></thead><tbody>
     ${PB.map((x, i) => `<tr><td class="b">${drillLink('ccp' + i, x.k, x.rows, esc(x.k))}</td><td class="right">${x.n}</td><td class="right">${money(x.rev)}</td><td class="right b ${x.gross < 0 ? 'down' : 'up'}">${money(x.gross)}</td><td class="right">${pct2(x.pct)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No projects in this period.</td></tr>'}
     </tbody><tfoot><tr><td class="b">Aggregate</td><td class="right b">${pj.length}</td><td class="right b">${money(tRev)}</td><td class="right b">${money(tGross)}</td><td class="right b">${pct2(tRev ? tGross / tRev : 0)}</td></tr></tfoot></table></div>
     <div class="card-b small muted">Aggregate margin = total profit ÷ total sales of the group (not an average of percentages). Open projects use their forecast.</div></div>
-  ${projectControlCard(pj)}`;
+  ${projectControlCard(pj)}
+  <div class="card mb"><div class="card-h"><h3>Margin at risk · open or completed in the last 60 days</h3><span class="small muted">original vs. contracted vs. forecast · sorted by dollars at risk</span></div><div class="table-wrap"><table class="cc-mr"><thead><tr><th>Project</th><th class="right">Original</th><th class="right">Contracted</th><th class="right">Forecast</th><th class="right">At risk</th><th>Reviewer</th><th></th></tr></thead><tbody>
+    ${M.map(m => `<tr><td><a class="b" href="#/job/${m.j.id}">${esc(m.j.number)}</a><div class="small muted">${esc(cust(m.j.customerId).name)} · ${DIV[m.j.division] ? DIV[m.j.division].name : ''}</div></td><td class="right">${money(m.orig)}<div class="small muted">${pct2(m.origPct)}</div></td><td class="right">${money(m.cur)}<div class="small muted">${pct2(m.curPct)}</div></td><td class="right ${m.fc < 0 ? 'down' : ''}">${money(m.fc)}<div class="small muted">${pct2(m.fcPct)}</div></td><td class="right b down">${money(m.risk)}</td><td class="small">${esc(ownerName(m.j) || 'Unassigned')}</td><td><button class="btn sm" data-act="ccWhy" data-id="${m.j.id}">Why?</button></td></tr>`).join('') || '<tr><td colspan="7" class="empty">Every project is at or above its contracted margin. ✓</td></tr>'}
+  </tbody></table></div></div></section>
+  ${section('capacity')}<div class="card mb"><div class="card-h"><h3>Real capacity · next 6 weeks</h3><span class="small muted">${num(({ ...ALERT_DEFAULTS, ...(db.settings.alertRules || {}) }).dayCapacity)} h/day per person · tentative dates are kept apart from confirmed installs</span></div><div class="table-wrap"><table class="cc-cap"><thead><tr><th>Week of</th>${(K[0] ? K[0].by : []).map(b => `<th class="right">${esc(b.name)}</th>`).join('')}<th class="right">Total</th><th class="right">Blocked</th></tr></thead><tbody>
+    ${K.map((w, i) => `<tr><td>${fDate(w.s)}</td>${w.by.map(b => `<td class="right ${b.conf > b.cap ? 'down b' : ''}">${b.conf} h<span class="small muted"> + ${b.tent} tent.</span><div class="small muted">of ${b.cap} h</div></td>`).join('')}<td class="right b">${w.hConf} h<div class="small muted">+ ${w.hTent} h tentative · ${w.cap ? pct(w.hConf / w.cap) : '—'}</div></td><td class="right">${w.blk.length ? drillLink('ccb' + i, 'Blocked · week of ' + fDate(w.s), w.blk.map(j => drillRow(`${j.number} · ${j.title}`, 'permit or material delivery pending', '', '#/job/' + j.id)), w.blk.length + ' project' + (w.blk.length > 1 ? 's' : '')) : '<span class="muted">—</span>'}</td></tr>`).join('')}
+  </tbody></table></div></div></section></div>`;
 };
 Object.assign(ACT, {
-  ccScroll: el => { const t = document.getElementById(el.dataset.k); if (t) t.scrollIntoView({ behavior: 'smooth' }); },
+  ccScroll: el => { if(el.dataset.k==='cc-cash')ccSwitch('cash'); const t = document.getElementById(el.dataset.k); if (t) t.scrollIntoView({ behavior: 'smooth' }); },
   ccOpening: () => { const cp = cashPlan(); form({ title: 'Opening cash balance', fields: [{ k: 'opening', label: 'Bank balance today ($)', type: 'number', step: '0.01', value: cp.opening ?? '', required: true }, { k: 'asOf', label: 'As of', type: 'date', value: ymd(new Date()) }, { k: 'reserve', label: 'Minimum cash reserve ($)', type: 'number', step: '0.01', min: 0, value: cp.reserve || 0 }, { k: 'probOverdue', label: 'Chance of collecting overdue invoices (%)', type: 'number', value: cp.probOverdue }], onSave(v) { Object.assign(cp, { opening: num(v.opening), reserve: Math.max(0, num(v.reserve)), asOf: v.asOf || ymd(new Date()), by: me(), probOverdue: Math.max(0, Math.min(100, num(v.probOverdue))) }); log(`Cash opening balance ${money(v.opening)}`); } }); },
   ccEntry: () => { const cp = cashPlan(); form({ title: 'Planned cash entry', fields: [{ k: 'dir', label: 'Type', type: 'select', options: [['out', 'Money out (payroll, rent, loan, taxes…)'], ['in', 'Money in (loan, deposit, refund…)']] }, { k: 'amount', label: 'Amount ($)', type: 'number', step: '0.01', required: true }, { k: 'date', label: 'Date', type: 'date', value: ymd(addDays(new Date(), 7)), required: true }, { k: 'note', label: 'Description', full: true, required: true }], onSave(v) { cp.entries.push({ id: uid(), ...v, amount: Math.abs(num(v.amount)), by: me() }); } }); },
   ccEntryDel: el => { const cp = cashPlan(); confirmDlg('Delete this planned entry?', () => { cp.entries = cp.entries.filter(e => e.id !== el.dataset.id); }); },
