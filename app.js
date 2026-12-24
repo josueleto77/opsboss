@@ -527,14 +527,14 @@ const ROLE_DENY = {
   ops: ['accounting', 'commissions', 'audit'], purchasing: ['accounting', 'commissions', 'audit'],
   ops_manager: ['accounting', 'commissions', 'audit'],
 };
-const routeAllowed = r => { if(compactRole())return compactAllowed(r); if(["coverage","photoSetup"].includes(r))return canAdmin(); if (PROP_ROUTES.includes(r) && !propsOn()) return false; if (r === 'companies' || r === 'platform' || r === 'agency') return cloud.on && (cloud.platform || cloud.superadmin); if (r === 'mydocs') return !cloud.on || ['tech', 'sub'].includes(cloud.role); if (r === 'compdocs') return !cloud.on || ['owner', 'admin', 'ops', 'ops_manager', 'office', 'finance'].includes(cloud.role); if (r === 'setup') return !cloud.on || ['owner', 'admin'].includes(cloud.role); if (r === 'mycomm') return cloud.on ? cloud.role === 'sales' || (!!cloud.techId && !['tech', 'sub'].includes(cloud.role)) : false; if (!cloud.on || !cloud.role) return true; const a = roleAllowList(); if (a) return a.includes(r); return !(ROLE_DENY[cloud.role] || []).includes(r); };
+const routeAllowed = r => { if(r==='reminders')return true; if(compactRole())return compactAllowed(r); if(["coverage","photoSetup"].includes(r))return canAdmin(); if (PROP_ROUTES.includes(r) && !propsOn()) return false; if (r === 'companies' || r === 'platform' || r === 'agency') return cloud.on && (cloud.platform || cloud.superadmin); if (r === 'mydocs') return !cloud.on || ['tech', 'sub'].includes(cloud.role); if (r === 'compdocs') return !cloud.on || ['owner', 'admin', 'ops', 'ops_manager', 'office', 'finance'].includes(cloud.role); if (r === 'setup') return !cloud.on || ['owner', 'admin'].includes(cloud.role); if (r === 'mycomm') return cloud.on ? cloud.role === 'sales' || (!!cloud.techId && !['tech', 'sub'].includes(cloud.role)) : false; if (!cloud.on || !cloud.role) return true; const a = roleAllowList(); if (a) return a.includes(r); return !(ROLE_DENY[cloud.role] || []).includes(r); };
 function render() {
   leadTaskIdx = null;
   const [route, id] = (location.hash.slice(2).split('?')[0] || 'home').split('/');
   applyPipelines();
   document.body.classList.toggle('compactRole',!!compactRole());
   if(compactRole()){
-    state.div='all';compactNav();
+    state.div='all';compactNav();renderBell();
     $('#view').innerHTML=compactPage(route,id);
     if($('#assignedSearch'))filterWork();
     if(compactAllowed(route)){
@@ -3685,11 +3685,131 @@ function p3SettingsCards() {
 }
 
 // ── Bell + nav ──
-function renderBell() {
-  const b = $('#bellBtn'); if (!b || !db) return;
-  let n = 0; try { n = alertsAll().filter(a => !a.acked && a.sev !== 'info').length; } catch (e) { n = 0; }
-  $('#bellN').textContent = n ? (n > 99 ? '99+' : n) : ''; $('#bellN').hidden = !n;
+// Personal inbox. Rebuild from authorized assignments; persist only device preferences.
+const reminderScope=()=> 'tasquill:reminders:1:'+hash36(JSON.stringify([cloud.company?.id,cloud.user?.id,cloud.role,cloud.techId,cloud.on]));
+let reminderView={scope:'',filter:'now'};
+function reminderPrefs(){
+  try {const p=JSON.parse(localStorage.getItem(reminderScope())||'{}');return {seen:p.seen||{},later:p.later||{},minutes:[15,30,60].includes(p.minutes)?p.minutes:30};}
+  catch {return {seen:{},later:{},minutes:30};}
 }
+function ownReminders(p=reminderPrefs()){
+  const uid=cloud.techId, now=Date.now(),today=ymd(now),tomorrow=ymd(addDays(new Date(),1)),items=[];
+  if(!uid||!cloud.on||!cloud.user?.id||!cloud.company?.id)return items;
+  const add=(key,label,detail,href,rank,at,kind)=>{
+    const id=hash36(key+'|'+rank+'|'+today);
+    const until=num(p.later[id]);
+    items.push({id,label,detail,href,rank,at,kind,until,paused:until>now,read:!!p.seen[id]});
+  };
+  const dateItem=(key,label,detail,href,day,kind)=>{
+    if(!day||!/^\d{4}-\d{2}-\d{2}$/.test(day)||day>tomorrow)return;
+    add(key+day,label,(day<today?'Due '+fDate(parseLocal(day)):day===today?'Today':'Tomorrow')+' · '+detail,href,day<today?0:day===today?2:3,Date.parse(day),kind);
+  };
+  const appointment=(key,label,href,start)=>{
+    const time=Date.parse(start);
+    if(!Number.isFinite(time)||time<now||ymd(time)>tomorrow)return;
+    const soon=time-now<=p.minutes*60000;
+    add(key+start,label,(ymd(time)===today?'Today':'Tomorrow')+' · '+new Date(time).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}),href,soon?1:ymd(time)===today?2:3,time,'Calendar');
+  };
+  const sales=isSales(),field=cloud.role==='sub'||cloud.role==='tech';
+  const leads=new Map(db.leads.filter(l=>!l.archived&&l.owner===uid).map(l=>[l.id,l]));
+  const jobs=db.jobs.filter(j=>!j.archived&&!['completed','cancelled','canceled'].includes(j.status)&&!j.ops?.closed&&Array.isArray(j.techIds)&&j.techIds.includes(uid));
+  const jobIds=new Set(jobs.map(j=>j.id));
+  const handled=new Set();
+  for(const t of db.tasks||[]){
+    if(t.archived||t.done||t.assignee!==uid)continue;
+    const k=t.link?.kind,id=t.link?.id;
+    if(sales){
+      const l=k==='lead'&&leads.get(id);
+      if(!l||!routeAllowed('deal')||['won','lost'].includes(leadCat(l)))continue;
+      if(t.due&&t.due<=tomorrow&&(t.followKey||t.due===l.next))handled.add(id);
+      dateItem('task:'+t.id,cust(l.customerId)?.name||l.title||'My lead','Follow-up task','#/deal/'+encodeURIComponent(id),t.due,'Leads');
+    }else if(field){
+      if(k!=='job'||!jobIds.has(id)||!routeAllowed('job'))continue;
+      const j=jobs.find(j=>j.id===id);
+      dateItem('task:'+t.id,j.title||j.number,'Assigned task','#/job/'+encodeURIComponent(id),t.due,'Projects');
+    }else if(routeAllowed('tasks')){
+      dateItem('task:'+t.id,t.title||'Assigned task','My tasks','#/tasks',t.due,'Tasks');
+    }
+  }
+  if(sales&&routeAllowed('deal'))for(const [id,l] of leads){
+    if(handled.has(id)||['won','lost'].includes(leadCat(l)))continue;
+    if(!l.next&&['new','warm'].includes(l.stage)&&Date.parse(l.createdAt)<=now&&Date.parse(l.createdAt)>now-DAY){
+      add('new:'+id,cust(l.customerId)?.name||l.title||'My lead','New lead · first contact','#/deal/'+encodeURIComponent(id),2,Date.parse(l.createdAt),'Leads');
+      continue;
+    }
+    dateItem('next:'+id,cust(l.customerId)?.name||l.title||'My lead','Follow up','#/deal/'+encodeURIComponent(id),String(l.next||'').slice(0,10),'Leads');
+  }
+  if(routeAllowed('schedule')){
+    for(const a of db.appts||[]){
+      if(a.status!=='booked'||a.archived||(a.techId||(sales&&leads.get(a.leadId)?.owner))!==uid)continue;
+      if(sales&&a.leadId&&!leads.has(a.leadId))continue;
+      if(field&&a.jobId&&!jobIds.has(a.jobId))continue;
+      appointment('appt:'+a.id,a.title||'Scheduled visit','#/schedule',a.start);
+    }
+  }
+  for(const j of jobs){
+    const id=encodeURIComponent(j.id);
+    if(!sales&&routeAllowed('schedule'))appointment('job:'+j.id,j.title||j.number,routeAllowed('job')?'#/job/'+id:'#/schedule',j.start);
+    if(field&&routeAllowed('photos')&&j.start&&ymd(j.start)<=today){
+      const missing=photoPacksFor(j).reduce((n,k)=>n+photoStatus(j,k).missing.length,0);
+      if(missing)add('photo:'+j.id+':'+missing,j.title||j.number,missing+' required photo'+(missing===1?'':'s')+' missing','#/photos/'+id,2,Date.parse(j.start),'Photos');
+    }
+  }
+  return items.sort((a,b)=>a.rank-b.rank||a.at-b.at);
+}
+function renderBell(){
+  const b=$('#bellBtn');if(!b||!db)return;
+  b.href='#/reminders';
+  const n=ownReminders().filter(x=>!x.read&&!x.paused).length;
+  $('#bellN').textContent=n?(n>99?'99+':n):'';$('#bellN').hidden=!n;
+  b.classList.toggle('has-dot',!!n);b.setAttribute('aria-label','My reminders · '+n+' unread');
+}
+function reminderPage(){
+  const scope=reminderScope(),p=reminderPrefs(),all=ownReminders(p);
+  if(reminderView.scope!==scope)reminderView={scope,filter:'now'};
+  const groups={now:all.filter(x=>!x.paused),unread:all.filter(x=>!x.read&&!x.paused),later:all.filter(x=>x.paused)};
+  const f=reminderView.filter,items=groups[f];
+  const team=!compactRole()&&cloud.role!=='tech'&&routeAllowed('alerts')?'<a class="btn" href="#/alerts">Team alerts ↗</a>':'';
+  return `<section class="remDesk">${head('My reminders','Assigned to me · through tomorrow',team)}
+  <div class="card card-b">
+    <div class="remHead"><div class="remFilters">${[['now','All'],['unread','Unread'],['later','Later']].map(([k,label])=>`<button class="btn sm" data-act="remTab" data-k="${k}" aria-pressed="${k===f}">${label} · ${groups[k].length}</button>`).join('')}</div>
+    ${groups.unread.length?'<button class="btn sm ghost" data-act="remChange" data-k="all">Mark all as read</button>':''}</div>
+    ${!cloud.techId?'<p class="empty">Link your team profile to see personal reminders.</p>':!items.length?'<p class="empty">No reminders in this view.</p>':[0,1,2,3].map((rank)=>{
+      const rows=items.filter(x=>x.rank===rank);
+      return !rows.length?'':`<h3 class="remRank remRank${rank}">${['Overdue','Starting soon','Today','Tomorrow'][rank]} · ${rows.length}</h3>`+rows.map(x=>`
+      <article class="remItem"><a href="${x.href}" data-rem-open="${x.id}"><span class="remDot ${x.read||x.paused?'quiet':''}"></span><span><small>${x.kind}</small><strong>${esc(x.label)}</strong><span>${esc(x.detail)}</span>${x.paused?'<small>Returns '+esc(new Date(x.until).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))+'</small>':''}</span></a>
+      <div class="remButtons">${x.paused?'<button class="btn sm" data-act="remChange" data-k="restore" data-id="'+x.id+'">Restore</button>':`<button class="btn sm" data-act="remChange" data-k="toggle" data-id="${x.id}">${x.read?'Mark unread':'Mark read'}</button>${x.rank===1?'':`<button class="btn sm" data-act="remChange" data-k="later" data-id="${x.id}">In 1 hour</button>`}`}</div></article>`).join('');
+    }).join('')}
+    <div class="remFoot">${routeAllowed('schedule')?`<label>Highlight upcoming visits <select class="inp" data-act-input="remTime">${[15,30,60].map(n=>`<option value="${n}" ${n===p.minutes?'selected':''}>${n} min before</option>`).join('')}</select></label>`:''}
+    <p class="small muted">In-app reminders only. Read status and snoozes stay on this device. Reading a reminder keeps its task open.</p></div>
+  </div></section>`;
+}
+function changeReminder(k,id){
+  const p=reminderPrefs(),items=ownReminders(p),now=Date.now();
+  const valid=new Set(items.map(x=>x.id));
+  for(const map of [p.seen,p.later])for(const key of Object.keys(map))if(!valid.has(key))delete map[key];
+  if(k==='all'){for(const x of items)if(!x.paused)p.seen[x.id]=1;}
+  else if(k==='time'&&[15,30,60].includes(+id))p.minutes=+id;
+  else if(valid.has(id)){
+    if(k==='later'){p.later[id]=now+3600000;delete p.seen[id];}
+    if(k==='restore')delete p.later[id];
+    if(k==='toggle'&&p.seen[id])delete p.seen[id];else if(k==='toggle'||k==='open')p.seen[id]=1;
+  }
+  try{localStorage.setItem(reminderScope(),JSON.stringify(p));}catch{toast('Unable to save preferences on this device');}
+  if(k==='open')renderBell();else render();
+}
+ROUTES.reminders=reminderPage;
+ACT.remTab=el=>{reminderView.filter=el.dataset.k;render();};
+ACT.remChange=el=>changeReminder(el.dataset.k,el.dataset.id);
+INPUT.remTime=el=>changeReminder('time',el.value);
+document.addEventListener('click',e=>{const link=e.target.closest?.('[data-rem-open]');if(link)changeReminder('open',link.dataset.remOpen);});
+function refreshReminders(){
+  if(!db||document.hidden||!cloud.on||!cloud.user||!$('#view'))return;
+  renderBell();
+  if(location.hash==='#/reminders'&&!$('.modal-bg')&&!$('.remDesk :focus'))$('#view').innerHTML=reminderPage();
+}
+document.addEventListener('visibilitychange',refreshReminders);
+setInterval(refreshReminders,60000);
 
 // Wrappers de pantallas existentes
 const _mywork = ROUTES.mywork;
@@ -13274,6 +13394,7 @@ function compactTabs(){
   return tabs.filter(([r])=>!(ROLE_DENY[cloud.role]||[]).includes(r)).concat([['integrations','Settings','settings']]);
 }
 function compactAllowed(r){
+  if(r==='reminders')return true;
   if((ROLE_DENY[cloud.role]||[]).includes(r))return false;
   if(r==='calendar')return compactAllowed('schedule');
   if(r==='schedule')return isSales()||fieldAccess('calendar');
@@ -13339,6 +13460,7 @@ ACT.fieldNote=el=>{
   }});
 };
 function compactPage(route,id){
+  if(route==='reminders')return reminderPage();
   const sales=isSales(), denied=head('Not available','This page is outside your assignments.','<a href="#/home" class="btn">My work</a>');
   if(!compactAllowed(route))return denied;
   if(route==='integrations')return head('Settings','Personal connections',appInstall())+
