@@ -1734,3 +1734,49 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .compactCards summary{cursor:pointer;font-weight:600}
 @media(max-width:700px){.compactCards{grid-template-columns:1fr}.pipePick{flex:1}.pkgRow .f:has([data-name]){flex-basis:100%}.compactRole #tabbar{grid-template-columns:repeat(auto-fit,minmax(68px,1fr))}}
 
+
+/* Assigned work */
+.workHub .page-head{gap:12px;flex-wrap:wrap;align-items:center}
+.workHub .btn,.workHub select,.workHub summary{min-height:44px}
+.workHub .compactCards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,342px),1fr));gap:16px;align-items:start}
+.workHub [hidden]{display:none!important}
+.workHub .card{margin:0;border-radius:16px;min-width:0;box-shadow:0 3px 12px #13213906}
+.workHub .card-b{padding:18px;overflow-wrap:anywhere}
+.workHub h3{font-size:19px;line-height:1.25;letter-spacing:-.025em;margin:14px 0 3px}
+.workLine,.workActions,.workStage,.workTools,.workFilters,.workMeta,.workMap,.workFollow span,.workFilters button{display:flex;align-items:center;gap:7px}
+.workLine,.workFilters,.workTools{justify-content:space-between}
+.workLine{flex-wrap:wrap;font-size:13px;font-variant-numeric:tabular-nums}
+.workMeta,.workFollow,.workStage{color:var(--muted);font-size:13px}
+.workLine.workMeta,.workFollow{margin:13px 1px}
+.workTag{background:var(--brand-soft);color:var(--brand-ink);border-radius:7px;font-weight:650;padding:5px 9px;text-transform:capitalize}
+.workTag.urgent{background:var(--warn-soft);color:var(--warn)}
+.workTag.success{background:var(--ok-soft);color:var(--ok)}
+.workTools{gap:12px;flex-wrap:wrap}
+.workTools label{flex:1 1 265px;position:relative}
+.workTools label svg{position:absolute;top:14px;left:13px;color:var(--muted)}
+.workHub #assignedSearch{width:100%;padding-left:39px;height:46px;border-radius:12px;font-size:16px}
+.workFilters{background:var(--panel);padding:3px;border:1px solid var(--border);border-radius:13px;gap:2px;flex:1 1 330px}
+.workFilters button{flex:1;justify-content:center;background:transparent;color:var(--muted);min-height:44px;border:0;border-radius:10px;padding:3px;cursor:pointer;font:inherit;font-weight:600;font-size:13px;gap:4px}
+.workFilters button[aria-pressed=true]{background:var(--brand-soft);color:var(--brand-ink)}
+.workFilters b{font-size:12px}
+.workStage{background:var(--panel-2);border:1px solid var(--border);border-radius:10px;padding-left:12px}
+.workStage select.inp{background-color:transparent;border:none;font-weight:600;text-align:right;flex:1;min-width:0;color:var(--text)}
+.workActions{margin-top:14px;gap:6px}
+.workActions .btn{flex:1;min-width:0;padding:6px 2px;font-size:13px;gap:4px}
+.workHub .ico{width:17px;height:17px;flex:none}
+.workHub .workMap{color:var(--brand-ink);min-height:44px}
+.workProgress{border-top:1px solid var(--border);margin-top:10px;padding-top:14px}
+.workProgress progress{display:block;width:100%;height:9px;accent-color:var(--brand);margin:9px 0 14px}
+.workProgress .workPhoto{width:100%;margin:4px 0;text-align:left;justify-content:flex-start}
+.workProgress>.workPhoto{background:var(--brand);color:white;border-color:transparent}
+.workProgress summary{line-height:1.4;padding:13px 0 6px;font-size:13px}
+.workHub :focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.compactRole #tabbar a{min-width:0}
+@media(max-width:550px){
+.workHub .page-head>.row,.workHub .page-head .btn{width:100%}
+.workHub .card-b{padding:15px}
+.workHub .workActions .btn{flex-direction:column;min-height:58px;font-size:12px}
+.workHub .workStage select{font-size:16px}
+.compactRole #tabbar a{font-size:10px;overflow-wrap:anywhere}
+.workHub .workFilters button{font-size:12px;flex-wrap:wrap}
+}
