@@ -3253,7 +3253,7 @@ ROUTES.alerts = () => {
 // Escalación: crea (una sola vez por alerta y nivel) una tarea para el responsable del nivel.
 async function alertScan(manual) {
   if (!db || compactRole()) return; p3Init();
-  if(canAdmin()&&followEnabled()){
+  if(canAdmin()&&followEnabled()&&!serverFollow()){
     try{
       const n=followSweep();
       if(n&&location.hash==='#/command'&&state.filters.ccSection==='follow')render();
@@ -5842,7 +5842,7 @@ Object.assign(ACT, {
 });
 // Al pasarse del tiempo usual se crea UNA tarea de seguimiento por permiso enviado (sin duplicar entre equipos).
 async function permitSweep() {
-  if(compactRole())return;
+  if(compactRole()||serverFollow())return;
   for (const p of db.permits.filter(permitLate)) {
     if(p.archived||db.tasks.some(t=>!t.done&&!t.archived&&t.dedupe?.startsWith('esc:permit:'+p.id+':L'))||db.jobs.some(j=>j.id===p.jobId&&(j.archived||j.status==='cancelled')))continue;
     if (p.fuTaskId && (db.tasks || []).some(t => t.id === p.fuTaskId)) continue;
@@ -10507,6 +10507,7 @@ function followQueue(){
 }
 function createFollow(x,owner){
   if(!owner||x.task||db.tasks.some(t=>t.followKey===x.token))return false;
+  if(x.key.startsWith('permit:')){const p=db.permits.find(p=>'permit:'+p.id===x.key);if(!p||p.fuTaskId)return false;p.fuTaskId='follow-'+encodeURIComponent(x.token);}
   db.tasks.unshift({id:'follow-'+encodeURIComponent(x.token),followKey:x.token,title:x.title,due:ymd(new Date()),done:false,assignee:owner.id,customerId:x.customerId,link:x.link,wf:'Command follow-up',createdAt:iso(new Date())});
   return true;
 }
@@ -10526,14 +10527,15 @@ function followPanel(){
   const admin=canAdmin();
   return `<div class="card mb"><div class="card-h"><h3>Internal follow-ups</h3>
   <div class="row">${admin?'<button class="btn sm" data-act="followSettings">Rules</button><button class="btn primary sm" data-act="followNow">Run now</button>':''}</div></div>
-  <div class="card-b"><p class="small muted">${followEnabled()?'Automatic checks every 30 minutes while an owner or admin has Tasquill open.':'Automatic follow-up creation paused.'} Existing permit checks and escalations run separately. No customer messages.</p>
+  <div class="card-b"><p class="small muted">${followEnabled()?(serverFollow()?'Server checks every 30 minutes, even when Tasquill is closed.':'Automatic checks every 30 minutes while an owner or admin has Tasquill open.'):'Automatic follow-up creation paused.'} Escalations run separately. No customer messages.</p>
   <div class="followStats">${['Ready','Unassigned','Assigned','Review','Reviewed'].map(k=>'<div><b>'+count(k)+'</b>'+k+'</div>').join('')}</div>
   <div class="row mb" style="flex-wrap:wrap">${['All','Leads','Projects','Billing','Permits'].map(k=>'<button class="btn sm '+(filter===k?'primary':'')+'" aria-pressed="'+(filter===k)+'" data-act="followFilter" data-k="'+k+'">'+k+'</button>').join('')}</div>
   <p class="small muted">Company-wide · oldest first. Review older items individually. Run now creates up to 25 ready tasks.</p>
   ${visible.map(x=>`<div class="followItem"><div><div class="small muted">${x.group} · ${esc(x.date||'No submission date')}</div><a href="${esc(x.href)}">${esc(x.title)}</a><div class="small">${esc(x.owner?.name||'No assignee')} · ${x.status}</div></div>
-  ${x.status==='Reviewed'?'':admin&&(!x.key.startsWith('permit:')||x.task)?`<button class="btn sm" data-act="followAssign" data-token="${esc(x.token)}">${x.task?'Reassign':'Create task'}</button>`:x.task?'<a class="btn sm" href="#/tasks">Tasks</a>':x.key.startsWith('permit:')?'<span class="small muted">Permit scan pending</span>':''}</div>`).join('')||'<div class="empty">No follow-ups in this view.</div>'}</div></div>`;
+  ${x.status==='Reviewed'?'':admin&&(!x.key.startsWith('permit:')||x.task||serverFollow())?`<button class="btn sm" data-act="followAssign" data-token="${esc(x.token)}">${x.task?'Reassign':'Create task'}</button>`:x.task?'<a class="btn sm" href="#/tasks">Tasks</a>':x.key.startsWith('permit:')?'<span class="small muted">Permit scan pending</span>':''}</div>`).join('')||'<div class="empty">No follow-ups in this view.</div>'}</div></div>`;
 }
-function followEnabled(){return db.settings.alertRules.followEnabled??(!cloud.on||cloud.company?.home===true)}
+function serverFollow(){return cloud.on&&cloud.company?.id==='c71d109b-15ef-4618-b6d2-6bfdab77a976'}
+function followEnabled(){return db.settings.alertRules.followEnabled??(!cloud.on||serverFollow()||cloud.company?.home===true)}
 ACT.followFilter=el=>{state.filters.followGroup=el.dataset.k;render()};
 ACT.followNow=()=>{
   if(!canAdmin())return;
@@ -10564,7 +10566,7 @@ ACT.followAssign=el=>{
     const cur=get(),person=followOwner(v.who);
     if(!canAdmin()||!person||!cur||cur.task?.archived||cur.task?.done||cur.task?.id!==x.task?.id){toast('Assignment changed. Refresh and try again.');return false;}
     if(cur.task)cur.task.assignee=person.id;
-    else if(cur.key.startsWith('permit:')||!createFollow(cur,person)){toast('Check existing tasks first');return false;}
+    else if((cur.key.startsWith('permit:')&&!serverFollow())||!createFollow(cur,person)){toast('Check existing tasks first');return false;}
   }});
 };
 const ccSections=[['today','Today','checkSquare'],['cash','Cash flow','chart'],['billing','Billing','dollar'],['projects','Projects','briefcase'],['capacity','Capacity','team'],['follow','Follow-ups','checkSquare']];
