@@ -1724,7 +1724,7 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .pkgRow input[type=checkbox]{accent-color:var(--brand);width:18px;height:18px;vertical-align:middle}
 .pkgRow label,[data-packedit] summary{cursor:pointer}
 .pkgRow:has([data-included]:not(:checked)){background:var(--bg)}
-.compactRole :is(.create-wrap,#navSearch,#navMatches,#fab,#fabMenu,#chats,#searchBtn,#divFilter,#footSettings,.top-right>:not(#syncStatus),#backBtn,.co-head){display:none!important}
+.compactRole :is(.create-wrap,#navSearch,#navMatches,#fab,#fabMenu,#chats,#searchBtn,#divFilter,#footSettings,.top-right>:not(#syncStatus):not(#bellBtn),#backBtn,.co-head){display:none!important}
 .compactRole .top-right{margin-left:auto}
 .compactRole .compactCards{align-items:start}
 .compactCards .row{flex-wrap:wrap}
@@ -1849,3 +1849,35 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .ccDesk .followItem .btn{width:100%}
 }
 @media(max-width:400px){.ccDesk .ccNav .ico{display:none}.ccDesk .followStats{grid-template-columns:1fr 1fr}}
+
+/* Personal reminders */
+#bellBtn{min-width:44px;min-height:44px}
+.remDesk .page-head,.remHead,.remFilters,.remItem,.remButtons,.remFoot label{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.remDesk .page-head,.remHead,.remItem{justify-content:space-between}
+.remDesk .card{border-radius:16px}
+.remDesk .btn,.remFoot select.inp{min-height:44px}
+.remFilters{gap:4px;background:var(--panel-2);border:1px solid var(--border);padding:4px;border-radius:13px}
+.remFilters .btn{background:transparent;border:0;box-shadow:none;color:var(--muted)}
+.remFilters button[aria-pressed=true]{background:var(--brand-soft);color:var(--brand-ink)}
+.remRank{margin:24px 0 4px;font-size:14px;color:var(--muted)}
+.remRank0{color:var(--bad)}
+.remRank1{color:var(--warn)}
+.remItem{border-bottom:1px solid var(--border);padding:15px 0;gap:12px}
+.remItem>a{display:flex;align-items:flex-start;gap:12px;flex:1 1 270px;min-width:0;color:var(--text);text-decoration:none;overflow-wrap:anywhere}
+.remItem>a:hover strong{text-decoration:underline}
+.remDot{width:8px;height:8px;flex:none;border-radius:50%;background:var(--brand);margin-top:6px}
+.remDot.quiet{background:var(--border)}
+.remItem a>span+span{display:grid;gap:3px;min-width:0}
+.remItem a strong{font-size:16px;letter-spacing:-.015em}
+.remItem small,.remItem a span span{font-size:13px;color:var(--muted)}
+.remFoot{padding:22px 0 4px;font-size:14px}
+.remFoot select.inp{width:auto}
+.remDesk :focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+@media(max-width:600px){
+.remDesk .card-b{padding:13px}
+.remFilters{width:100%;gap:2px}
+.remFilters .btn{flex:1;min-width:0;padding:5px 2px;font-size:12px;white-space:normal}
+.remButtons{width:100%;padding-left:20px}
+.remButtons button{flex:1;white-space:normal}
+.remFoot select.inp{font-size:16px}
+}
