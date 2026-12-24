@@ -741,11 +741,11 @@ function ensureApprovedDeal(e,j) {
   if (e.status!=='approved') return;
   const existing=proposalDeal(e), draft=e.proposal?.pub ? proposalDealDraft(e,existing) : null;
   if (!draft && !existing) return;
-  if (!draft && existing) { if (existing.stage!=='won') { existing.stage='won'; existing.stageAt=iso(new Date()); emit('lead.stage','lead',existing,{to:'won'}); } return existing; }
+  if (!draft && existing) { existing.jobId=j.id; j.leadId=existing.id; if (existing.stage!=='won') { existing.stage='won'; existing.stageAt=iso(new Date()); emit('lead.stage','lead',existing,{to:'won'}); } return existing; }
   const l=existing||draft, before=existing?.stage;
   if (!existing && db.leads.some(x=>x.id===l.id)) return;
   Object.assign(l,{pipeline:draft.pipeline,division:e.division,value:draft.value,owner:draft.owner});
-  l.estimateId=e.id; l.jobId=j.id; l.stage=draft?.stage||'won';
+  l.estimateId=e.id; l.jobId=j.id; j.leadId=l.id; l.stage=draft?.stage||'won';
   if (e.proposal?.input) e.proposal.input.leadId=l.id;
   if (before===l.stage) return l;
   l.stageAt=e.approvedAt||iso(new Date());
@@ -1037,11 +1037,25 @@ function linkedEstimateJob(e) {
   return db.jobs.find(j=>j.customerId===e.customerId && (j.estimateId===e.id || (e.jobId && j.id===e.jobId && !j.estimateId)));
 }
 function jobFromEstimate(e) {
+  const deal=proposalDeal(e);
+  const linked=deal && leadJob(deal);
+  if(linked && linked.estimateId && linked.estimateId!==e.id) return null;
   const existing=linkedEstimateJob(e);
+  if(linked && existing && existing.id!==linked.id)return null;
+  if(!existing && linked){
+    if(e.status!=='approved'||(e.jobId&&e.jobId!==linked.id)||linked.status==='cancelled')return null;
+    linked.estimateId=e.id;
+    e.jobId=linked.id;
+    ensureApprovedDeal(e,linked);
+    hist(projInit(linked),'Approved proposal linked · verify existing project budget against signed scope');
+    return linked;
+  }
+  if(!existing && deal?.jobId)return null;
   if (existing) { e.jobId=existing.id; ensureApprovedDeal(e,existing); return existing; }
   if (e.jobId || e.status!=='approved' || !e.options?.[e.selected??0]?.items?.length) return null;
   const k = e.selected ?? 0, items = e.options[k].items.map(x => ({ ...x, id: uid() }));
   const j = { id: uid(), number: nextNum('job'), customerId: e.customerId, division: e.division, title: e.title, techIds: [], start: null, duration: e.division === 'hvac' ? 6 : 8, status: 'unscheduled', items, checklist: CHECKLISTS[e.division].map(t => ({ id: uid(), t, done: false })), photos: [], notes: e.notes, estimateId: e.id, createdAt: iso(new Date()) };
+  j.projectService=serviceBucket(j);
   projInit(j); j.fin.budget = { price: subtotal(items), cost: costOf(items), byCat: { Materials: costOf(items) }, lockedAt: iso(new Date()), by: me(), fromEstimate: e.number };
   j.financing.mode = e.financing || 'cash'; hist(j, `Project created from ${e.number} (${e.options[k].name}) — original budget ${money2(subtotal(items))} price / ${money2(costOf(items))} cost`);
   const pub=e.proposal?.pub;
@@ -1397,13 +1411,20 @@ async function photoPdf(j, pack) {
 }
 
 /* ───────────── PROJECT FILE: service workflows, statuses, financials ───────────── */
-const COST_CATS = ['Materials', 'Equipment', 'Own labor', 'Subcontract', 'Design & engineering', 'Permits', 'Electrical', 'Rentals', 'Disposal', 'Commissions', 'Financing fees', 'Warranty', 'Other'];
+const COST_CATS = ['Materials', 'Equipment', 'Own labor', 'Subcontract', 'Design & engineering', 'Permits', 'Inspections', 'Electrical', 'Rentals', 'Disposal', 'Commissions', 'Financing fees', 'Warranty', 'Other'];
 const FIN_MODES = [['cash', 'Cash'], ['loan', 'Loan'], ['lease', 'Lease'], ['ppa', 'PPA']];
 const SERVICE_FLOW = {
   solar: [['visit', 'Site visit', ['Site survey and roof photos', 'Utility bill / usage collected']], ['design', 'Design', ['System design and layout', 'Design approved by customer']], ['permits', 'Permits & interconnection', ['Building / electrical permit approved', 'Interconnection application approved']], ['procurement', 'Procurement', ['Equipment ordered', 'Equipment delivered']], ['install', 'Installation', ['Racking and modules installed', 'Inverters / batteries and conduit']], ['inspection', 'Inspection', ['City inspection passed']], ['pto', 'PTO', ['Utility PTO received']], ['handoff', 'Handoff', ['Monitoring activated', 'Customer handoff and warranty documents']]],
   hvac: [['assessment', 'Assessment', ['Existing system documented', 'Load calculation (Manual J/S when applicable)']], ['design', 'Design', ['Equipment selected (AHRI match)']], ['program', 'Program validation', ['Rebate / HEAT Loan eligibility confirmed']], ['permits', 'Permits & procurement', ['Permit pulled', 'Equipment ordered']], ['install', 'Installation', ['Indoor and outdoor units installed', 'Electrical scope complete']], ['commissioning', 'Commissioning', ['Startup tests recorded']], ['docs', 'Documentation & handoff', ['Rebate / program paperwork submitted', 'Customer handoff']]],
   roofing: [['inspection', 'Inspection', ['Roof inspection photos']], ['measure', 'Measurement & scope', ['Measurement report', 'Scope and extras agreed']], ['schedule', 'Scheduling & materials', ['Materials ordered', 'Dumpster scheduled']], ['tearoff', 'Tear-off', ['Tear-off complete']], ['decking', 'Decking review', ['Decking inspected / replaced']], ['install', 'Installation', ['Underlayment and flashing', 'Shingles / metal installed']], ['cleanup', 'Cleanup & inspection', ['Magnet sweep and cleanup', 'Final inspection']], ['handoff', 'Handoff', ['Warranty registered']]],
 };
+// Keep solar stage keys for existing jobs. Roof milestones precede array installation.
+SERVICE_FLOW.combined = [
+  ...SERVICE_FLOW.solar.slice(0,4),
+  ...SERVICE_FLOW.roofing.map(([key,label,tasks])=>['roof_'+key,'Roof · '+label,
+    key==='schedule'?['Verify roof permit requirements and approval',...tasks]:tasks]),
+  ...SERVICE_FLOW.solar.slice(4)
+];
 const SPEC_FIELDS = {
   solar: [['utility', 'Utility'], ['usageKwh', 'Annual usage (kWh)', 'number'], ['dcKw', 'System size DC (kW)', 'number'], ['acKw', 'System size AC (kW)', 'number'], ['productionKwh', 'Est. production (kWh/yr)', 'number'], ['designRev', 'Design / revision'], ['modules', 'Modules (model × qty)'], ['inverters', 'Inverters'], ['batteries', 'Batteries'], ['icApp', 'Interconnection application #'], ['permitApp', 'Permit application #']],
   hvac: [['existingHeat', 'Existing heating system'], ['zones', 'Zones', 'number'], ['manualJ', 'Manual J/S'], ['indoorModel', 'Indoor model'], ['outdoorModel', 'Outdoor model'], ['ahri', 'AHRI #'], ['capacity', 'Capacity (BTU / tons)'], ['electricalScope', 'Electrical scope'], ['commissioning', 'Commissioning tests'], ['heatLoan', 'HEAT Loan #'], ['rebate', 'Rebate program / amount'], ['rebatePayee', 'Rebate beneficiary']],
@@ -1455,7 +1476,7 @@ function setVisitTemplate(job) {
 }
 const maintenanceVisit = j => j.division === 'hvac' && j.workflowTemplate === 'hvac-maintenance';
 const flowOf = j => j.workflowTemplate === 'service-repair' ? repairFlow :
-  serviceVisit(j) ? maintenanceFlow : SERVICE_FLOW[j.division] || [];
+  serviceVisit(j) ? maintenanceFlow : j.projectService==='combined' ? SERVICE_FLOW.combined : SERVICE_FLOW[j.division] || [];
 
 function projInit(j) {
   if (!j.ops) { const f = flowOf(j); j.ops = { stage: f.length ? f[0][0] : '', tasks: {}, exceptions: [] }; }
@@ -1709,7 +1730,7 @@ function fundingPanel(projects) {
 function projFinancials(j) {
   const F = finOf(j), f = j.fin, row = (l, v, cls = '', hint = '') => `<tr><td>${l}${hint ? `<div class="small muted">${hint}</div>` : ''}</td><td class="right b ${cls}">${v}</td></tr>`;
   const pos = (db.pos || []).filter(p => p.projectId === j.id), lines = billLines(j);
-  return `${fundingPanel([{j,F}])}<div class="grid g-2-1"><div>
+  return `${dealForecast(j)}${fundingPanel([{j,F}])}<div class="grid g-2-1"><div>
     <div class="card"><div class="card-h"><h3>Profitability</h3>${f.budget ? `<span class="small muted">Original budget locked ${fDate(f.budget.lockedAt)}</span>` : `<button class="btn sm primary" data-act="lockBudget" data-id="${j.id}">🔒 Lock original budget</button>`}</div><div class="table-wrap"><table>
       ${row('Original contract', money2(F.base))}${row('+ Approved change orders', money2(F.coPrice))}${row('Approved contract value (expected revenue)', money2(F.revenue), '', `Taxes collected for remittance shown separately: ${money2(F.tax)}`)}
       ${row('Actual cost', money2(F.actual), '', `Paid so far ${money2(F.paidOut)}`)}${row('+ Pending commitments', money2(F.committed), '', 'Approved POs / subcontracts not yet billed')}
@@ -1948,11 +1969,11 @@ const projectServices={solar:'Solar & batteries',combined:'Solar + Roof',roofing
 function serviceBucket(j) {
   if(Object.hasOwn(projectServices,j.projectService))return j.projectService;
   const e=j.estimateId && db.estimates.find(x=>x.id===j.estimateId && x.customerId===j.customerId);
-  const types=(e?.proposal?.pub?.services||[]).map(s=>s.div);
+  const types=(e?.agreement?.pub?.services||e?.proposal?.pub?.services||[]).map(s=>s.div);
   const text=[j.title,...(j.jobTypes||[]),...types].join(' ');
   const solar=/\b(solar|pv|batter(?:y|ies)|powerwall|bess)\b/i.test(text);
   const roof=/\b(roof|roofing|reroof|shingles?)\b/i.test(text);
-  if(solar && roof)return 'combined';
+  if((solar && roof)||(/solar/i.test(j.division)&&roof)||(/roof/i.test(j.division)&&solar))return 'combined';
   if(types.includes('hvac')&&!types.includes('solar')&&!types.includes('roofing'))return 'hvac';
   if(solar)return 'solar';
   if(roof)return 'roofing';
@@ -1972,7 +1993,15 @@ function dealPayments(j){
   const commissions=commsOf(j).filter(c=>c.status==='paid');
   const commission=sumBy(commissions,c=>Math.round(num(c.amount)*100))/100;
   const contractor=paid('Subcontract'),material=paid('Materials');
-  return {commission,contractor,material,total:Math.round((commission+contractor+material)*100)/100};
+  const permits=paid('Permits'), inspections=paid('Inspections');
+  const total=(sumBy(rows,x=>Math.round(num(x.amount)*100))+Math.round(commission*100))/100;
+  return {commission,contractor,material,permits,inspections,total,other:Math.round((total-commission-contractor-material-permits-inspections)*100)/100};
+}
+function dealForecast(j){
+  if(!canRates())return '';
+  const F=finOf(j), overhead=overheadOf(j,F);
+  const line=(label,value)=>'<div class="row" style="justify-content:space-between;flex-wrap:wrap"><span>'+label+'</span><b>'+money2(value)+'</b></div>';
+  return '<div class="mt"><h4>Project forecast</h4>'+line('Contract + approved changes',F.revenue)+line('Collected',F.collected)+line('Invoice balance',F.ar)+line('Not yet billed',F.unbilled)+line('Projected costs incl. commissions',F.projected)+line('Gross profit',F.gross)+line('Allocated overhead',overhead.amount)+line('After overhead',overhead.after)+'<small>Projected margin after overhead · '+(F.revenue>0?(100*overhead.after/F.revenue).toFixed(1)+'%':'—')+' · before income tax</small></div>';
 }
 function dealOperations(l){
   if(!l.customerId)return '';
@@ -1990,8 +2019,11 @@ function dealOperations(l){
     <button class="btn sm ghost" data-act="commSim" data-id="${esc(j.id)}">Review commission</button>
     ${button('Contractor paid +','addCost',p.contractor,'Subcontract')}
     ${button('Material paid +','addCost',p.material,'Materials')}
-    <div class="row mt"><b>Total paid · 3 categories</b><b>${money2(p.total)}</b></div>
-    <small>Includes paid bills. Only add payments not already recorded.</small></div>`;
+    ${button('Permit paid +','addCost',p.permits,'Permits')}
+    ${button('Inspection paid +','addCost',p.inspections,'Inspections')}
+    ${p.other?'<div class="row">Other paid costs <b>'+money2(p.other)+'</b></div>':''}
+    <div class="row mt"><b>Recorded payments</b><b>${money2(p.total)}</b></div>
+    <small>Paid bills, direct payments and commissions. Timesheets excluded. Do not re-enter a paid bill.</small>${dealForecast(j)}</div>`;
 }
 
 function scheduleService(l){
@@ -10543,6 +10575,9 @@ ACT.addCost = el => { if(el.dataset.paidLabel&&!canRates())return; const j = pro
     { k: 'vendor', label: 'Vendor / paid to' }, { k: 'date', label: 'Date', type: 'date', value: ymd(new Date()) },
     { k: 'receipt', label: 'Receipt # or link', full: true }, { k: 'note', label: 'Note', full: true }],
     onSave(v) { const amt = v.amount ? num(v.amount) : num(v.qty) * num(v.rate); if (!amt || !Number.isFinite(amt) || (el.dataset.paidLabel && amt<0.005)) { toast('Enter an amount or quantity × rate'); return false; }
+      if(el.dataset.paidLabel && (!canRates()||v.category!==el.dataset.cat)){toast('Use the payment button for this category');return false;}
+      const ref=x=>String(x||'').trim().toLowerCase();
+      if(ref(v.receipt) && j.fin.costs.some(c=>ref(c.receipt)===ref(v.receipt)&&ref(c.vendor)===ref(v.vendor)&&c.category===v.category&&Math.round(num(c.amount)*100)===Math.round(amt*100))){toast('This receipt and amount are already recorded for this vendor and category');return false;}
       j.fin.costs.push({ id: uid(), category: v.category, orderId: v.orderId || '', phase: v.phase || '', qty: v.qty ? num(v.qty) : '', unit: v.unit, rate: v.rate ? num(v.rate) : '', amount: Math.round(amt * 100) / 100, vendor: v.vendor, date: v.date, receipt: v.receipt, note: v.note, by: me(), paid: true });
       hist(j, `Cost ${v.category} ${money2(amt)} ${v.vendor || ''}`); } }); };
 
