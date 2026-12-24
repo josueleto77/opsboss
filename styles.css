@@ -1830,3 +1830,22 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .ccTrend{margin:8px;padding:12px}
 }
 @media(max-width:370px){.ccDesk .cc-tiles{grid-template-columns:1fr}.ccNav button{font-size:10px}}
+
+/* Internal follow-up queue */
+.ccDesk .followStats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:16px 0}
+.followStats>div{display:grid;gap:5px;padding:14px;background:var(--panel-2);border:1px solid var(--border);border-radius:12px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.followStats b{color:var(--text);font-size:24px;line-height:1.15;font-variant-numeric:tabular-nums}
+.followStats>div:nth-child(2) b{color:var(--warn)}
+.followItem{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid var(--border);padding:15px 0;overflow-wrap:anywhere;line-height:1.6}
+.followItem a{font-weight:600}
+.followItem .btn{flex:none;min-height:44px}
+.ccDesk [data-cc-panel="follow"] .card-h .row{flex-wrap:wrap}
+@media(max-width:760px){
+.ccDesk .ccNav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+.ccDesk .ccNav button{flex-direction:row;font-size:12px;gap:4px}
+.ccDesk .followStats{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.followStats>div{font-size:12px;padding:9px}
+.followItem{flex-wrap:wrap}
+.ccDesk .followItem .btn{width:100%}
+}
+@media(max-width:400px){.ccDesk .ccNav .ico{display:none}.ccDesk .followStats{grid-template-columns:1fr 1fr}}
