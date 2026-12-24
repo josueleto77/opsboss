@@ -3229,7 +3229,7 @@ function alertsAll() {
   });
   db.permits.filter(p => p.status === 'submitted' && p.submitted).forEach(p => { const lim = permitSla(p), age = Math.floor((Date.now() - parseLocal(p.submitted, '00:00')) / DAY); const j = db.jobs.find(x => x.id === p.jobId); if (age > lim) add({ key: 'permit:' + p.id, kind: 'Permit delayed', sev: 'bad', title: `${p.type} permit pending ${age} days (limit ${lim})`, text: `${p.jurisdiction || ''}${j ? ' · ' + j.number + ' · ' + cust(j.customerId).name : ''}`, href: j ? '#/job/' + j.id : '#/permits', age, level: age > lim * 1.5 ? 3 : 2 }); });
   db.permits.filter(p => p.status === 'rejected').forEach(p => { const j = db.jobs.find(x => x.id === p.jobId); add({ key: 'permitrej:' + p.id, kind: 'Permit corrections', sev: 'warn', title: `${p.type} permit needs corrections`, text: j ? j.number + ' · ' + cust(j.customerId).name : '', href: '#/permits', age: 0 }); });
-  db.leads.filter(l => ['new', 'warm'].includes(l.stage)).forEach(l => { const h = (Date.now() - new Date(l.createdAt)) / 36e5; if (h >= R.leadHours) add({ key: 'lead:' + l.id, kind: 'Lead not contacted', sev: h >= 24 ? 'bad' : 'warn', title: `${cust(l.customerId).name} waiting ${h >= 48 ? Math.floor(h / 24) + ' days' : Math.floor(h) + ' h'}`, text: `${l.title} · ${l.source || ''}${l.owner ? ' · ' + ((tech(l.owner) || {}).name || l.owner) : ' · no owner'}`, href: '#/pipeline', age: Math.floor(h / 24), owner: (tech(l.owner) || {}).name || l.owner || '', level: h >= 48 ? 3 : h >= 24 ? 2 : 1 }); });
+  db.leads.filter(l => !l.archived && (!l.next||l.next<=today) && ['new', 'warm'].includes(l.stage)).forEach(l => { const h = (Date.now() - new Date(lastActivity(l))) / 36e5; if (h >= R.leadHours) add({ key: 'lead:' + l.id, kind: 'Lead not contacted', sev: h >= 24 ? 'bad' : 'warn', title: `${cust(l.customerId).name} waiting ${h >= 48 ? Math.floor(h / 24) + ' days' : Math.floor(h) + ' h'}`, text: `${l.title} · ${l.source || ''}${l.owner ? ' · ' + ((tech(l.owner) || {}).name || l.owner) : ' · no owner'}`, href: '#/pipeline', age: Math.floor(h / 24), owner: (tech(l.owner) || {}).name || l.owner || '', level: h >= 48 ? 3 : h >= 24 ? 2 : 1 }); });
   if (canMoney()) {
     db.invoices.filter(i => invStatus(i) === 'overdue').forEach(i => { const age = Math.floor((Date.now() - parseLocal(i.due, '00:00')) / DAY); add(i.disputed ? { key: 'disp:' + i.id, kind: 'Disputed invoice', sev: 'info', title: `${i.number} disputed — reminders paused`, text: `${cust(i.customerId).name} · ${money(invBal(i))}`, href: '#/invoice/' + i.id, age } : { key: 'inv:' + i.id, kind: 'Overdue invoice', sev: 'bad', title: `${i.number} overdue ${age} d · ${money(invBal(i))}`, text: `${cust(i.customerId).name}${i.payer ? ' · payer ' + i.payer : ''}`, href: '#/invoice/' + i.id, age, level: age > 30 ? 3 : age > 14 ? 2 : 1 }); });
     (db.pos || []).filter(p => p.status === 'pending' && daysSince(p.createdAt) >= R.poPendingDays).forEach(p => add({ key: 'po:' + p.id, kind: 'Approval needed', sev: 'warn', title: `PO ${p.number} · ${p.vendor} · ${money(p.amount)} waiting for approval`, text: (db.jobs.find(j => j.id === p.projectId) || {}).number || '', href: '#/purchasing', age: daysSince(p.createdAt), level: 2 }));
@@ -3252,17 +3252,25 @@ ROUTES.alerts = () => {
 };
 // Escalación: crea (una sola vez por alerta y nivel) una tarea para el responsable del nivel.
 async function alertScan(manual) {
-  if (!db) return; p3Init();
+  if (!db || compactRole()) return; p3Init();
+  if(canAdmin()&&followEnabled()){
+    try{
+      const n=followSweep();
+      if(n&&location.hash==='#/command'&&state.filters.ccSection==='follow')render();
+    }catch(err){console.warn('Follow-up scan failed',err);}
+  }
   if (cloud.on) { try { const { data: mine } = await cloud.sb.rpc('opsboss_lock', { p_key: 'alert-scan:' + ymd(new Date()) + ':' + new Date().getHours() + (manual ? ':' + uid() : '') }); if (!mine) return; } catch (e) { return; } }
   const R = db.settings.alertRules; let n = 0;
   // Una tarea de escalación nunca se vuelve a escalar (antes se escalaban a sí mismas en bucle), y máximo 25 por pasada.
   // Tampoco se escalan tareas con más de 30 días de atraso (pendientes viejos importados): se ven en Alerts, sin crear tareas.
+  const covered=new Set((db.tasks||[]).filter(t=>t.followKey&&!t.done&&!t.archived).map(t=>t.followKey.split('@')[0]));
+  for(const p of db.permits)if(p.fuTaskId&&db.tasks.some(t=>t.id===p.fuTaskId&&!t.done&&!t.archived))covered.add('permit:'+p.id);
   const escTasks = (db.tasks || []).filter(t => t.wf === 'Alert escalation'), escIds = new Set(escTasks.map(t => 'task:' + t.id));
   const dedupes = new Set((db.tasks || []).map(t => t.dedupe).filter(Boolean));
   const openEsc = escTasks.filter(t => !t.done).length, ESC_MAX = 150;
   if (openEsc >= ESC_MAX) { runLog('alerts.scan', `Alert scan paused: ${openEsc} escalation tasks are still open (limit ${ESC_MAX}). Close some to resume.`, { key: 'alerts.scan', status: 'warning' }); save(); if (manual) toast(`Escalation paused — ${openEsc} escalation tasks are still open`); return; }
   for (const a of alertsAll()) {
-    if (a.level < 2 || a.acked || escIds.has(a.key) || /^Escalated \(/.test(a.title || '') || (a.kind === 'Overdue task' && (a.age || 0) > 30)) continue;
+    if (covered.has(a.key)||a.level < 2 || a.acked || escIds.has(a.key) || /^Escalated \(/.test(a.title || '') || (a.kind === 'Overdue task' && (a.age || 0) > 30)) continue;
     if (n >= 25 || openEsc + n >= ESC_MAX) break;
     const dedupe = 'esc:' + a.key + ':L' + a.level;
     if (dedupes.has(dedupe)) continue;
@@ -5834,11 +5842,13 @@ Object.assign(ACT, {
 });
 // Al pasarse del tiempo usual se crea UNA tarea de seguimiento por permiso enviado (sin duplicar entre equipos).
 async function permitSweep() {
+  if(compactRole())return;
   for (const p of db.permits.filter(permitLate)) {
+    if(p.archived||db.tasks.some(t=>!t.done&&!t.archived&&t.dedupe?.startsWith('esc:permit:'+p.id+':L'))||db.jobs.some(j=>j.id===p.jobId&&(j.archived||j.status==='cancelled')))continue;
     if (p.fuTaskId && (db.tasks || []).some(t => t.id === p.fuTaskId)) continue;
     if (cloud.on) { try { const { data: mine } = await cloud.sb.rpc('opsboss_lock', { p_key: `permit-fu:${p.id}:${p.submitted}` }); if (!mine) continue; } catch (e) { continue; } }
     const j = db.jobs.find(x => x.id === p.jobId), id = uid();
-    db.tasks.unshift({ id, title: `Follow up with ${p.jurisdiction || 'the town'} on the ${p.type} ${/permit/i.test(p.type) ? '' : 'request '}— ${permitDays(p)} days, usually ~${permitSla(p)}`.replace('  ', ' '), due: ymd(new Date()), assignee: '', done: false, customerId: j ? j.customerId : '', link: j ? { kind: 'job', id: j.id } : null, wf: 'Permit follow-up', createdAt: iso(new Date()) });
+    db.tasks.unshift({ id, title: `Follow up with ${p.jurisdiction || 'the town'} on the ${p.type} ${/permit/i.test(p.type) ? '' : 'request '}— ${permitDays(p)} days, usually ~${permitSla(p)}`.replace('  ', ' '), due: ymd(new Date()), assignee: followOwner(p.owner,j?.owner,db.settings.alertRules?.followFallback,db.settings.alertRules?.escalateTo)?.id||'', done: false, customerId: j ? j.customerId : '', link: j ? { kind: 'job', id: j.id } : null, wf: 'Permit follow-up', createdAt: iso(new Date()) });
     p.fuTaskId = id; if (j) hist(j, `⏳ ${p.type} is past the usual ${permitSla(p)} days — follow-up task created`);
     save();
   }
@@ -10431,10 +10441,137 @@ function projectControlCard(jobs) {
     </tbody></table></div></section>`;
 }
 ACT.costRisk=()=>{state.filters.costRisk=!state.filters.costRisk;render();};
-const ccSections=[['today','Today','checkSquare'],['cash','Cash flow','chart'],['billing','Billing','dollar'],['projects','Projects','briefcase'],['capacity','Capacity','team']];
+// Internal follow-ups only. Existing permit and escalation tasks take precedence.
+function followOwner(...refs){
+  const people=db.techs.filter(t=>!t.archived&&t.active!==false);
+  for(const ref of refs.filter(Boolean)){
+    const exact=people.find(t=>t.id===ref);
+    if(exact)return exact;
+    const matches=people.filter(t=>t.name===ref);
+    if(matches.length===1)return matches[0];
+  }
+}
+function followQueue(){
+  if(!canMoney())return [];
+  const today=ymd(new Date()),R=db.settings.alertRules||ALERT_DEFAULTS;
+  const tasks=db.tasks||[],byKey=new Map(),openLeads=new Map(),openInvoices=new Map(),byId=new Map(tasks.map(t=>[t.id,t]));
+  for(const t of tasks){
+    if(t.archived&&!t.followKey)continue;
+    if(t.followKey){byKey.set(t.followKey,t);if(!t.done&&!t.archived)byKey.set(t.followKey.split("@")[0],t);}
+    if(!t.done&&!t.archived){
+      if(t.link?.kind==='invoice')openInvoices.set(t.link.id,t);
+      if(t.link?.kind==='lead')openLeads.set(t.link.id,t);
+      if(t.dedupe?.startsWith('esc:'))byKey.set(t.dedupe.slice(4).replace(/:L\d+$/,''),t);
+    }
+  }
+  const out=[],jobs=new Map(db.jobs.map(j=>[j.id,j]));
+  const ack=new Set((db.alerts||[]).filter(a=>a.kind==='ack'&&(!a.until||a.until>iso(new Date()))).map(a=>a.ackKey));
+  const add=(group,key,cycle,title,rec,kind,who,date,old=false,prior=null)=>{
+    if(ack.has(key)||rec?.archived)return;
+    const token=key+'@'+cycle,task=prior||byKey.get(key)||byKey.get(token);
+    const owner=task?followOwner(task.assignee):followOwner(who,R.followFallback,R.escalateTo);
+    const status=task?.done||task?.archived?'Reviewed':!owner?'Unassigned':task?'Assigned':old?'Review':'Ready';
+    const link=rec?{kind,id:rec.id}:null;
+    out.push({group,key,token,title,task,owner,status,link,date,old,customerId:rec?.customerId||'',
+      href:rec?'#/'+(kind==='lead'?'deal':kind)+'/'+encodeURIComponent(rec.id):'#/permits'});
+  };
+  const stale=date=>date<ymd(addDays(new Date(),-7));
+  for(const l of db.leads){
+    if(l.archived||['won','lost'].includes(leadCat(l)))continue;
+    const next=String(l.next||'').slice(0,10),last=lastActivity(l);
+    if(next?next>today||!/^\d{4}-\d{2}-\d{2}$/.test(next):!['new','warm'].includes(l.stage)||!(Date.now()-Date.parse(last)>=R.leadHours*3600000))continue;
+    const day=next||ymd(new Date(last));
+    add('Leads','lead:'+l.id,next||last,'Follow up · '+(cust(l.customerId)?.name||l.title),l,'lead',l.owner,day,stale(day),openLeads.get(l.id));
+  }
+  for(const j of jobs.values()){
+    if(j.archived||isDone(j)||j.status==='cancelled')continue;
+    for(const b of j.blockers||[]){
+      const since=b.ts||b.createdAt,age=daysSince(since);
+      if(b.resolvedAt||!b.id||!(since&&age>=R.blockedDays||b.followUp&&b.followUp<=today))continue;
+      const day=b.followUp&&b.followUp<=today?b.followUp:ymd(addDays(new Date(since),num(R.blockedDays)));
+      add('Projects','blk:'+j.id+':'+b.id,b.followUp||since,'Unblock '+j.number+' · '+b.reason,j,'job',b.owner||j.owner,day,stale(day));
+    }
+  }
+  for(const i of db.invoices){
+    if(i.disputed||i.archived||!i.due||invStatus(i)!=='overdue'||invBal(i)<=.009)continue;
+    add('Billing','inv:'+i.id,i.due,'Review overdue invoice · '+i.number,i,'invoice',R.followBilling,i.due,stale(i.due),openInvoices.get(i.id));
+  }
+  for(const p of db.permits){
+    if(p.archived||(!permitLate(p)&&p.status!=='rejected'))continue;
+    const j=jobs.get(p.jobId),late=p.status==='submitted';
+    if(j?.status==='cancelled'||j?.archived)continue;
+    const date=String(p.submitted||p.createdAt||'').slice(0,10);
+    add('Permits',(late?'permit:':'permitrej:')+p.id,date,(late?'Check permit':'Correct permit')+' · '+p.type+' · '+(j?.number||p.jurisdiction||''),j,'job',p.owner||j?.owner,date,late||stale(date),late?byId.get(p.fuTaskId):null);
+  }
+  return out.sort((a,b)=>a.date.localeCompare(b.date));
+}
+function createFollow(x,owner){
+  if(!owner||x.task||db.tasks.some(t=>t.followKey===x.token))return false;
+  db.tasks.unshift({id:'follow-'+encodeURIComponent(x.token),followKey:x.token,title:x.title,due:ymd(new Date()),done:false,assignee:owner.id,customerId:x.customerId,link:x.link,wf:'Command follow-up',createdAt:iso(new Date())});
+  return true;
+}
+function followSweep(manual=false){
+  if(!canAdmin()||(!manual&&!followEnabled()))return 0;
+  let n=0;
+  for(const x of followQueue()){
+    if(x.status==='Ready'&&createFollow(x,x.owner)&&++n>=25)break;
+  }
+  if(n){runLog('follow.scan',n+' internal follow-ups created',{key:'follow.scan',status:'ok'});save();}
+  return n;
+}
+function followPanel(){
+  const rows=followQueue(),R=db.settings.alertRules,filter=state.filters.followGroup||'All';
+  const visible=rows.filter(x=>filter==='All'||x.group===filter);
+  const count=k=>rows.filter(x=>x.status===k).length;
+  const admin=canAdmin();
+  return `<div class="card mb"><div class="card-h"><h3>Internal follow-ups</h3>
+  <div class="row">${admin?'<button class="btn sm" data-act="followSettings">Rules</button><button class="btn primary sm" data-act="followNow">Run now</button>':''}</div></div>
+  <div class="card-b"><p class="small muted">${followEnabled()?'Automatic checks every 30 minutes while an owner or admin has Tasquill open.':'Automatic follow-up creation paused.'} Existing permit checks and escalations run separately. No customer messages.</p>
+  <div class="followStats">${['Ready','Unassigned','Assigned','Review','Reviewed'].map(k=>'<div><b>'+count(k)+'</b>'+k+'</div>').join('')}</div>
+  <div class="row mb" style="flex-wrap:wrap">${['All','Leads','Projects','Billing','Permits'].map(k=>'<button class="btn sm '+(filter===k?'primary':'')+'" aria-pressed="'+(filter===k)+'" data-act="followFilter" data-k="'+k+'">'+k+'</button>').join('')}</div>
+  <p class="small muted">Company-wide · oldest first. Review older items individually. Run now creates up to 25 ready tasks.</p>
+  ${visible.map(x=>`<div class="followItem"><div><div class="small muted">${x.group} · ${esc(x.date||'No submission date')}</div><a href="${esc(x.href)}">${esc(x.title)}</a><div class="small">${esc(x.owner?.name||'No assignee')} · ${x.status}</div></div>
+  ${x.status==='Reviewed'?'':admin&&(!x.key.startsWith('permit:')||x.task)?`<button class="btn sm" data-act="followAssign" data-token="${esc(x.token)}">${x.task?'Reassign':'Create task'}</button>`:x.task?'<a class="btn sm" href="#/tasks">Tasks</a>':x.key.startsWith('permit:')?'<span class="small muted">Permit scan pending</span>':''}</div>`).join('')||'<div class="empty">No follow-ups in this view.</div>'}</div></div>`;
+}
+function followEnabled(){return db.settings.alertRules.followEnabled??(!cloud.on||cloud.company?.home===true)}
+ACT.followFilter=el=>{state.filters.followGroup=el.dataset.k;render()};
+ACT.followNow=()=>{
+  if(!canAdmin())return;
+  const n=followSweep(true);render();toast(n+' new tasks created');
+};
+const followPeople=()=>db.techs.filter(t=>!t.archived&&t.active!==false).map(t=>[t.id,t.name]);
+ACT.followSettings=()=>{
+  if(!canAdmin())return;
+  const R=db.settings.alertRules,opts=[['','Use escalation manager if available'],...followPeople()];
+  form({title:'Follow-up rules',fields:[
+    {k:'auto',type:'select',label:'Automatic task creation',value:followEnabled()?'on':'off',options:[['on','Enabled'],['off','Paused']]},
+    {k:'fallback',label:'Fallback assignee',type:'select',options:opts,value:R.followFallback||''},
+    {k:'billing',label:'Billing assignee',type:'select',options:[['','Use fallback'],...followPeople()],value:R.followBilling||''},
+    {type:'html',html:'<p class="small muted">Uses lead and blocker thresholds in Settings → Alerts. Disputed invoices are excluded. Items older than seven days require review.</p>'}
+  ],onSave(v){
+    if(!canAdmin())return false;
+    Object.assign(db.settings.alertRules,{followEnabled:v.auto==='on',followFallback:v.fallback,followBilling:v.billing});
+  }});
+};
+ACT.followAssign=el=>{
+  if(!canAdmin())return;
+  const get=()=>followQueue().find(x=>x.token===el.dataset.token);
+  const x=get();if(!x||x.task?.done)return;
+  form({title:x.task?'Reassign task':'Create follow-up',fields:[
+    {type:'html',html:'<p>'+esc(x.task?.title||x.title)+'</p>'},
+    {k:'who',label:'Assigned to',type:'select',required:true,options:[['','Select team member'],...followPeople()],value:x.owner?.id||''}
+  ],onSave(v){
+    const cur=get(),person=followOwner(v.who);
+    if(!canAdmin()||!person||!cur||cur.task?.archived||cur.task?.done||cur.task?.id!==x.task?.id){toast('Assignment changed. Refresh and try again.');return false;}
+    if(cur.task)cur.task.assignee=person.id;
+    else if(cur.key.startsWith('permit:')||!createFollow(cur,person)){toast('Check existing tasks first');return false;}
+  }});
+};
+const ccSections=[['today','Today','checkSquare'],['cash','Cash flow','chart'],['billing','Billing','dollar'],['projects','Projects','briefcase'],['capacity','Capacity','team'],['follow','Follow-ups','checkSquare']];
 function ccSwitch(key){
   if(!canMoney()||!ccSections.some(([k])=>k===key))return;
   state.filters.ccSection=key;
+  if(key==='follow'){const panel=$('#cc-panel-follow');if(panel)panel.innerHTML=followPanel();}
   $$('.ccDesk [data-cc-panel]').forEach(p=>p.hidden=p.dataset.ccPanel!==key);
   $$('.ccDesk [data-act="ccSwitch"]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.k===key)));
 }
@@ -10513,7 +10650,8 @@ ROUTES.command = () => {
   </tbody></table></div></div></section>
   ${section('capacity')}<div class="card mb"><div class="card-h"><h3>Real capacity · next 6 weeks</h3><span class="small muted">${num(({ ...ALERT_DEFAULTS, ...(db.settings.alertRules || {}) }).dayCapacity)} h/day per person · tentative dates are kept apart from confirmed installs</span></div><div class="table-wrap"><table class="cc-cap"><thead><tr><th>Week of</th>${(K[0] ? K[0].by : []).map(b => `<th class="right">${esc(b.name)}</th>`).join('')}<th class="right">Total</th><th class="right">Blocked</th></tr></thead><tbody>
     ${K.map((w, i) => `<tr><td>${fDate(w.s)}</td>${w.by.map(b => `<td class="right ${b.conf > b.cap ? 'down b' : ''}">${b.conf} h<span class="small muted"> + ${b.tent} tent.</span><div class="small muted">of ${b.cap} h</div></td>`).join('')}<td class="right b">${w.hConf} h<div class="small muted">+ ${w.hTent} h tentative · ${w.cap ? pct(w.hConf / w.cap) : '—'}</div></td><td class="right">${w.blk.length ? drillLink('ccb' + i, 'Blocked · week of ' + fDate(w.s), w.blk.map(j => drillRow(`${j.number} · ${j.title}`, 'permit or material delivery pending', '', '#/job/' + j.id)), w.blk.length + ' project' + (w.blk.length > 1 ? 's' : '')) : '<span class="muted">—</span>'}</td></tr>`).join('')}
-  </tbody></table></div></div></section></div>`;
+  </tbody></table></div></div></section>
+  ${section('follow')}${current==='follow'?followPanel():''}</section></div>`;
 };
 Object.assign(ACT, {
   ccScroll: el => { if(el.dataset.k==='cc-cash')ccSwitch('cash'); const t = document.getElementById(el.dataset.k); if (t) t.scrollIntoView({ behavior: 'smooth' }); },
@@ -13055,11 +13193,14 @@ function pickerCustomers(){
   return db.customers.filter(c=>ids.has(c.id));
 }
 let workFilter={key:'',tab:'all',q:''};
+function repFollow(r){
+  return isSales()&&r.owner===cloud.techId&&leadTasks(r).find(t=>t.assignee===cloud.techId&&t.followKey);
+}
 function workFlags(r){
   const today=ymd(new Date());
   if(isSales()){
     const status=leadCat(r), open=!['won','lost'].includes(status);
-    return {all:true,open,due:!!(open&&r.next&&String(r.next).slice(0,10)<=today),won:status==='won'};
+    const next=repFollow(r)?.due||r.next;return {all:true,open,due:!!(open&&next&&String(next).slice(0,10)<=today),won:status==='won'};
   }
   const active=!['completed','cancelled','canceled'].includes(r.status);
   return {all:true,today:!!(active&&r.start&&ymd(new Date(r.start))===today),active,
@@ -13148,14 +13289,16 @@ function myWorkCard(r){
   const photos=!sales&&fieldAccess('photos'),pk=photos&&photoPackOf(r),st=photos&&photoStatus(r,pk);
   const flags=workFlags(r),day=r.start&&new Date(r.start);
   const when=day?day.toLocaleString('en-US',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'Unscheduled';
-  const due=flags.due?(String(r.next).slice(0,10)===ymd(new Date())?'Due today':'Overdue'):'';
+  const pending=repFollow(r),next=pending?.due||r.next;
+  const due=flags.due?(String(next).slice(0,10)===ymd(new Date())?'Due today':'Overdue'):'';
   const actionTitle=sales?due||leadStageName(r):flags.today?'Today':String(r.status||'').replaceAll('_',' ');
   const photo=(req,label)=>`<label class="btn workPhoto" tabindex="0" role="button">${ico("upload")}${esc(label)}<input hidden type="file" accept="image/*" capture="environment" data-job="${id}" data-act-input="reqPhoto" data-pack="${pk}" data-req="${esc(req)}"></label>`;
   return `<article class="card" data-work="${id}"><div class="card-b">
     <div class="workLine"><span class="workTag ${due?'urgent':flags.won?'success':''}">${esc(actionTitle)}</span><strong>${sales?money(r.value):esc(when)}</strong></div>
     <h3>${esc(c.name||r.title||'Unnamed')}</h3>
     <div class="workMeta">${esc([r.title!==c.name?r.title:'',!sales&&r.number].filter(Boolean).join(' · '))}</div>
-    ${sales?`<div class="workLine workFollow"><span>${ico('clock')}${esc(r.next?'Follow up · '+String(r.next).slice(0,10):'No follow-up scheduled')}</span><span>${(r.docs||[]).filter(d=>d.type?.startsWith('image/')).length} photos</span></div>
+    ${sales?`<div class="workLine workFollow"><span>${ico('clock')}${esc(next?'Follow up · '+String(next).slice(0,10):'No follow-up scheduled')}</span><span>${(r.docs||[]).filter(d=>d.type?.startsWith('image/')).length} photos</span></div>
+    ${pending&&flags.open?`<div class="followItem"><b>Follow-up task</b><button class="btn sm" data-act="repFollowDone" data-id="${id}">Mark done</button></div>`:''}
     <label class="workStage">Stage<select class="inp" data-act-input="pvStage" data-id="${id}">${stageOptionsForPipe(leadPipe(r)).map(([key,label])=>`<option value="${esc(key)}" ${key===r.stage?'selected':''}>${esc(label)}</option>`).join('')}</select></label>
     <div class="workActions">
     ${phone?`<a class="btn" href="tel:${phone}">${ico('phone')}Call</a><a class="btn" href="sms:${phone}">${ico('sms')}Text</a>`:''}
@@ -13175,6 +13318,15 @@ document.addEventListener('keydown',e=>{
     e.preventDefault();e.target.querySelector('input[type="file"]')?.click();
   }
 });
+ACT.repFollowDone=el=>{
+  if(!isSales()||!compactRole())return;
+  const r=myWorkRows().find(l=>l.id===el.dataset.id), t=r&&repFollow(r);
+  if(!t||t.done||!workFlags(r).open)return;
+  t.done=true;t.doneAt=iso(new Date());
+  if(r.next&&t.followKey==='lead:'+r.id+'@'+r.next)r.next='';
+  (r.history||=[]).unshift({ts:t.doneAt,by:me(),text:'Follow-up task completed'});
+  save();render();toast('Follow-up completed');
+};
 ACT.fieldNote=el=>{
   const j=myWorkRows().find(x=>x.id===el.dataset.id);
   if(!j||isSales()||!fieldAccess('projects'))return;
