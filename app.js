@@ -536,6 +536,7 @@ function render() {
   if(compactRole()){
     state.div='all';compactNav();
     $('#view').innerHTML=compactPage(route,id);
+    if($('#assignedSearch'))filterWork();
     if(compactAllowed(route)){
       if(route==='mycomm')ROUTES['mycomm:after']();
       if(route==='integrations')integLoad();
@@ -5459,7 +5460,7 @@ PHOTO_DEFAULTS.survey = PHOTO_DEFAULTS.survey || [
 const shotPack = (j, s) => s.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar');
 // Preserve existing photos and explicitly selected survey work.
 const photoPacksFor = j => Object.keys(PHOTO_PACKS).filter(k =>
-  k === j.division || (k === 'survey' && (j.division === 'solar' || !PHOTO_PACKS[j.division] || j.jobTypes?.includes('Site survey'))) ||
+  k === j.division || (j.projectService==='combined' && ['solar','roofing'].includes(k)) || (k === 'survey' && (j.division === 'solar' || !PHOTO_PACKS[j.division] || j.jobTypes?.includes('Site survey'))) ||
   (j.reqPhotos || []).some(s => shotPack(j, s) === k));
 const photoPackOf = j => { const p = (state.tabs.ppack || {})[j.id]; return p && photoPacksFor(j).includes(p) ? p : (PHOTO_PACKS[j.division] ? j.division : 'survey'); };
 function photoPackTabs(j, cur) {
@@ -13030,19 +13031,40 @@ function pickerCustomers(){
   const ids=new Set(myWorkRows().map(l=>l.customerId));
   return db.customers.filter(c=>ids.has(c.id));
 }
-document.addEventListener('input',e=>{
-  if(e.target.id!=='assignedSearch'||!isSales())return;
-  const q=e.target.value.trim().toLowerCase(), phone=q.replace(/\D/g,'');
+let workFilter={key:'',tab:'all',q:''};
+function workFlags(r){
+  const today=ymd(new Date());
+  if(isSales()){
+    const status=leadCat(r), open=!['won','lost'].includes(status);
+    return {all:true,open,due:!!(open&&r.next&&String(r.next).slice(0,10)<=today),won:status==='won'};
+  }
+  const active=!['completed','cancelled','canceled'].includes(r.status);
+  return {all:true,today:!!(active&&r.start&&ymd(new Date(r.start))===today),active,
+    photos:!!(active&&fieldAccess('photos')&&photoPacksFor(r).some(k=>photoStatus(r,k).missing.length))};
+}
+function filterWork(){
+  const q=workFilter.q.trim().toLowerCase(), digits=q.replace(/\D/g,'');
+  const rows=new Map(myWorkRows().map(r=>[r.id,r]));
   let n=0;
-  const rows=myWorkRows();
-  $$('.compactCards article').forEach((card,i)=>{
-    const l=rows[i],c=l&&cust(l.customerId);
-    const match=l&&([c?.name,c?.phone,c?.email,l.title,l.division,leadStageName(l)].join(' ').toLowerCase().includes(q)||
-      (phone.length>=3&&String(c?.phone||'').replace(/\D/g,'').includes(phone)));
+  $$('.compactCards article[data-work]').forEach(card=>{
+    const r=rows.get(card.dataset.work),c=r&&cust(r.customerId);
+    const match=r&&workFlags(r)[workFilter.tab]&&([c?.name,r.title,r.division,...(isSales()?[c?.phone,c?.email,leadStageName(r)]:[r.number,...(fieldAccess('projects')?[c?.address,c?.city,c?.zip]:[])])].join(' ').toLowerCase().includes(q)||
+      (isSales()&&digits.length>=3&&String(c?.phone||'').replace(/\D/g,'').includes(digits)));
     card.hidden=!match;if(match)n++;
   });
-  $('#assignedCount').textContent=n+' matches';
+  $$('.workFilters button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.filter===workFilter.tab)));
+  $('#assignedCount').textContent=n+(n===1?' result':' results');
+  $('#workEmpty').hidden=!!n;
+}
+document.addEventListener('input',e=>{
+  if(e.target.id==='assignedSearch'&&compactRole()){workFilter.q=e.target.value;filterWork();}
 });
+ACT.workFilter=el=>{
+  if(!compactRole()||!$('#assignedSearch'))return;
+  workFilter.tab=el.dataset.filter;
+  if(el.dataset.reset){workFilter.q='';$('#assignedSearch').value='';}
+  filterWork();
+};
 function calendarLink(){
   return `<div class="card mb"><div class="card-b" id="personalGoogle">${cloud.on?'Checking Google Calendar…':'Sign in to connect Google Calendar'}</div></div>`;
 }
@@ -13100,23 +13122,36 @@ function compactNav(){
 function myWorkCard(r){
   const sales=isSales(), c=cust(r.customerId)||{}, id=esc(r.id), phone=String(c.phone||'').replace(/[^+0-9]/g,'');
   const addr=[c.address,c.city,c.zip].filter(Boolean).join(', ');
-  const pk=!sales&&photoPackOf(r), st=!sales&&photoStatus(r,pk);
-  const photo=(req,label)=>`<label class="btn">${esc(label)}<input hidden type="file" accept="image/*" capture="environment" data-job="${id}" data-act-input="reqPhoto" data-pack="${pk}" data-req="${esc(req)}"></label>`;
-  return `<article class="card"><div class="card-b">
-    <span class="pill">${esc(sales?leadStageName(r):r.status)}</span><h3>${esc(c.name||r.title)}</h3>
-    <p>${esc(r.title)} · ${sales?money(r.value):esc(r.start?new Date(r.start).toLocaleString():'Unscheduled')}</p>
-    ${sales?`<label class="f">Deal stage<select class="inp" data-act-input="pvStage" data-id="${id}">${stageOptionsForPipe(leadPipe(r)).map(([key,label])=>`<option value="${esc(key)}" ${key===r.stage?'selected':''}>${esc(label)}</option>`).join('')}</select></label><div class="row mt">
-      ${phone?`<a class="btn" href="tel:${phone}">Call</a><a class="btn" href="sms:${phone}">Text</a>`:''}
-      ${c.email?`<button class="btn" data-act="ctEmail" data-id="${esc(c.id)}">Email</button>`:''}
-      <label class="btn primary">Take photo<input hidden type="file" capture="environment" accept="image/*" data-doc-upload="lead" data-id="${id}"></label></div>
-      <p class="small muted mt">${(r.docs||[]).filter(d=>d.type?.startsWith('image/')).length} photos · ${esc(r.next?'Follow up '+r.next:'No follow-up scheduled')}</p>`:
-    `${fieldAccess('projects')&&addr?`<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}" target="_blank" rel="noopener">${esc(addr)} ↗</a>`:''}
-    ${fieldAccess('photos')?`<div class="mt">${photoPacksFor(r).length>1?photoPackTabs(r,pk):''}<b>${st.requiredDone} / ${st.required} required photos</b>
-      <div class="row mt">${photo('extra-shot','Take photo')}</div>
-      ${st.total?`<details class="mt" ${st.missing.length?'open':''}><summary>Photo checklist</summary>${st.reqs.map(q=>`<div class="row mt">${photo(q.id,(st.shots.some(p=>p.reqId===q.id)?'✓ ':q.required?'':'Optional · ')+q.label)}</div>`).join('')}</details>`:''}</div>`:''}
-    ${fieldAccess('projects')?`<button class="btn mt" data-act="fieldNote" data-id="${id}">＋ Add note</button>`:''}`}
+  const photos=!sales&&fieldAccess('photos'),pk=photos&&photoPackOf(r),st=photos&&photoStatus(r,pk);
+  const flags=workFlags(r),day=r.start&&new Date(r.start);
+  const when=day?day.toLocaleString('en-US',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'Unscheduled';
+  const due=flags.due?(String(r.next).slice(0,10)===ymd(new Date())?'Due today':'Overdue'):'';
+  const actionTitle=sales?due||leadStageName(r):flags.today?'Today':String(r.status||'').replaceAll('_',' ');
+  const photo=(req,label)=>`<label class="btn workPhoto" tabindex="0" role="button">${ico("upload")}${esc(label)}<input hidden type="file" accept="image/*" capture="environment" data-job="${id}" data-act-input="reqPhoto" data-pack="${pk}" data-req="${esc(req)}"></label>`;
+  return `<article class="card" data-work="${id}"><div class="card-b">
+    <div class="workLine"><span class="workTag ${due?'urgent':flags.won?'success':''}">${esc(actionTitle)}</span><strong>${sales?money(r.value):esc(when)}</strong></div>
+    <h3>${esc(c.name||r.title||'Unnamed')}</h3>
+    <div class="workMeta">${esc([r.title!==c.name?r.title:'',!sales&&r.number].filter(Boolean).join(' · '))}</div>
+    ${sales?`<div class="workLine workFollow"><span>${ico('clock')}${esc(r.next?'Follow up · '+String(r.next).slice(0,10):'No follow-up scheduled')}</span><span>${(r.docs||[]).filter(d=>d.type?.startsWith('image/')).length} photos</span></div>
+    <label class="workStage">Stage<select class="inp" data-act-input="pvStage" data-id="${id}">${stageOptionsForPipe(leadPipe(r)).map(([key,label])=>`<option value="${esc(key)}" ${key===r.stage?'selected':''}>${esc(label)}</option>`).join('')}</select></label>
+    <div class="workActions">
+    ${phone?`<a class="btn" href="tel:${phone}">${ico('phone')}Call</a><a class="btn" href="sms:${phone}">${ico('sms')}Text</a>`:''}
+    ${c.email?`<button class="btn" data-act="ctEmail" data-id="${esc(c.id)}">${ico('mail')}Email</button>`:''}
+    <label class="btn" tabindex="0" role="button">${ico('upload')}Photo<input hidden type="file" capture="environment" accept="image/*" data-doc-upload="lead" data-id="${id}"></label></div>`:
+    `${fieldAccess('projects')&&addr?`<a class="workMap" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}" target="_blank" rel="noopener">${ico('pin')}${esc(addr)} ↗</a>`:''}
+    ${photos?`<div class="workProgress">${photoPacksFor(r).length>1?photoPackTabs(r,pk):''}
+    ${st.required?`<div class="workLine"><b>Required photos</b><span>${st.requiredDone} / ${st.required}</span></div><progress aria-label="Required photos" value="${st.requiredDone}" max="${st.required}"></progress>`:''}
+    ${st.missing.length?photo(st.missing[0].id,'Next · '+st.missing[0].label):''}
+    ${st.total?`<details><summary>Photo checklist · ${st.missing.length?st.missing.length+' required left':'Requirements met'}</summary>${st.reqs.map(q=>photo(q.id,(st.shots.some(p=>p.reqId===q.id)?'✓ ':q.required?'':'Optional · ')+q.label)).join('')}</details>`:''}</div>`:''}
+    <div class="workActions">${photos?photo('extra-shot','Extra photo'):''}
+    ${fieldAccess('projects')?`<button class="btn" data-act="fieldNote" data-id="${id}">${ico('edit')}Add note</button>`:''}</div>`}
     </div></article>`;
 }
+document.addEventListener('keydown',e=>{
+  if(['Enter',' '].includes(e.key)&&e.target.matches?.('.compactCards label[role="button"]')){
+    e.preventDefault();e.target.querySelector('input[type="file"]')?.click();
+  }
+});
 ACT.fieldNote=el=>{
   const j=myWorkRows().find(x=>x.id===el.dataset.id);
   if(!j||isSales()||!fieldAccess('projects'))return;
@@ -13143,11 +13178,20 @@ function compactPage(route,id){
   const detail=['deal','job','photos'].includes(route);
   const list=detail?rows.filter(r=>r.id===id):rows;
   if(detail&&!list.length)return denied;
-  return head(sales?'My leads':'My projects','Assigned to me · '+list.length,sales?'<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>':'')+
-    (sales&&!detail?`<div class="row mb"><input class="inp" id="assignedSearch" type="search" placeholder="Search my leads by customer, phone or service" aria-label="Search my leads"><span class="small muted" id="assignedCount" aria-live="polite"></span></div>`:'')+
-    '<div class="grid g3 compactCards">'+(list.map(myWorkCard).join('')||'<p class="muted">Nothing assigned yet.</p>')+'</div>';
+  const key=JSON.stringify([cloud.company?.id,cloud.user?.id,cloud.techId,cloud.role]);
+  if(key!==workFilter.key)workFilter={key,tab:'all',q:''};
+  const filters=sales?[['all','All'],['due','Due'],['open','Open'],['won','Won']]:[['all','All'],['today','Today'],['active','Active'],...(fieldAccess('photos')?[['photos','Photos']]:[])];
+  if(!filters.some(([k])=>k===workFilter.tab))workFilter.tab='all';
+  const flags=list.map(workFlags);
+  if(sales)list.sort((a,b)=>Number(workFlags(b).due)-Number(workFlags(a).due)||Number(workFlags(b).open)-Number(workFlags(a).open)||String(a.next||'z').localeCompare(String(b.next||'z')));
+  else list.sort((a,b)=>Number(workFlags(b).today)-Number(workFlags(a).today)||Number(workFlags(b).active)-Number(workFlags(a).active));
+  return '<section class="workHub">'+head(sales?'My leads':'My projects',new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}),detail?'<a class="btn" href="#/home">Back to list</a>':sales?'<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>':'')+
+    (!detail&&list.length?`<div class="workTools"><label>${ico('search')}<input class="inp" id="assignedSearch" type="search" value="${esc(workFilter.q)}" placeholder="${sales?'Name, phone or service':'Customer, project or service'}" aria-label="Search my assignments"></label>
+    <div class="workFilters">${filters.map(([k,label])=>`<button data-act="workFilter" data-filter="${k}" aria-pressed="${k===workFilter.tab}">${label} <b>${flags.filter(f=>f[k]).length}</b></button>`).join('')}</div></div>
+    <div class="workLine workMeta"><span id="assignedCount" aria-live="polite"></span><span>${sales?'Due first':'Today first'}</span></div>
+    <div class="empty" hidden id="workEmpty">No matches <button class="btn" data-act="workFilter" data-filter="all" data-reset="1">Reset filters</button></div>`:'')+
+    '<div class="grid g3 compactCards">'+(list.map(myWorkCard).join('')||'<div class="card card-b">No assignments yet. New work will appear here.</div>')+'</div></section>';
 }
-
 
 boot();
 })();
