@@ -5656,7 +5656,7 @@ async function docUploadFiles(kind, rec, files, cat) {
 }
 document.addEventListener('change', e => { const i = e.target.closest('[data-doc-upload]'); if (i) docUpload(i); });
 Object.assign(ACT, {
-  docOpen: async el => { const rec = docRec(el.dataset.kind, el.dataset.id), d = rec && (rec.docs || []).find(x => x.id === el.dataset.doc); if (!d) return; if (!cloud.on) { toast('Sign in to open documents'); return; } const w = window.open('', '_blank'); const { data, error } = await cloud.sb.storage.from('opsboss-photos').createSignedUrl(d.path, 600); if (error || !data) { if (w) w.close(); toast(error ? error.message : 'Could not open'); return; } if (w) w.location = data.signedUrl; else location.href = data.signedUrl; },
+  docOpen: async el => { const rec = docRec(el.dataset.kind, el.dataset.id), d = rec && (rec.docs || []).find(x => x.id === el.dataset.doc); if(!d||isSales()&&(el.dataset.kind!=='lead'||!myWorkRows().includes(rec)||!d.type?.startsWith('image/')))return; if (!cloud.on) { toast('Sign in to open documents'); return; } const w = window.open('', '_blank'); const { data, error } = await cloud.sb.storage.from('opsboss-photos').createSignedUrl(d.path, 600); if (error || !data) { if (w) w.close(); toast(error ? error.message : 'Could not open'); return; } if (w) w.location = data.signedUrl; else location.href = data.signedUrl; },
   docDel: el => { const rec = docRec(el.dataset.kind, el.dataset.id), d = rec && (rec.docs || []).find(x => x.id === el.dataset.doc); if (!d) return;
     confirmDlg(`Delete “${esc(d.name)}”?`, async () => { if (cloud.on) { const { error } = await cloud.sb.storage.from('opsboss-photos').remove([d.path]); if (error) { toast(error.message); return; } } rec.docs = rec.docs.filter(x => x.id !== d.id); save(); render(); toast('Document deleted'); }); },
 });
@@ -5871,9 +5871,10 @@ ROUTES['mycomm:after'] = async () => {
     else list = db.jobs.flatMap(j => commsOf(projInit(j)).filter(c => c.status !== 'void').map(c => ({ ...c, jobId: j.id, number: j.number, title: j.title, customer: cust(j.customerId).name })));
   } catch (e) { box.innerHTML = `<div class="auth-msg bad">${esc(e.message)}</div>`; return; }
   list=list.filter(c=>['approved','paid'].includes(c.status));
-  myCommCache = list; if (!$('#mcBox')) return;
+  if(box!==$('#mcBox'))return;myCommCache=list;
   const paid = list.filter(c => c.status === 'paid'), owed = list.filter(c => c.status === 'approved'), yr = String(new Date().getFullYear());
   const linked = !cloud.on || cloud.techId;
+  if(isSales()&&linked){box.innerHTML=repCommissionList(owed,paid);return;}
   $('#mcBox').innerHTML = `${linked ? '' : '<div class="auth-msg bad mb">Your login isn’t linked to a Team profile yet — ask an admin to add your email in Team.</div>'}
   <div class="grid g4 mb">${kpi('Earned (all time)', money2(sumBy(list, c => num(c.amount))))}${kpi('Paid to you', money2(sumBy(paid, c => num(c.amount))), `${paid.length} payment${paid.length === 1 ? '' : 's'}`)}${kpi('Owed to you', money2(sumBy(owed, c => num(c.amount))), `${owed.length} project${owed.length === 1 ? '' : 's'}`)}${kpi(`Paid in ${yr}`, money2(sumBy(paid.filter(c => String(c.paidAt || '').startsWith(yr)), c => num(c.amount))))}</div>
   <div class="card"><div class="card-h"><h3>Commission by project</h3></div><div class="table-wrap"><table><thead><tr><th>Project</th><th>Customer</th><th class="right">Commission</th><th>Status</th><th>Approved</th><th>Paid</th></tr></thead><tbody>
@@ -12264,7 +12265,7 @@ function mobileAgenda(today = ymd(new Date())) {
     if (a.status !== 'booked' || !onDay(a.start)) continue;
     const lead = leads.get(a.leadId);
     if (!compactRole() && state.div !== 'all' && (!lead || !divOK(lead))) continue;
-    if(compactRole()&&lead&&isSales()&&lead.owner!==rep)continue;
+    if(compactRole()&&isSales()&&a.leadId&&(!lead||lead.archived||lead.owner!==rep))continue;
     if (own && (a.techId || (cloud.role === 'sales' && lead?.owner)) !== rep) continue;
     const deal = lead && navOK('deal') && (!own || lead.owner === rep);
     rows.push({start:a.start, label:a.title || (deal && lead.title) || 'Visit', href:deal ? '#/deal/'+encodeURIComponent(lead.id) : '#/schedule'});
@@ -13576,14 +13577,85 @@ function pickerCustomers(){
   return db.customers.filter(c=>ids.has(c.id));
 }
 let workFilter={key:'',tab:'all',q:''};
+function repReport(rows){
+  const open=rows.filter(r=>workFlags(r).open),won=rows.filter(r=>workFlags(r).won),lost=rows.length-open.length-won.length;
+  const services=new Map();
+  for(const r of rows){
+    const key=scheduleService(r)||'other',entry=services.get(key)||{open:0,won:0,value:0,lost:0};
+    if(workFlags(r).open){entry.open++;entry.value+=num(r.value)}
+    else if(workFlags(r).won)entry.won++;else entry.lost++;
+    services.set(key,entry);
+  }
+  return head('My reports','All dates · currently assigned deals','<a class="btn" href="#/leads">My leads</a>')+
+    `<div class="grid g4 mb">${kpi('Open deals',open.length,money(sumBy(open,r=>r.value))+' pipeline')+kpi('Won',won.length,money(sumBy(won,r=>r.value))+' won')+kpi('Lost',lost,'Closed without a sale')+kpi('Close rate',won.length+lost?pct2(won.length/(won.length+lost)):'—','Won ÷ closed deals')}</div>
+    <div class="card card-b"><h3>My pipeline by service</h3>${[...services].map(([key,x])=>`<div class="dealLine"><div><b>${esc(projectServices[key]||'Other')}</b><div class="small muted">${x.open} open · ${x.won} won · ${x.lost} lost</div></div><strong>${money(x.value)} open</strong></div>`).join('')||'No assignments yet.'}</div>`;
+}
+function repPortalLink(){
+  if(!isSales()||!cloud.techId||cloud.company?.home!==true||cloud.acting?.id&&cloud.acting.id!==cloud.company.id||!compactAllowed('pipeline')||!roleAllowList()?.includes('estimates'))return '';
+  return `<a class="btn" href="${esc(NEXIS_ROI)}" target="_blank" rel="noopener noreferrer">Nexis proposals ↗</a>`;
+}
+function repWhen(r){
+  return [r.next,repFollow(r)?.due].filter(Boolean).map(v=>String(v).slice(0,10)).sort()[0]||'';
+}
+function repVisits(rows){
+  if(!compactAllowed('schedule')||!cloud.techId)return [];
+  const ids=new Set(rows.map(r=>r.id));
+  return (db.appts||[]).filter(a=>ids.has(a.leadId)&&a.status==='booked'&&(!a.techId||a.techId===cloud.techId)&&Number.isFinite(Date.parse(a.start))).sort((a,b)=>Date.parse(a.start)-Date.parse(b.start));
+}
+function repStart(rows){
+  const now=new Date(),today=ymd(now),visits=repVisits(rows).filter(a=>ymd(new Date(a.start))===today);
+  const next=visits.find(a=>Date.parse(a.start)>=now.getTime()),r=next&&rows.find(l=>l.id===next.leadId);
+  const open=rows.filter(l=>workFlags(l).open);
+  return `<section class="repStart card card-b mb"><div class="repMetrics"><div><span>Open pipeline</span><strong>${money(sumBy(open,l=>l.value))}</strong></div>
+    ${compactAllowed('schedule')?`<a href="#/schedule"><span>Visits today</span><strong>${visits.length} ›</strong></a>`:''}
+    ${compactAllowed('mycomm')?'<a href="#/mycomm"><span>My commissions</span><strong>View ›</strong></a>':''}</div>
+    ${r&&compactAllowed('deal')?`<a class="repVisit" href="#/deal/${esc(r.id)}">Next visit · ${esc(fTime(next.start))} · ${esc(cust(r.customerId).name||r.title)} →</a>`:''}</section>`;
+}
+function repRecord(r){
+  const id=esc(r.id),next=repVisits([r]).find(a=>Date.parse(a.start)>=Date.now()),pics=(r.docs||[]).filter(d=>d.type?.startsWith('image/'));
+  return `<div class="repExtra">
+    ${next?`<a class="repVisit" href="#/schedule">Next visit · ${esc(fDay(next.start))} · ${esc(fTime(next.start))} →</a>`:''}
+    ${repPortalLink()&&r.nexisQuoteId?`<div class="dealLine"><b>Nexis proposal · ${esc(r.nexisQuoteStatus||'Linked')}</b><strong>${money2(r.nexisQuoteAmount??r.value)}</strong></div>`:''}
+    ${repPortalLink()}
+    <details><summary>Photos · ${pics.length}</summary>
+    <label class="btn" role="button" tabindex="0">Choose photos<input type="file" accept="image/*" multiple hidden data-doc-upload="lead" data-id="${id}"></label>
+    ${pics.map(d=>`<button class="linkbtn" data-act="docOpen" data-kind="lead" data-id="${id}" data-doc="${esc(d.id)}">${esc(d.name)}</button>`).join('')}</details>
+    <details><summary>My recent updates</summary>${(r.history||[]).filter(h=>h.repId===cloud.techId).slice(0,10).map(h=>`<p class="small"><b>${esc(fDT(h.ts))}</b><br>${esc(h.text)}</p>`).join('')||'No updates yet.'}</details></div>`;
+}
+ACT.repUpdate=el=>{
+  const r=myWorkRows().find(x=>x.id===el.dataset.id);
+  if(!isSales()||!r||!compactAllowed('pipeline'))return;
+  const rep=cloud.techId,company=cloud.company?.id,original=r.next||'',today=ymd(new Date());
+  const log={note:'Note',call:'Call',text:'Text',email:'Email'};
+  form({title:'Follow-up · '+esc(cust(r.customerId).name||r.title),saveLabel:'Save update',fields:[
+    {k:'kind',label:'Log activity',type:'select',options:Object.entries(log)},
+    {k:'message',type:'textarea',label:'What happened?',full:true},
+    ...(workFlags(r).open?[{k:'next',type:'date',label:'Next follow-up',value:original,full:true},{type:'html',html:`<div class="f full row">${[0,1,3,7].map((n,i)=>`<button type="button" class="btn sm" data-days="${n}">${['Today','Tomorrow','+3 days','+1 week'][i]}</button>`).join('')}</div>`}]:[])],
+    mount(bg){$$('[data-days]',bg).forEach(b=>b.onclick=()=>{$('[name=next]',bg).value=ymd(addDays(parseLocal(today),Number(b.dataset.days)))})},
+    onSave(v){
+      if(!isSales()||rep!==cloud.techId||company!==cloud.company?.id||!compactAllowed('pipeline')||!myWorkRows().includes(r)||(r.next||'')!==original){toast('Assignment or follow-up changed. Reopen the deal.');return false}
+      const change=v.next!==undefined&&v.next!==original;
+      if(change&&(!workFlags(r).open||v.next&&v.next<today)){toast('Choose today or a future date.');return false}
+      if(!change&&!v.message){toast('Add a note or change the follow-up date.');return false}
+      if(change)r.next=v.next;
+      const text=[v.message?(log[v.kind]||'Note')+' · '+v.message:'',change?(v.next?'Follow up · '+v.next:'Follow-up date removed'):''].filter(Boolean).join(' · ');
+      r.history=[{ts:iso(new Date()),by:me(),repId:rep,text},...(r.history||[])].slice(0,120);
+      toast('Update saved');
+    }});
+};
+function repCommissionList(owed,paid){
+  const group=(label,rows,k)=>`<section class="card card-b mb"><div class="workLine"><h3>${label} · ${rows.length}</h3><strong>${money2(sumBy(rows,c=>c.amount))}</strong></div>
+    ${rows.slice().sort((a,b)=>String(b[k]||'').localeCompare(String(a[k]||''))).map(c=>`<div class="dealLine"><div><b>${esc(c.customer||c.title||c.number||'Project')}</b><div class="small muted">${esc([c.number,c[k]&&String(c[k]).slice(0,10),k==='paidAt'&&c.payMethod,k==='paidAt'&&c.payRef].filter(Boolean).join(' · '))}</div></div><strong>${money2(c.amount)}</strong></div>`).join('')||'<p class="muted">No commissions in this group.</p>'}</section>`;
+  return group('Owed to you',owed,'approvedAt')+group('Paid to you',paid,'paidAt');
+}
 function repFollow(r){
-  return isSales()&&r.owner===cloud.techId&&leadTasks(r).find(t=>t.assignee===cloud.techId&&t.followKey);
+  return isSales()&&r.owner===cloud.techId&&leadTasks(r).find(t=>!t.done&&!t.archived&&t.assignee===cloud.techId&&t.followKey);
 }
 function workFlags(r){
   const today=ymd(new Date());
   if(isSales()){
     const status=leadCat(r), open=!['won','lost'].includes(status);
-    const next=repFollow(r)?.due||r.next;return {all:true,open,due:!!(open&&next&&String(next).slice(0,10)<=today),won:status==='won'};
+    const next=repWhen(r);return {all:true,open,due:!!(open&&next&&next<=today),late:!!(open&&next&&next<today),today:open&&next===today,missing:open&&!next,won:status==='won',lost:status==='lost'};
   }
   const active=!['completed','cancelled','canceled'].includes(r.status);
   return {all:true,today:!!(active&&r.start&&ymd(new Date(r.start))===today),active,
@@ -13595,7 +13667,7 @@ function filterWork(){
   let n=0;
   $$('.compactCards article[data-work]').forEach(card=>{
     const r=rows.get(card.dataset.work),c=r&&cust(r.customerId);
-    const match=r&&workFlags(r)[workFilter.tab]&&([c?.name,r.title,r.division,...(isSales()?[c?.phone,c?.email,leadStageName(r)]:[r.number,...(fieldAccess('projects')?[c?.address,c?.city,c?.zip]:[])])].join(' ').toLowerCase().includes(q)||
+    const match=r&&workFlags(r)[workFilter.tab]&&([c?.name,r.title,r.division,...(isSales()?[c?.phone,c?.email,c?.city,c?.address,c?.zip,leadStageName(r)]:[r.number,...(fieldAccess('projects')?[c?.address,c?.city,c?.zip]:[])])].join(' ').toLowerCase().includes(q)||
       (isSales()&&digits.length>=3&&String(c?.phone||'').replace(/\D/g,'').includes(digits)));
     card.hidden=!match;if(match)n++;
   });
@@ -13646,7 +13718,7 @@ function workCalendar(){
   return head('My calendar','Next 14 days','<a href="#/integrations" class="btn">Calendar settings</a>')+calendarLink()+
     (days.map(day=>{
       const items=mobileAgenda(day);
-      return items.length?`<div class="card mb"><div class="card-h"><b>${esc(fDate(parseLocal(day)))}</b></div>${items.map(a=>`<div class="list-item">${esc(new Date(a.start).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))} · ${esc(a.label)}</div>`).join('')}</div>`:'';
+      return items.length?`<div class="card mb"><div class="card-h"><b>${esc(fDate(parseLocal(day)))}</b></div>${items.map(a=>`<div class="list-item">${esc(new Date(a.start).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))} · ${isSales()&&a.href.startsWith("#/deal/")?`<a href="${esc(a.href)}">${esc(a.label)} ↗</a>`:esc(a.label)}</div>`).join('')}</div>`:'';
     }).join('')||'<div class="empty">Nothing scheduled in the next 14 days</div>');
 }
 function compactTabs(){
@@ -13673,22 +13745,26 @@ function myWorkCard(r,detail=false){
   const photos=!sales&&fieldAccess('photos'),pk=photos&&photoPackOf(r),st=photos&&photoStatus(r,pk);
   const flags=workFlags(r),day=r.start&&new Date(r.start);
   const when=day?day.toLocaleString('en-US',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'Unscheduled';
-  const pending=repFollow(r),next=pending?.due||r.next;
+  const pending=repFollow(r),next=sales?repWhen(r):r.next;
   const due=flags.due?(String(next).slice(0,10)===ymd(new Date())?'Due today':'Overdue'):'';
   const actionTitle=sales?due||leadStageName(r):flags.today?'Today':String(r.status||'').replaceAll('_',' ');
   const photo=(req,label)=>`<label class="btn workPhoto" tabindex="0" role="button">${ico("upload")}${esc(label)}<input hidden type="file" accept="image/*" capture="environment" data-job="${id}" data-act-input="reqPhoto" data-pack="${pk}" data-req="${esc(req)}"></label>`;
   return `<article class="card" data-work="${id}"><div class="card-b">
     <div class="workLine"><span class="workTag ${due?'urgent':flags.won?'success':''}">${esc(actionTitle)}</span><strong>${sales?money(r.value):esc(when)}</strong></div>
     <h3>${sales&&!detail?`<a href="#/deal/${id}">${esc(c.name||r.title||"Unnamed")} ↗</a>`:esc(c.name||r.title||"Unnamed")}</h3>
-    <div class="workMeta">${esc([r.title!==c.name?r.title:'',!sales&&r.number].filter(Boolean).join(' · '))}</div>
-    ${sales?`<div class="workLine workFollow"><span>${ico('clock')}${esc(next?'Follow up · '+String(next).slice(0,10):'No follow-up scheduled')}</span><span>${(r.docs||[]).filter(d=>d.type?.startsWith('image/')).length} photos</span></div>
-    ${pending&&flags.open?`<div class="followItem"><b>Follow-up task</b><button class="btn sm" data-act="repFollowDone" data-id="${id}">Mark done</button></div>`:''}
+    <div class="workMeta">${esc([r.title!==c.name?r.title:'',sales&&c.city,!sales&&r.number].filter(Boolean).join(' · '))}</div>
+    ${sales?`<div class="workLine workFollow"><span>${ico('clock')}${esc(!flags.open?'Closed':next?'Follow up · '+shortDay(next):'No follow-up scheduled')}</span><span>${(r.docs||[]).filter(d=>d.type?.startsWith('image/')).length} photos</span></div>
+    ${pending&&flags.open?`<div class="followItem"><b>Assigned task ${pending.due?"· "+shortDay(pending.due):""}</b><button class="btn sm" data-act="repFollowDone" data-id="${id}">Mark done</button></div>`:''}
     <label class="workStage">Stage<select class="inp" data-act-input="pvStage" data-id="${id}">${stageOptionsForPipe(leadPipe(r)).map(([key,label])=>`<option value="${esc(key)}" ${key===r.stage?'selected':''}>${esc(label)}</option>`).join('')}</select></label>
-    ${detail?`<section class="repSteps"><h4>My open tasks</h4>${leadTasks(r).filter(t=>t.assignee===cloud.techId).map(t=>`<div class="dealLine"><span>${esc(t.title)}</span><b>${t.due?shortDay(t.due):"No date"}</b></div>`).join("")||"No open tasks"}</section>`:""}
+
     <div class="workActions">
     ${phone?`<a class="btn" href="tel:${phone}">${ico('phone')}Call</a><a class="btn" href="sms:${phone}">${ico('sms')}Text</a>`:''}
     ${c.email?`<button class="btn" data-act="ctEmail" data-id="${esc(c.id)}">${ico('mail')}Email</button>`:''}
-    <label class="btn" tabindex="0" role="button">${ico('upload')}Photo<input hidden type="file" capture="environment" accept="image/*" data-doc-upload="lead" data-id="${id}"></label></div>`:
+    <label class="btn" tabindex="0" role="button">${ico('upload')}Photo<input hidden type="file" capture="environment" accept="image/*" data-doc-upload="lead" data-id="${id}"></label></div>
+    <div class="repQuick"><button class="btn sm" data-act="repUpdate" data-id="${id}">${flags.open?'Note / follow-up':'Add note'}</button>
+    ${!detail&&compactAllowed('deal')?`<a class="btn sm" href="#/deal/${id}">Open deal →</a>`:''}</div>
+    ${detail?repRecord(r):''}
+    ${detail?`<section class="repSteps"><h4>My open tasks</h4>${leadTasks(r).filter(t=>t.assignee===cloud.techId).map(t=>`<div class="dealLine"><span>${esc(t.title)}</span><b>${t.due?shortDay(t.due):"No date"}</b></div>`).join("")||"No open tasks"}</section>`:""}`:
     `${fieldAccess('projects')&&addr?`<a class="workMap" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}" target="_blank" rel="noopener">${ico('pin')}${esc(addr)} ↗</a>`:''}
     ${photos?`<div class="workProgress">${photoPacksFor(r).length>1?photoPackTabs(r,pk):''}
     ${st.required?`<div class="workLine"><b>Required photos</b><span>${st.requiredDone} / ${st.required}</span></div><progress aria-label="Required photos" value="${st.requiredDone}" max="${st.required}"></progress>`:''}
@@ -13706,8 +13782,8 @@ document.addEventListener('keydown',e=>{
 ACT.repFollowDone=el=>{
   if(!isSales()||!compactRole())return;
   const r=myWorkRows().find(l=>l.id===el.dataset.id), t=r&&repFollow(r);
-  if(!t||t.done||!workFlags(r).open)return;
-  t.done=true;t.doneAt=iso(new Date());
+  if(!t||t.done||!compactAllowed('pipeline')||!workFlags(r).open)return;
+  t.done=true;t.doneAt=iso(new Date());leadTaskIdx=null;
   if(r.next&&t.followKey==='lead:'+r.id+'@'+r.next)r.next='';
   (r.history||=[]).unshift({ts:t.doneAt,by:me(),text:'Follow-up task completed'});
   save();render();toast('Follow-up completed');
@@ -13732,22 +13808,20 @@ function compactPage(route,id){
   if(!cloud.techId)return head('Profile needed','Ask an administrator to link your sign-in email to a Team member.');
   if(sales?!compactAllowed('pipeline'):!fieldAccess('projects')&&!fieldAccess('photos'))return denied;
   const rows=myWorkRows();
-  if(route==='reports'){
-    const won=rows.filter(l=>leadCat(l)==='won'), open=rows.filter(l=>!['won','lost'].includes(leadCat(l)));
-    return head('My reports','All active and closed deals assigned to me')+`<div class="grid g3">${kpi('Open deals',open.length,money(sumBy(open,l=>num(l.value)))+' pipeline')+kpi('Won',won.length,money(sumBy(won,l=>num(l.value)))+' won')+kpi('Lost',rows.length-open.length-won.length,'')}</div>`;
-  }
+  if(route==='reports')return repReport(rows);
   const detail=['deal','job','photos'].includes(route);
   const list=detail?rows.filter(r=>r.id===id):rows;
   if(detail&&!list.length)return denied;
   const key=JSON.stringify([cloud.company?.id,cloud.user?.id,cloud.techId,cloud.role]);
   if(key!==workFilter.key)workFilter={key,tab:'all',q:''};
-  const filters=sales?[['all','All'],['due','Due'],['open','Open'],['won','Won']]:[['all','All'],['today','Today'],['active','Active'],...(fieldAccess('photos')?[['photos','Photos']]:[])];
+  const filters=sales?[['all','All'],['late','Overdue'],['today','Today'],['missing','No date'],['open','Open'],['won','Won'],['lost','Lost']]:[['all','All'],['today','Today'],['active','Active'],...(fieldAccess('photos')?[['photos','Photos']]:[])];
   if(!filters.some(([k])=>k===workFilter.tab))workFilter.tab='all';
   const flags=list.map(workFlags);
-  if(sales)list.sort((a,b)=>Number(workFlags(b).due)-Number(workFlags(a).due)||Number(workFlags(b).open)-Number(workFlags(a).open)||String(a.next||'z').localeCompare(String(b.next||'z')));
+  if(sales)list.sort((a,b)=>Number(workFlags(b).due)-Number(workFlags(a).due)||Number(workFlags(b).open)-Number(workFlags(a).open)||String(repWhen(a)||'z').localeCompare(String(repWhen(b)||'z')));
   else list.sort((a,b)=>Number(workFlags(b).today)-Number(workFlags(a).today)||Number(workFlags(b).active)-Number(workFlags(a).active));
-  return '<section class="workHub">'+head(sales?'My leads':'My projects',new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}),detail?'<a class="btn" href="#/home">Back to list</a>':sales?'<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>':'')+
-    (!detail&&list.length?`<div class="workTools"><label>${ico('search')}<input class="inp" id="assignedSearch" type="search" value="${esc(workFilter.q)}" placeholder="${sales?'Name, phone or service':'Customer, project or service'}" aria-label="Search my assignments"></label>
+  return '<section class="workHub '+(sales?'repHub':'')+'">'+head(sales?(detail?'Deal details':'My leads'):'My projects',new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}),detail?'<a class="btn" href="#/home">Back to list</a>':sales?repPortalLink()+'<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>':'')+
+    (sales&&!detail?repStart(rows):'')+
+    (!detail&&list.length?`<div class="workTools"><label>${ico('search')}<input class="inp" id="assignedSearch" type="search" value="${esc(workFilter.q)}" placeholder="${sales?'Name, phone, city or service':'Customer, project or service'}" aria-label="Search my assignments"></label>
     <div class="workFilters">${filters.map(([k,label])=>`<button data-act="workFilter" data-filter="${k}" aria-pressed="${k===workFilter.tab}">${label} <b>${flags.filter(f=>f[k]).length}</b></button>`).join('')}</div></div>
     <div class="workLine workMeta"><span id="assignedCount" aria-live="polite"></span><span>${sales?'Due first':'Today first'}</span></div>
     <div class="empty" hidden id="workEmpty">No matches <button class="btn" data-act="workFilter" data-filter="all" data-reset="1">Reset filters</button></div>`:'')+
