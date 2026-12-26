@@ -1983,3 +1983,43 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .fcTools .btn{min-height:41px}
 .fcDetail :is(td,th){font-size:12px;padding:6px}
 }
+
+/* Assigned sales workspace */
+.repHub .page-head,.repHub .page-head>.row,.repQuick,.repMetrics{display:flex;flex-wrap:wrap;gap:10px}
+.repHub .repStart{margin-bottom:16px;border-top:3px solid var(--brand)}
+.repMetrics>*{flex:1 1 90px;display:grid;gap:5px;align-content:space-between;min-width:0;overflow-wrap:anywhere}
+.repMetrics span{font-size:12px;color:var(--muted);line-height:1.3}
+.repMetrics strong{font-size:18px;letter-spacing:-.025em}
+.repMetrics a,.repVisit{color:var(--brand-ink);text-decoration:none}
+.repVisit{display:block;background:var(--brand-soft);border-radius:10px;padding:14px;margin-top:12px;font-size:14px;font-weight:600}
+.repHub .workFilters{flex:1 1 620px;flex-wrap:wrap}
+.repHub .workFilters button{flex:1 0 auto;padding:7px;gap:5px}
+.repHub .compactCards{grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr))}
+.repHub .compactCards:has(.repExtra){grid-template-columns:minmax(0,1fr)}
+.repHub .workActions{display:grid;grid-template-columns:repeat(auto-fit,minmax(55px,1fr))}
+.repHub .workActions .btn{flex-direction:column;min-height:56px}
+.repQuick{margin-top:10px}
+.repQuick>*{flex:1 1 100px;min-height:44px}
+.repQuick a{background:var(--brand-soft);color:var(--brand-ink)}
+.repExtra{display:grid;gap:12px;margin-top:12px;grid-template-columns:minmax(0,1fr)}
+.repExtra details{border-top:1px solid var(--border)}
+.repExtra summary{cursor:pointer;padding:14px 0;font-weight:600}
+.repExtra .linkbtn{display:block;min-height:44px;overflow-wrap:anywhere;white-space:normal}
+.repHub .followItem{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:space-between;margin-bottom:12px}
+.repHub .followItem button{min-height:44px}
+.compactRole #mcBox{max-width:780px;margin:auto;overflow-wrap:anywhere}
+.compactRole #mcBox h3{margin:0;font-size:17px}
+.compactRole #mcBox .dealLine{padding:15px 0}
+@media(max-width:550px){
+.repHub .page-head>.row{display:grid;grid-template-columns:minmax(0,1fr)}
+.repHub .page-head .primary{grid-row:1}
+.repHub .repMetrics{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:7px}
+.repMetrics strong{font-size:15px}
+.repHub .workFilters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:100%}
+.repHub .workFilters button{flex-direction:column;gap:2px;padding:5px 1px;line-height:1.2}
+.repHub .workFilters button:last-child{grid-column:span 2}
+.repHub .workTools label{min-width:0}
+.repHub .workStage select{width:0}
+.compactRole #tabbar a{font-size:clamp(9px,2.55vw,11px)}
+.compactRole #tabbar a[href="#/mycomm"]{flex:1.45}
+}
