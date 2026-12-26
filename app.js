@@ -1501,7 +1501,10 @@ function blockersOf(j) {
   return [...open, ...deps];
 }
 // Finanzas del proyecto (montos antes de impuestos; los impuestos se muestran aparte)
-const projInvoices = j => db.invoices.filter(i => i.status !== 'void' && (i.jobId === j.id || (j.estimateId && i.estimateId === j.estimateId && !i.jobId)));
+const projInvoices = j => {
+  const unique=j.estimateId&&!db.jobs.some(p=>p.id!==j.id&&p.estimateId===j.estimateId);
+  return db.invoices.filter(i=>i.status!=='void'&&(i.jobId===j.id||(unique&&!i.jobId&&i.estimateId===j.estimateId)));
+};
 const billLines = j => (db.bills || []).flatMap(b => (b.lines || []).filter(l => l.projectId === j.id).map(l => ({ ...l, bill: b })));
 const poBilled = po => sumBy((db.bills || []).flatMap(b => b.lines || []).filter(l => l.poId === po.id), l => l.amount);
 // Tarifas por entrada de mano de obra y comisiones viven en "comp" (solo owner/admin/finance las leen).
@@ -1523,7 +1526,7 @@ function finOf(j) {
   const revenue = base + coPrice;
   const lines = billLines(j), labor = laborCostOf(j);
   const actual = sumBy(lines, l => l.amount) + sumBy(f.costs, c => c.amount) + labor;
-  const paidOut = sumBy(lines.filter(l => l.bill.paidAt), l => l.amount) + sumBy(f.costs.filter(c => c.paid), c => c.amount) + labor;
+  const paidOut = sumBy(lines.filter(l => l.bill.paidAt), l => l.amount) + sumBy(f.costs.filter(c => c.paid), c => c.amount);
   const pos = (db.pos || []).filter(p => p.projectId === j.id && p.status === 'approved');
   const committed = sumBy(pos, p => Math.max(0, num(p.amount) - poBilled(p)));
   const comms = commsOf(j).filter(c => c.status !== 'void'), commPaid = canRates() ? sumBy(comms.filter(c => c.status === 'paid'), c => c.amount) : num(f.commPaid), commOpen = canRates() ? sumBy(comms.filter(c => c.status === 'approved'), c => c.amount) : num(f.commOpen);
@@ -1531,7 +1534,7 @@ function finOf(j) {
   const projected = actual + commPaid + committed + commOpen + remaining;
   const gross = revenue - projected, pct = revenue ? gross / revenue : 0;
   const invs = projInvoices(j), sent = invs.filter(i => i.status !== 'draft');
-  const billed = sumBy(sent, i => subtotal(i.items)), tax = sumBy(sent, i => taxOf(i.items)), collected = sumBy(invs, i => invPaid(i)), ar = sumBy(sent, i => invBal(i));
+  const billed = sumBy(sent, i => subtotal(i.items)), tax = sumBy(sent, i => taxOf(i.items)), collected = sumBy(sent, i => invPaid(i)), ar = sumBy(sent, i => invBal(i));
   const byCat = {}; for (const c of COST_CATS) byCat[c] = 0;
   lines.forEach(l => byCat[l.category || 'Other'] = num(byCat[l.category || 'Other']) + num(l.amount));
   f.costs.forEach(c => byCat[c.category || 'Other'] = num(byCat[c.category || 'Other']) + num(c.amount));
@@ -1730,7 +1733,7 @@ function fundingPanel(projects) {
   <tbody>${rows.map(r=>`<tr><td><a href="#/job/${encodeURIComponent(r.j.id)}">${esc(r.j.number)}</a><div class="small muted">${esc(r.j.title)}</div></td>
   ${cell(r.cash,'To date',r.cash<0)}${cell(r.outstanding)}${cell(r.gap,'',r.gap>0)}${cell(r.over,'Projected',r.over>0)}
   ${cell(r.F.commOpen,money2(r.F.commPaid)+' paid')}${cell(r.waiting,money2(r.unfiled)+' to apply')}${cell(r.received,r.short?money2(r.short)+' short':'',r.short>0)}</tr>`).join('')}</tbody></table></div>
-  <div class="card-b small muted">Net cash uses invoice receipts less recorded payouts, including labor. Gaps cover unpaid costs and commitments per project before future receipts. Approved commissions are already included. Rebates are tracked separately from cash and profit to avoid duplicate receipts. HEAT Loan funds and customer incentives are excluded from rebate totals.</div></div>`;
+  <div class="card-b small muted">Net cash uses invoice receipts less recorded payouts, excluding timesheets. Funding needs include recorded labor without payment confirmation. Gaps cover unpaid costs and commitments per project before future receipts. Approved commissions are already included. Rebates are tracked separately from cash and profit to avoid duplicate receipts. HEAT Loan funds and customer incentives are excluded from rebate totals.</div></div>`;
 }
 function projFinancials(j) {
   const F = finOf(j), f = j.fin, row = (l, v, cls = '', hint = '') => `<tr><td>${l}${hint ? `<div class="small muted">${hint}</div>` : ''}</td><td class="right b ${cls}">${v}</td></tr>`;
@@ -1738,7 +1741,7 @@ function projFinancials(j) {
   return `${dealForecast(j)}${fundingPanel([{j,F}])}<div class="grid g-2-1"><div>
     <div class="card"><div class="card-h"><h3>Profitability</h3>${f.budget ? `<span class="small muted">Original budget locked ${fDate(f.budget.lockedAt)}</span>` : `<button class="btn sm primary" data-act="lockBudget" data-id="${j.id}">🔒 Lock original budget</button>`}</div><div class="table-wrap"><table>
       ${row('Original contract', money2(F.base))}${row('+ Approved change orders', money2(F.coPrice))}${row('Approved contract value (expected revenue)', money2(F.revenue), '', `Taxes collected for remittance shown separately: ${money2(F.tax)}`)}
-      ${row('Actual cost', money2(F.actual), '', `Paid so far ${money2(F.paidOut)}`)}${row('+ Pending commitments', money2(F.committed), '', 'Approved POs / subcontracts not yet billed')}
+      ${row('Actual cost', money2(F.actual), '', `Recorded payments excluding timesheets ${money2(F.paidOut)}`)}${row('+ Pending commitments', money2(F.committed), '', 'Approved POs / subcontracts not yet billed')}
       <tr><td>+ Remaining cost estimate <div class="small muted">${F.remainingAuto ? 'Auto: revised budget cost − actual − committed. Type a number to override.' : 'Work left with no commitment yet'}</div></td><td class="right"><input class="inp" type="number" step="any" style="width:130px;text-align:right" data-act-input="finRemaining" data-id="${j.id}" value="${Math.round(F.remaining * 100) / 100}"></td></tr>
       ${row('Projected final cost', money2(F.projected))}${row('Projected gross profit', `${money2(F.gross)} · ${pct2(F.pct)}`, F.gross < 0 ? 'down' : 'up')}
       ${row('Revised budget cost', money2(F.revisedCost), '', 'Original budget + approved change-order costs')}
@@ -1886,24 +1889,78 @@ function receivableSummary(rows, projects) {
   }
   return { total: (inside + outside) / 100, inside: inside / 100, outside: outside / 100 };
 }
+function fcEntry({j,F,fs}){
+  const paid=dealPayments(j),lines=billLines(j),overhead=overheadOf(j,F);
+  const due=[...lines.filter(l=>!l.bill.paidAt),...j.fin.costs.filter(x=>!x.paid)];
+  const costs=cat=>sumBy(due.filter(x=>x.category===cat),x=>num(x.amount));
+  const payable=sumBy(due,x=>num(x.amount))+F.commOpen;
+  const review=cwoOf(j).filter(w=>w.status==='paid'&&(!w.poId||Math.abs(sumBy(lines.filter(x=>x.poId===w.poId&&x.bill.paidAt),x=>x.amount)-num(w.paidAmount))>.005));
+  const overdue=F.invs.some(i=>invStatus(i)==='overdue');
+  const cash=F.collected-paid.total;
+  return {j,F,fs,paid,due,costs,payable,review,overdue,cash,overhead,loss:overhead.after<-.005,openCost:payable>.005,unbilled:F.unbilled>.005,check:review.length>0,negative:cash<-.005};
+}
+function fcLine(x){
+  const {j,F,fs,paid,costs,payable,review,cash,overhead}=x;
+  const metric=(label,n,alert=false)=>`<div><span>${label}</span><b class="${alert?'down':''}">${money2(n)}</b></div>`;
+  const row=(name,a,b)=>`<tr><td>${name}</td><td class="right">${money2(a)}</td><td class="right">${money2(b)}</td></tr>`;
+  const other=payable-F.commOpen-costs('Materials')-costs('Subcontract')-costs('Permits')-costs('Inspections');
+  return `<details class="fcRow card" data-fc-name="${esc([cust(j.customerId).name,j.title,j.number].join(' ').toLowerCase())}"><summary>
+    <div><strong>${esc(cust(j.customerId).name||j.title)}</strong><span>${esc(j.number)} · ${esc(projectServices[serviceBucket(j)]||j.division)} · ${esc(j.title)}</span>
+    <span class="pill ${fs[1]}">${esc(fs[0])}</span>${x.check?'<span class="pill warn">Check payment</span>':''}</div>
+    ${metric('Collected',F.collected)}${metric('Paid out',paid.total)}${metric('To pay',payable)}${metric('Invoice balance',F.ar,x.overdue)}${metric('Forecast after overhead',overhead.after,x.loss)}
+    <i aria-hidden="true">⌄</i></summary>
+    <div class="card-b fcDetail"><div><h3>Recorded payments</h3>
+    <div class="table-wrap"><table><thead><tr><th>Category</th><th class="right">Paid</th><th class="right">To pay</th></tr></thead><tbody>
+    ${row('Contractors',paid.contractor,costs('Subcontract'))}${row('Materials',paid.material,costs('Materials'))}${row('Commissions',paid.commission,F.commOpen)}
+    ${row('Permits & inspections',paid.permits+paid.inspections,costs('Permits')+costs('Inspections'))}${row('Other incl. equipment',paid.other,other)}
+    ${row('<b>Total</b>',paid.total,payable)}</tbody></table></div>
+    ${review.map(w=>`<p class="pill warn">${esc(w.number)} · ${money2(w.paidAmount)} marked paid. Verify against bills before adding costs.</p>`).join('')}
+    <div class="fcNumbers">${metric('Net recorded cash',cash,cash<0)}${metric('Unbilled contract',F.unbilled)}</div></div>
+    <div><h3>Profit forecast</h3><div class="fcNumbers">
+    ${metric('Contract + changes',F.revenue)}${metric('Costs incurred incl. labor',F.actual)}
+    ${metric('Committed incl. commissions',F.committed)}${metric('Remaining estimate',F.remaining)}
+    ${metric('Projected gross profit',F.gross,F.gross<0)}${metric('Allocated overhead',overhead.amount)}
+    ${metric('After overhead',overhead.after,x.loss)}<div><span>Forecast margin</span><b>${F.revenue>0?pct2(overhead.after/F.revenue):'—'}</b></div></div>
+    <div class="row mt" style="flex-wrap:wrap"><button class="btn primary sm" data-act="tdFin" data-id="${esc(j.id)}">Project financials →</button><button class="btn sm" data-act="addCost" data-id="${esc(j.id)}">＋ Paid cost</button></div></div></div></details>`;
+}
+function fcDesk(projects){
+  const service=state.filters.fcService||'all',key=state.filters.fcKey||'';
+  const rows=projects.filter(({j})=>service==='all'||serviceBucket(j)===service).map(fcEntry);
+  const sum=f=>sumBy(rows,r=>Math.round(f(r)*100))/100;
+  const shown=rows.filter(x=>!key||x[key]).sort((a,b)=>Number(b.check)-Number(a.check)||Number(b.overdue)-Number(a.overdue)||a.overhead.after-b.overhead.after);
+  const stat=(name,value)=>`<div><span>${name}</span><b class="${value<0?'down':''}">${money2(value)}</b></div>`;
+  return `<section class="fcDesk"><div class="fcTools"><select class="inp" aria-label="Project service" data-act-input="fcService">${Object.entries({all:'All services',...projectServices}).map(([k,label])=>`<option value="${k}" ${service===k?'selected':''}>${label}</option>`).join('')}</select>
+    <span class="small muted">${rows.length} projects · All dates · Excludes cancelled projects</span></div>
+    <div class="card fcTotals">${stat('Collected',sum(x=>x.F.collected))}${stat('Paid out',sum(x=>x.paid.total))}${stat('To pay',sum(x=>x.payable))}${stat('Invoice balance',sum(x=>x.F.ar))}${stat('Forecast after overhead',sum(x=>x.overhead.after))}</div>
+    <p class="small muted">Totals cover this service. Cash uses invoice payments less costs marked paid, including stock and warranty allocations. It is not a bank balance. Timesheets count as costs, not confirmed payouts. To pay includes unpaid bills, direct costs and approved commissions. Open purchase orders are commitments only.</p>
+    <div class="fcTools">${[['','All'],['overdue','Overdue invoices'],['openCost','To pay'],['negative','Negative cash'],['loss','Forecast loss'],['unbilled','Unbilled'],['check','Check payments']].map(([k,l])=>`<button class="btn sm ${key===k?'primary':''}" data-act="fcFilter" data-k="${k}" aria-pressed="${key===k}">${l} · ${k?rows.filter(x=>x[k]).length:rows.length}</button>`).join('')}</div>
+    <div class="fcTools"><input class="inp" id="fcSearch" type="search" placeholder="Search customer, project or job number" aria-label="Search projects"><span class="small muted" id="fcFound" aria-live="polite">${shown.length} projects</span></div>
+    ${shown.map(fcLine).join('')||'<div class="card empty">No matching projects. <button class="btn" data-act="fcFilter" data-k="">All projects</button></div>'}</section>`;
+}
 ROUTES.finance = () => {
+  if(!canMoney())return '<div class="empty">Finance access required.</div>';
+  const full=canRates(),view=full?(state.tabs.finance||'ledger'):'reports';
   const projects = db.jobs.filter(divOK).filter(j => j.status !== 'cancelled').map(j => ({ j, F: finOf(j), fs: finStatus(j) }));
   const ar = receivableSummary(db.invoices.filter(divOK), projects);
   const tot = k => sumBy(projects, x => x.F[k]);
   const losses = projects.filter(x => x.F.gross < 0), doneUnbilled = projects.filter(x => (x.j.status === 'completed' || (x.j.ops && x.j.ops.closed)) && x.F.unbilled > 0.009);
   const pays = allPayments(), wk = d => { const s = weekStart(d); return ymd(s); };
   const weeks = {}; for (let i = -4; i <= 4; i++) weeks[ymd(addDays(weekStart(new Date()), i * 7))] = { in: 0, out: 0 };
-  pays.forEach(p => { const k = wk(p.date); if (weeks[k]) weeks[k].in += num(p.amount); });
+  pays.filter(p=>!["draft","void"].includes(p.inv.status)).forEach(p => { const k = wk(p.date); if (weeks[k]) weeks[k].in += num(p.amount); });
   (db.bills || []).filter(b => b.paidAt).forEach(b => { const k = wk(b.paidAt); if (weeks[k]) weeks[k].out += sumBy(b.lines, l => l.amount); });
   db.invoices.filter(i => i.due && !i.disputed && !['void', 'draft'].includes(i.status) && invBal(i) > 0).forEach(i => { const k = wk(parseLocal(i.due)); if (weeks[k] && parseLocal(i.due) >= sod(new Date())) weeks[k].expected = num(weeks[k].expected) + invBal(i); });
-  return head('Finance', 'Project profitability, receivables and cash. Open projects are provisional.') + `
-  ${executiveFinance(projects)}
+  const top=head('Financial Center','Projects and collections · '+esc(state.div==='all'?'All divisions':DIV[state.div]?.name||state.div),'<button class="btn" data-act="sharedCost">Split a shared cost</button>')+
+    (full?'<div class="tabs dealNav">'+[['ledger','Project payments'],['reports','Reports & receivables'],['cash','Cash & funding']].map(([k,label])=>`<button class="${view===k?'on':''}" data-act="tab" data-t="finance" data-v="${k}">${label}</button>`).join('')+'</div>':'');
+  if(view==='ledger')return top+fcDesk(projects)+`<div class="card card-b mt">${kpi('Balance due (A/R)',money2(ar.total),'All services in this division · '+money2(ar.outside)+' outside listed projects, including unmatched invoices · <a href="#/invoices">Invoices →</a>')}</div>`;
+  if(view==='cash')return top+executiveFinance(projects)+fundingPanel(projects);
+  return top + `
+
   <div class="grid g4 mb">${kpi('Contract value (open + closed)', kmoney(tot('revenue')))}${kpi('Projected gross profit', kmoney(tot('gross')), pct(tot('gross') / Math.max(1, tot('revenue'))))}${kpi('Balance due (A/R)', money2(ar.total), `Listed projects: ${money2(ar.inside)} · Outside this list: ${money2(ar.outside)} · <a href="#/invoices">Invoices</a>`)}${kpi('Pending commitments', kmoney(tot('committed')))}</div>
   <div class="grid g2 mb">
     <div class="card"><div class="card-h"><h3>Needs attention</h3></div><div class="card-b">${[...losses.map(x => `<div class="list-item click" data-go="#/job/${x.j.id}" style="cursor:pointer"><span class="pill bad">Loss</span><div style="flex:1">${x.j.number} · ${esc(x.j.title)}</div><b class="down">${money(x.F.gross)}</b></div>`), ...doneUnbilled.map(x => `<div class="list-item click" data-go="#/job/${x.j.id}" style="cursor:pointer"><span class="pill warn">Done, not invoiced</span><div style="flex:1">${x.j.number} · ${esc(x.j.title)}</div><b>${money(x.F.unbilled)}</b></div>`)].join('') || '<div class="muted small">Nothing urgent ✓</div>'}</div></div>
-    <div class="card"><div class="card-h"><h3>Cash by week</h3></div><div class="table-wrap"><table><thead><tr><th>Week of</th><th class="right">Collected</th><th class="right">Paid out</th><th class="right">Net</th><th class="right">Expected in</th></tr></thead><tbody>${Object.entries(weeks).map(([k, v]) => `<tr${k === ymd(weekStart(new Date())) ? ' style="font-weight:700"' : ''}><td>${fDate(parseLocal(k))}</td><td class="right">${money(v.in)}</td><td class="right">${money(v.out)}</td><td class="right ${v.in - v.out < 0 ? 'down' : ''}">${money(v.in - v.out)}</td><td class="right muted">${v.expected ? money(v.expected) : ''}</td></tr>`).join('')}</tbody></table></div></div>
+    <div class="card"><div class="card-h"><h3>Company receipts &amp; vendor bills</h3></div><div class="table-wrap"><table><thead><tr><th>Week of</th><th class="right">Collected</th><th class="right">Bills paid</th><th class="right">Receipts less bills</th><th class="right">Expected in</th></tr></thead><tbody>${Object.entries(weeks).map(([k, v]) => `<tr${k === ymd(weekStart(new Date())) ? ' style="font-weight:700"' : ''}><td>${fDate(parseLocal(k))}</td><td class="right">${money(v.in)}</td><td class="right">${money(v.out)}</td><td class="right ${v.in - v.out < 0 ? 'down' : ''}">${money(v.in - v.out)}</td><td class="right muted">${v.expected ? money(v.expected) : ''}</td></tr>`).join('')}</tbody></table></div></div>
   </div>
-  ${fundingPanel(projects)}
+
   <div class="card"><div class="card-h"><h3>Projects</h3></div><div class="table-wrap"><table><thead><tr><th>Project</th><th>Ops</th><th>Finance</th><th class="right">Contract</th><th class="right">Projected cost</th><th class="right">Gross</th><th class="right">Invoiced</th><th class="right">Collected</th><th class="right">Balance</th></tr></thead><tbody>
   ${projects.map(({ j, F, fs }) => `<tr class="click" data-go="#/job/${j.id}"><td><div class="b">${j.number} · ${esc(j.title)}</div><div class="small muted">${esc(cust(j.customerId).name)} · ${DIV[j.division] ? DIV[j.division].name : ''}</div></td><td class="small">${esc(stageLabel(j))}</td><td><span class="pill ${fs[1]}">${esc(fs[0])}</span></td><td class="right">${money(F.revenue)}</td><td class="right">${money(F.projected)}</td><td class="right b ${F.gross < 0 ? 'down' : 'up'}">${money(F.gross)}<div class="small">${pct2(F.pct)}</div></td><td class="right">${money(F.billed)}</td><td class="right">${money(F.collected)}</td><td class="right b">${money(F.ar)}</td></tr>`).join('')}
   </tbody></table></div></div>`;
@@ -5256,6 +5313,15 @@ function pipePulse(all,f,leads,P){
   ${PV_KEYS.some(k=>f[k])?'<button class="hs-link" data-act="pvClear">Clear filters</button>':''}
   ${f.view==='table'?'':`<select class="inp sm" data-act-input="jumpColumn" aria-label="Jump to stage"><option value="">Jump to stage</option>${P.stages.map(([key,label])=>`<option value="${esc(key)}">${esc(label)} (${leads.filter(l=>l.stage===key).length})</option>`).join('')}</select>`}</div>`;
 }
+ROUTES['finance:after']=()=>{
+ const search=$('#fcSearch');if(!search)return;
+ search.oninput=()=>{let n=0;const q=search.value.trim().toLowerCase();
+   $('[data-fc-name]').forEach(r=>{r.hidden=!r.dataset.fcName.includes(q);if(!r.hidden)n++});
+   $('#fcFound').textContent=n+' projects';
+ };
+};
+ACT.fcFilter=el=>{state.filters.fcKey=el.dataset.k;render();};
+INPUT.fcService=el=>{state.filters.fcService=el.value;state.filters.fcKey='';render();};
 ACT.openProjectDesk=el=>{state.tabs.proj='overview';location.hash='#/job/'+el.dataset.id;};
 ACT.pjMode=el=>{state.filters.projectMode=el.dataset.k;render();};
 ACT.pjFocus=el=>{state.filters.pjFocus=state.filters.pjFocus===el.dataset.k?'':el.dataset.k;render();};
@@ -11087,7 +11153,7 @@ ACT.sharedCost = () => {
         close(); save(); render(); toast(`Split across ${c.parts.length} projects`); };
     } });
 };
-{ const _rf = ROUTES.finance; ROUTES.finance = () => { const h = _rf(); return canMoney() ? h.replace('<div class="grid g4 mb">', `<div class="row mb"><button class="btn" data-act="sharedCost">⇆ Split a shared cost</button></div><div class="grid g4 mb">`) : h; }; }
+
 
 Object.assign(ACT, {
   soAdd: el => { const j = projInit(byId('jobs', el.dataset.id)); const def = (SO_CODES.find(c => c[2] === j.division) || SO_CODES[0])[0];
