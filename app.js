@@ -1297,8 +1297,12 @@ function stampPhoto(file, lines, max = 1600) {
 }
 const blobToDataUrl = b => new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
 async function savePhoto(j, req, file, pack) {
+  const assigned=compactRole(),actor=cloud.techId;
+  const valid=()=>!assigned||(actor===cloud.techId&&crewJob(j.id,'photos')===j&&crewActive(j));
+  if(!valid())throw Error('Assignment changed');
   const c = cust(j.customerId), when = new Date();
   const blob = await stampPhoto(file, [`${j.number} · ${PHOTO_PACKS[pack || j.division] || ''} · ${req.label}`, `${[c.address, c.city].filter(Boolean).join(', ')} · ${when.toLocaleString('en-US')}`], cloud.on ? 1600 : 1000);
+  if(!valid())throw Error('Assignment changed');
   pack = pack || (PHOTO_PACKS[j.division] ? j.division : 'solar');
   const shot = { id: uid(), pack, reqId: req.id, label: req.label, takenAt: iso(when), by: cloud.user ? cloud.user.email : 'local' };
   if (cloud.on) {
@@ -1309,6 +1313,7 @@ async function savePhoto(j, req, file, pack) {
     else { try { const { error } = await cloud.sb.storage.from('opsboss-photos').upload(path, blob, { contentType: 'image/jpeg', upsert: false }); err = error; } catch (e) { err = e; } }
     if (err) { shot.pending = true; await uqPut({ id: shot.id, jobId: j.id, path, blob, label: req.label, error: navigator.onLine === false ? '' : (err.message || String(err)), ts: iso(when) }); uqRefresh(); toast('📶 Saved on this phone — it will upload when the connection is back'); }
   } else shot.data = await blobToDataUrl(blob);
+  if(!valid())throw Error('Assignment changed');
   (j.reqPhotos = j.reqPhotos || []).push(shot);
   log(`📷 ${req.label} — ${j.number}`);
   save();
@@ -2107,7 +2112,7 @@ function jobModal(j, preset = {}) {
       { k: 'duration', label: 'Duration (hours)', type: 'number', step: '0.5', value: j.duration ?? 2 },
       { k: 'tech1', label: 'Lead technician', type: 'select', options: techOptions(), value: (j.techIds || [])[0] || '' },
       { k: 'tech2', label: 'Additional technician', type: 'select', options: techOptions(), value: (j.techIds || [])[1] || '' },
-      { k: 'notes', label: 'Instructions / notes', type: 'textarea', full: true, value: j.notes },
+      { k: 'notes', label: 'Private office notes', type: 'textarea', full: true, value: j.notes },
     ],
     mount(bg) {
       const box = $('#jtBox', bg), title = $('[name=title]', bg), dur = $('[name=duration]', bg), div = $('[name=division]', bg);
@@ -2183,11 +2188,11 @@ function projectSnapshot(j){
   const s=stageStatus(j,j.ops.stage),block=active&&blockersOf(j)[0],crew=(j.techIds||[]).map(techName).filter(Boolean);
   const pct=closed?100:flow.length?Math.round(i/flow.length*100):null;
   const next=!active?JOB_ST[j.status]?.[0]||'Closed':block?block.reason:!j.start?'Schedule installation':!crew.length?'Assign crew':s.left[0]?.t||'Review stage';
-  return {j,active,crew,pct,s,next,blocked:!!block,late:s.late,unplanned:active&&!j.start,noCrew:active&&!crew.length,today:active&&j.start&&ymd(new Date(j.start))===ymd(new Date())};
+  return {review:active&&j.crewReview?.state==="sent",j,active,crew,pct,s,next,blocked:!!block,late:s.late,unplanned:active&&!j.start,noCrew:active&&!crew.length,today:active&&j.start&&ymd(new Date(j.start))===ymd(new Date())};
 }
 function projectTile(r){
   const {j,s,pct,next,crew,active}=r,c=cust(j.customerId),service=serviceBucket(j);
-  const tag=r.blocked?'<span class="pill bad">Blocked</span>':r.late?'<span class="pill bad">Overdue</span>':pill(JOB_ST,j.status);
+  const tag=r.review?'<span class="pill warn">Crew review</span>':r.blocked?'<span class="pill bad">Blocked</span>':r.late?'<span class="pill bad">Overdue</span>':pill(JOB_ST,j.status);
   return `<a class="card projectTile" href="#/job/${esc(j.id)}" data-act="openProjectDesk" data-id="${esc(j.id)}">
     <div class="pjLine"><span class="pjSvc" data-service="${esc(service)}">${esc(projectServices[service]||service)} · ${esc(j.number)}</span>${tag}</div>
     <div><h3>${esc(c.name||j.title)}</h3><div class="small muted">${esc([j.title,c.city].filter(Boolean).join(' · '))}</div></div>
@@ -2208,7 +2213,7 @@ ROUTES.jobs = () => {
   const focus=(k,label)=>`<button class="pipeStat ${['blocked','late'].includes(k)?'risk':''}" data-act="pjFocus" data-k="${k}" aria-pressed="${key===k}"><span>${label}</span><b>${k?rows.filter(r=>r[k]).length:rows.length}</b></button>`;
   const controls=`<section class="projectDesk">${serviceTabs(db.jobs)}
     <div class="pjLine mb"><select class="inp sm" aria-label="Project status" data-act-input="pjStatus">${[['open','Open'],['all','All statuses'],...Object.entries(JOB_ST).map(([k,v])=>[k,v[0]])].map(([k,v])=>`<option value="${k}" ${f===k?'selected':''}>${v} (${all.filter(j=>k==='all'||(k==='open'?!['completed','cancelled'].includes(j.status):j.status===k)).length})</option>`).join('')}</select>
-    <div class="row">${['cards','list'].map(k=>`<button class="btn sm ${(table?'list':'cards')===k?'primary':''}" data-act="pjMode" data-k="${k}">${k==='cards'?'Cards':'Table'}</button>`).join('')}</div></div>
+    <div class="row" style="flex-wrap:wrap"><button class="btn sm ${key==='review'?'primary':''}" data-act="pjFocus" data-k="review">Crew review · ${rows.filter(r=>r.review).length}</button>${['cards','list'].map(k=>`<button class="btn sm ${(table?'list':'cards')===k?'primary':''}" data-act="pjMode" data-k="${k}">${k==='cards'?'Cards':'Table'}</button>`).join('')}</div></div>
     <div class="pipeStats">${focus('','Projects')}${focus('blocked','Blocked')}${focus('late','Overdue stage')}${focus('today','Scheduled today')}${focus('unplanned','Unscheduled')}${focus('noCrew','No crew')}</div>
     <div class="pjLine small muted mb"><span aria-live="polite">${visible.length} of ${rows.length} projects · ${table?'Checklist':'Stage'} progress</span><button class="btn sm ghost" data-act="pjReset">Reset filters</button></div>`;
   return head('Projects', `${all.filter(j => !['completed', 'cancelled'].includes(j.status)).length} open projects`, `<button class="btn" data-act="exportCsv" data-what="jobs">⇩ CSV</button><button class="btn primary" data-act="newJob">＋ Project</button>`) +controls+(!list.length?'<div class="card empty">No projects match these filters.</div>':!table?'<div class="pjCards">'+visible.map(projectTile).join('')+'</div>':`<div class="card">
@@ -3008,10 +3013,11 @@ const INPUT = {
   setting: el => { db.settings[el.dataset.k] = el.type === 'number' ? num(el.value) : el.value; save(); if(el.dataset.k==='brandColor') portalChrome(); },
   calc: el => { const [g, k] = el.dataset.k.split('.'); state.tools[g][k] = num(el.value); const pos = el.dataset.k; render(); const n = $(`[data-k="${pos}"]`); if (n) { n.focus(); } },
   reqPhoto: async el => {
+    if(compactRole()&&!crewJob(el.dataset.job,"photos"))return;
     const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = el.dataset.req==="extra-shot"?{id:"extra-shot",label:"Project photo"}:photoReqs(pack, j).find(r => r.id === el.dataset.req), files = [...el.files];
-    if(compactRole()&&(!compactAllowed("photos")||!myWorkRows().includes(j)))return;
+    if(compactRole()&&(!crewActive(j)||!photoPacksFor(j).includes(pack)))return;
     if (!req || !files.length) return;
-    const lbl = el.closest('label'); if (lbl) lbl.firstChild.textContent = '⏳ Uploading… ';
+    const lbl = el.closest('label');if(compactRole()){el.disabled=true;if(lbl)lbl.setAttribute('aria-busy','true')} if (lbl) lbl.firstChild.textContent = '⏳ Uploading… ';
     let n = 0; for (const f of files) { try { await savePhoto(j, req, f, pack); n++; } catch (e) { toast('Photo not saved: ' + (e.message || e)); } }
     if (n) toast(`📷 ${n} photo${n > 1 ? 's' : ''} saved to ${j.number} · ${PHOTO_PACKS[pack]}`);
     render();
@@ -4094,6 +4100,7 @@ async function uqFlush(manual) {
   if (!cloud.on || UQ.busy) return; UQ.busy = true; let ok = 0;
   try {
     for (const it of (await uqAll()) || []) {
+      if(compactRole()&&!crewJob(it.jobId,'photos')?.reqPhotos?.some(s=>s.id===it.id&&s.path===it.path))continue;
       try {
         const { error } = await cloud.sb.storage.from('opsboss-photos').upload(it.path, it.blob, { contentType: 'image/jpeg', upsert: true });
         if (error) throw error;
@@ -5823,7 +5830,7 @@ const photoPacksFor = j => Object.keys(PHOTO_PACKS).filter(k =>
   (j.reqPhotos || []).some(s => shotPack(j, s) === k));
 const photoPackOf = j => { const p = (state.tabs.ppack || {})[j.id]; return p && photoPacksFor(j).includes(p) ? p : (PHOTO_PACKS[j.division] ? j.division : 'survey'); };
 function photoPackTabs(j, cur) {
-  return `<div class="tabs mb">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<button data-act="photoPack" data-id="${j.id}" data-v="${k}" class="${k === cur ? 'on' : ''}">${k === 'survey' ? '🏠' : k === 'hvac' ? '❄' : k === 'roofing' ? '🏚' : '☀'} ${serviceVisit(j) && k === j.division ? 'Service photos' : PHOTO_PACKS[k]} <span class="muted">${st.shots.length ? `${st.done}/${st.total}` : '—'}</span></button>`; }).join('')}</div>`;
+  return `<div class="tabs mb">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<button data-act="photoPack" data-id="${j.id}" data-v="${k}" class="${k === cur ? 'on' : ''}">${k === 'survey' ? '🏠' : k === 'hvac' ? '❄' : k === 'roofing' ? '🏚' : k==='electrical'?'⚡':'☀'} ${serviceVisit(j) && k === j.division ? 'Service photos' : PHOTO_PACKS[k]} <span class="muted">${st.shots.length ? `${st.done}/${st.total}` : '—'}</span></button>`; }).join('')}</div>`;
 }
 function photoPackSummary(j) {
   return `<div class="row mt" style="flex-wrap:wrap;gap:6px">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<a class="pill ${st.shots.length ? (st.missing.length ? 'warn' : 'ok') : ''}" href="#/photos/${j.id}" data-act="photoPack" data-id="${j.id}" data-v="${k}" data-go="1">${serviceVisit(j) && k === j.division ? 'Service photos' : PHOTO_PACKS[k]} · ${st.shots.length} photo${st.shots.length === 1 ? '' : 's'}${st.shots.length && st.missing.length ? ` · ${st.missing.length} missing` : ''}</a>`; }).join('')}</div>`;
@@ -9294,6 +9301,7 @@ function jobDetailBody(j) {
       <div class="card mt"><div class="card-h"><h3>Schedule</h3><button class="btn sm" data-act="editJob" data-id="${j.id}">${j.start ? 'Reschedule' : 'Schedule'}</button></div><div class="card-b">
         ${j.start ? `<div class="jd-line">${ico('calendar')}<span class="b">${fDay(j.start)}</span></div><div class="jd-line">${ico('clock')}<span>${fT(j.start)} – ${fT(jobEnd(j))} <span class="muted">(${num(j.duration)} h)</span></span></div>` : '<div class="small muted">Not scheduled yet.</div>'}
         <div class="jd-line">${ico('team')}<span>${crew.length ? crew.map(t => esc(t.name)).join(', ') : '<span class="muted">No crew assigned</span>'}</span></div></div></div>
+      ${crewOffice(j)}
       <div class="card mt"><div class="card-h"><h3>Private notes</h3><span class="small muted">Only your team sees these</span></div><div class="card-b"><textarea class="inp" style="min-height:110px" data-act-input="jobNotes" data-id="${j.id}" placeholder="Gate codes, pets, parking…" aria-label="Private notes">${esc(j.notes || '')}</textarea></div></div>
     </div>
     <div class="jd-right">
@@ -12257,7 +12265,7 @@ function mobileAgenda(today = ymd(new Date())) {
   const onDay = start => start && Number.isFinite(Date.parse(start)) && ymd(new Date(start)) === today;
   const route = own && navOK('wo') ? 'wo' : navOK('job') ? 'job' : '';
   for (const j of db.jobs) {
-    if (!onDay(j.start) || j.status === 'cancelled' || !divOK(j) || (own && !j.techIds?.includes(rep))) continue;
+    if (compactRole()&&j.archived||!onDay(j.start) || j.status === 'cancelled' || !divOK(j) || (own && !j.techIds?.includes(rep))) continue;
     rows.push({start:j.start, label:j.title || j.number || 'Work order', href:route ? '#/'+route+'/'+encodeURIComponent(j.id) : '#/schedule'});
   }
   const leads = new Map(db.leads.map(l => [l.id,l]));
@@ -13657,9 +13665,9 @@ function workFlags(r){
     const status=leadCat(r), open=!['won','lost'].includes(status);
     const next=repWhen(r);return {all:true,open,due:!!(open&&next&&next<=today),late:!!(open&&next&&next<today),today:open&&next===today,missing:open&&!next,won:status==='won',lost:status==='lost'};
   }
-  const active=!['completed','cancelled','canceled'].includes(r.status);
-  return {all:true,today:!!(active&&r.start&&ymd(new Date(r.start))===today),active,
-    photos:!!(active&&fieldAccess('photos')&&photoPacksFor(r).some(k=>photoStatus(r,k).missing.length))};
+  const active=crewActive(r);
+  return {all:true,review:active&&r.crewReview?.state==="sent",finished:r.status==="completed"||!!r.ops?.closed,today:!!(active&&r.start&&ymd(new Date(r.start))===today),active,
+    photos:!!(active&&compactAllowed('photos')&&((p)=>p.missing||p.pending)(crewPhotos(r)))};
 }
 function filterWork(){
   const q=workFilter.q.trim().toLowerCase(), digits=q.replace(/\D/g,'');
@@ -13667,7 +13675,7 @@ function filterWork(){
   let n=0;
   $$('.compactCards article[data-work]').forEach(card=>{
     const r=rows.get(card.dataset.work),c=r&&cust(r.customerId);
-    const match=r&&workFlags(r)[workFilter.tab]&&([c?.name,r.title,r.division,...(isSales()?[c?.phone,c?.email,c?.city,c?.address,c?.zip,leadStageName(r)]:[r.number,...(fieldAccess('projects')?[c?.address,c?.city,c?.zip]:[])])].join(' ').toLowerCase().includes(q)||
+    const match=r&&workFlags(r)[workFilter.tab]&&([c?.name,r.title,r.division,...(isSales()?[c?.phone,c?.email,c?.city,c?.address,c?.zip,leadStageName(r)]:[r.number,...(compactAllowed('job')?[c?.address,c?.city,c?.zip]:[])])].join(' ').toLowerCase().includes(q)||
       (isSales()&&digits.length>=3&&String(c?.phone||'').replace(/\D/g,'').includes(digits)));
     card.hidden=!match;if(match)n++;
   });
@@ -13718,7 +13726,7 @@ function workCalendar(){
   return head('My calendar','Next 14 days','<a href="#/integrations" class="btn">Calendar settings</a>')+calendarLink()+
     (days.map(day=>{
       const items=mobileAgenda(day);
-      return items.length?`<div class="card mb"><div class="card-h"><b>${esc(fDate(parseLocal(day)))}</b></div>${items.map(a=>`<div class="list-item">${esc(new Date(a.start).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))} · ${isSales()&&a.href.startsWith("#/deal/")?`<a href="${esc(a.href)}">${esc(a.label)} ↗</a>`:esc(a.label)}</div>`).join('')}</div>`:'';
+      return items.length?`<div class="card mb"><div class="card-h"><b>${esc(fDate(parseLocal(day)))}</b></div>${items.map(a=>`<div class="list-item">${esc(new Date(a.start).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))} · ${(isSales()&&a.href.startsWith("#/deal/")||!isSales()&&a.href.startsWith("#/job/"))?`<a href="${esc(a.href)}">${esc(a.label)} ↗</a>`:esc(a.label)}</div>`).join('')}</div>`:'';
     }).join('')||'<div class="empty">Nothing scheduled in the next 14 days</div>');
 }
 function compactTabs(){
@@ -13736,24 +13744,127 @@ function compactAllowed(r){
   (['job','jobs'].includes(r)&&fieldAccess('projects'))||(r==='photos'&&fieldAccess('photos'));
 }
 function compactNav(){
-  const links=compactTabs().map(([r,label,ic])=>`<a href="#/${r}" class="${(navParse(location.hash).r===r||(r==='leads'&&['home','pipeline','deal','mywork'].includes(navParse(location.hash).r)))?'active on':''}">${ico(ic)}<span>${label}</span></a>`).join('');
+  const links=compactTabs().map(([r,label,ic])=>`<a href="#/${r}" class="${(navParse(location.hash).r===r||(r==="home"&&["job","photos","jobs"].includes(navParse(location.hash).r))||(r==='leads'&&['home','pipeline','deal','mywork'].includes(navParse(location.hash).r)))?'active on':''}">${ico(ic)}<span>${label}</span></a>`).join('');
   $('#nav').innerHTML=links;$('#tabbar').innerHTML=links;
 }
+function crewActive(j){return !j.ops?.closed&&!['completed','cancelled','canceled'].includes(j.status)}
+function crewJob(id,perm='job'){
+  if(!compactRole()||cloud.role!=='sub'||!compactAllowed(perm))return;
+  return myWorkRows().find(j=>j.id===id);
+}
+function crewPacks(j){
+  const survey=j.jobTypes?.includes('Site survey');
+  if(survey&&j.jobTypes.length===1)return ['survey'];
+  return photoPacksFor(j).filter(k=>k!=='survey'||survey||!PHOTO_PACKS[j.division]);
+}
+function crewPhotos(j){
+  const packs=crewPacks(j),stats=packs.map(k=>photoStatus(j,k));
+  const pending=(j.reqPhotos||[]).filter(s=>s.pending).length;
+  const total=sumBy(stats,s=>s.required),missing=sumBy(stats,s=>s.missing.length);
+  return {packs,pending,total,missing,done:total-missing};
+}
+function crewUpdate(j,text){
+  (j.history||=[]).unshift({ts:iso(new Date()),by:me(),text,crewId:cloud.techId});
+}
+function crewSubmitOK(j){
+  if(!crewActive(j)||['sent','accepted'].includes(j.crewReview?.state))return false;
+  const p=crewPhotos(j);
+  return !p.pending&&!p.missing;
+}
+ACT.crewFinish=el=>{
+  const j=crewJob(el.dataset.id),techId=cloud.techId;
+  if(!j||!crewSubmitOK(j))return;
+  form({title:'Submit work for review',saveLabel:'Send to office',fields:[
+    {type:'html',html:'<p class="f full">Confirm your assigned work is finished. The office will review it before closing the project.</p>'},
+    {k:'message',type:'textarea',label:'Completion notes',required:true,full:true}
+  ],onSave(v){
+    if(techId!==cloud.techId||crewJob(j.id)!==j||!crewSubmitOK(j)){toast('Assignment or photo status changed. Reopen the project.');return false}
+    j.crewReview={state:'sent',at:iso(new Date()),techId,message:v.message};
+    crewUpdate(j,'Ready for review · '+v.message);toast('Submitted for office review');
+  }});
+};
+function crewOffice(j){
+  const review=j.crewReview,edit=canPlanStage(j);
+  return `<section class="card mt"><div class="card-h"><h3>Crew instructions</h3></div><div class="card-b">
+  <p class="small muted">Visible to assigned contractors with project access. Keep private information in Private notes.</p>
+  ${edit?`<textarea class="inp" rows="3" aria-label="Crew instructions" data-act-input="crewBrief" data-id="${esc(j.id)}">${esc(j.crewBrief||'')}</textarea>`:`<p>${esc(j.crewBrief||'—')}</p>`}
+  ${review?`<div class="crewNotice"><b>${review.state==='sent'?'Submitted for review':review.state==='accepted'?'Field work accepted':'Corrections requested'} · ${esc(fDT(review.at))}</b><p>${esc(review.message)}</p>
+  ${review.state==='sent'&&edit?`<button class="btn sm" data-act="crewAccept" data-id="${esc(j.id)}">Accept field work</button> <button class="btn sm" data-act="crewReturn" data-id="${esc(j.id)}">Request corrections</button>`:''}</div>`:''}
+  <details><summary>Field updates</summary>${(j.history||[]).filter(h=>h.crewId).map(h=>`<p class="small">${esc(fDT(h.ts))} · ${esc(techName(h.crewId)||h.by)}<br>${esc(h.text)}</p>`).join('')||'No updates yet.'}</details></div></section>`;
+}
+function crewManager(id){
+  const j=byId('jobs',id);
+  return j&&routeAllowed('job')&&!compactRole()&&canPlanStage(projInit(j))?j:null;
+}
+INPUT.crewBrief=el=>{
+  const j=crewManager(el.dataset.id);if(!j)return;
+  j.crewBrief=el.value.trim();save();toast('Crew instructions updated');
+};
+ACT.crewAccept=el=>{
+  const j=crewManager(el.dataset.id),prev=j?.crewReview;if(prev?.state!=='sent')return;
+  confirmDlg('Accept this field work? Project closure and payments remain separate.',()=>{
+    if(crewManager(j.id)!==j||j.crewReview!==prev)return;
+    const p=crewPhotos(j);if(p.pending||p.missing){toast('Review outstanding photos first');return}
+    j.crewReview={...prev,state:'accepted',acceptedBy:me(),acceptedAt:iso(new Date())};
+    hist(j,'Field work accepted');
+  });
+};
+ACT.crewReturn=el=>{
+  const j=crewManager(el.dataset.id),prev=j?.crewReview;if(prev?.state!=='sent')return;
+  form({title:'Request corrections',saveLabel:'Return to crew',fields:[{k:'message',type:'textarea',required:true,full:true,label:'What needs to be corrected? Visible to assigned crew.'}],onSave(v){
+    if(crewManager(j.id)!==j||j.crewReview!==prev)return false;
+    j.crewReview={state:'returned',at:iso(new Date()),message:v.message};hist(j,'Corrections requested · '+v.message);
+  }});
+};
+function crewCard(j,detail){
+  const projects=compactAllowed('job'),photos=compactAllowed('photos'),active=crewActive(j),id=esc(j.id),c=cust(j.customerId),p=crewPhotos(j);
+  const addr=projects?[c.address,c.city,c.zip].filter(Boolean).join(', '):'';
+  const accepted=active&&j.crewReview?.state==='accepted',sent=active&&j.crewReview?.state==='sent',returned=active&&j.crewReview?.state==='returned';
+  const date=j.start?fDay(j.start)+' · '+fTime(j.start):'Not scheduled';
+  const link='#/'+(projects?'job':'photos')+'/'+id;
+  const pack=state.tabs.ppack?.[j.id]?photoPackOf(j):p.packs.find(k=>photoStatus(j,k).missing.length)||p.packs[0]||photoPackOf(j),st=photos&&photoStatus(j,pack);
+  const photo=(req,label,gallery=false)=>`<label class="btn workPhoto" tabindex="0" role="button">${esc(label)}<input hidden type="file" accept="image/*" ${gallery?'multiple':'capture="environment"'} data-job="${id}" data-act-input="reqPhoto" data-pack="${esc(pack)}" data-req="${esc(req)}"></label>`;
+  const missing=p.missing+p.pending;
+  const status=accepted?'Accepted':sent?'In review':returned?'Corrections':j.ops?.closed?'Closed':JOB_ST[j.status]?.[0]||'Assigned';
+  return `<article class="card crewCard ${detail?'crewDetail':''}" data-work="${id}"><div class="card-b">
+  <div class="workLine"><span class="workTag ${returned?'urgent':sent?'success':''}">${esc(status)}</span><b>${esc(date)}</b></div>
+  <h3><a href="${link}">${esc(c.name||j.title||j.number)}</a></h3>
+  <div class="workMeta">${esc([j.number,j.title].filter(Boolean).join(' · '))}</div>
+  ${addr?`<a class="workMap" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}" target="_blank" rel="noopener noreferrer">${ico('pin')}${esc(addr)} ↗</a>`:''}
+  ${projects&&returned?`<div class="crewNotice"><b>Corrections requested</b><p>${esc(j.crewReview.message)}</p></div>`:''}
+  ${projects&&j.crewBrief?`<section class="crewNotice"><b>Instructions from the office</b><p>${esc(j.crewBrief)}</p></section>`:''}
+  ${photos?`<section class="workProgress"><div class="workLine"><b>Required photos</b><span>${p.done} of ${p.total}</span></div>
+    ${p.total?`<progress aria-label="Required photos" max="${p.total}" value="${p.done}"></progress>`:''}
+    ${p.pending?`<button class="btn sm" data-act="uqRetry">${p.pending} pending · Retry upload</button>`:''}
+    ${detail?`${photoPacksFor(j).length>1?photoPackTabs(j,pack):''}
+    ${active&&st.missing.length?photo(st.missing[0].id,'Take photo · '+st.missing[0].label)+photo(st.missing[0].id,'Choose this photo from gallery',true):''}
+    <details><summary>${esc(PHOTO_PACKS[pack])} · ${st.missing.length} required left</summary>${st.reqs.map(q=>{
+      const label=(st.shots.some(s=>s.reqId===q.id)?'✓ ':q.required?'':'Optional · ')+q.label;
+      return active?photo(q.id,label):`<p>${esc(label)}</p>`}).join('')}</details>
+    ${active?`<div class="crewActions">${photo('extra-shot','Extra photo')}${photo('extra-shot','From gallery',true)}</div>`:''}`:''}</section>`:''}
+  ${detail?`${projects?`<section class="crewActions">${active?`<button class="btn" data-act="fieldNote" data-id="${id}">Add note</button>`:''}
+    ${active&&!sent&&!accepted?`<button class="btn primary" data-act="crewFinish" data-id="${id}" ${missing?'disabled':''}>Submit for review</button>`:''}</section>
+    ${accepted?'<p class="small">Office accepted your field work.</p>':sent?'<p class="small">Work submitted. Waiting for office review.</p>':active&&missing?`<p class="small muted">${photos?'Finish required photos and uploads before submitting.':'Ask the office to review outstanding photo requirements.'}</p>`:''}
+    <details><summary>My updates</summary>${(j.history||[]).filter(h=>h.crewId===cloud.techId).map(h=>`<p class="small">${esc(fDT(h.ts))} · ${esc(h.text)}</p>`).join('')||'No updates yet.'}</details>`:''}`:
+    `<div class="crewActions"><a class="btn primary" href="${link}">${projects?'Open project':'Open photos'} →</a>${projects&&active?`<button class="btn" data-act="fieldNote" data-id="${id}">Add note</button>`:''}</div>`}
+  </div></article>`;
+}
 function myWorkCard(r,detail=false){
+  if(!isSales())return crewCard(r,detail);
   const sales=isSales(), c=cust(r.customerId)||{}, id=esc(r.id), phone=String(c.phone||'').replace(/[^+0-9]/g,'');
   const addr=[c.address,c.city,c.zip].filter(Boolean).join(', ');
-  const photos=!sales&&fieldAccess('photos'),pk=photos&&photoPackOf(r),st=photos&&photoStatus(r,pk);
+
   const flags=workFlags(r),day=r.start&&new Date(r.start);
   const when=day?day.toLocaleString('en-US',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'Unscheduled';
   const pending=repFollow(r),next=sales?repWhen(r):r.next;
   const due=flags.due?(String(next).slice(0,10)===ymd(new Date())?'Due today':'Overdue'):'';
   const actionTitle=sales?due||leadStageName(r):flags.today?'Today':String(r.status||'').replaceAll('_',' ');
-  const photo=(req,label)=>`<label class="btn workPhoto" tabindex="0" role="button">${ico("upload")}${esc(label)}<input hidden type="file" accept="image/*" capture="environment" data-job="${id}" data-act-input="reqPhoto" data-pack="${pk}" data-req="${esc(req)}"></label>`;
+
   return `<article class="card" data-work="${id}"><div class="card-b">
     <div class="workLine"><span class="workTag ${due?'urgent':flags.won?'success':''}">${esc(actionTitle)}</span><strong>${sales?money(r.value):esc(when)}</strong></div>
     <h3>${sales&&!detail?`<a href="#/deal/${id}">${esc(c.name||r.title||"Unnamed")} ↗</a>`:esc(c.name||r.title||"Unnamed")}</h3>
     <div class="workMeta">${esc([r.title!==c.name?r.title:'',sales&&c.city,!sales&&r.number].filter(Boolean).join(' · '))}</div>
-    ${sales?`<div class="workLine workFollow"><span>${ico('clock')}${esc(!flags.open?'Closed':next?'Follow up · '+shortDay(next):'No follow-up scheduled')}</span><span>${(r.docs||[]).filter(d=>d.type?.startsWith('image/')).length} photos</span></div>
+    <div class="workLine workFollow"><span>${ico('clock')}${esc(!flags.open?'Closed':next?'Follow up · '+shortDay(next):'No follow-up scheduled')}</span><span>${(r.docs||[]).filter(d=>d.type?.startsWith('image/')).length} photos</span></div>
     ${pending&&flags.open?`<div class="followItem"><b>Assigned task ${pending.due?"· "+shortDay(pending.due):""}</b><button class="btn sm" data-act="repFollowDone" data-id="${id}">Mark done</button></div>`:''}
     <label class="workStage">Stage<select class="inp" data-act-input="pvStage" data-id="${id}">${stageOptionsForPipe(leadPipe(r)).map(([key,label])=>`<option value="${esc(key)}" ${key===r.stage?'selected':''}>${esc(label)}</option>`).join('')}</select></label>
 
@@ -13764,14 +13875,14 @@ function myWorkCard(r,detail=false){
     <div class="repQuick"><button class="btn sm" data-act="repUpdate" data-id="${id}">${flags.open?'Note / follow-up':'Add note'}</button>
     ${!detail&&compactAllowed('deal')?`<a class="btn sm" href="#/deal/${id}">Open deal →</a>`:''}</div>
     ${detail?repRecord(r):''}
-    ${detail?`<section class="repSteps"><h4>My open tasks</h4>${leadTasks(r).filter(t=>t.assignee===cloud.techId).map(t=>`<div class="dealLine"><span>${esc(t.title)}</span><b>${t.due?shortDay(t.due):"No date"}</b></div>`).join("")||"No open tasks"}</section>`:""}`:
-    `${fieldAccess('projects')&&addr?`<a class="workMap" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}" target="_blank" rel="noopener">${ico('pin')}${esc(addr)} ↗</a>`:''}
-    ${photos?`<div class="workProgress">${photoPacksFor(r).length>1?photoPackTabs(r,pk):''}
-    ${st.required?`<div class="workLine"><b>Required photos</b><span>${st.requiredDone} / ${st.required}</span></div><progress aria-label="Required photos" value="${st.requiredDone}" max="${st.required}"></progress>`:''}
-    ${st.missing.length?photo(st.missing[0].id,'Next · '+st.missing[0].label):''}
-    ${st.total?`<details><summary>Photo checklist · ${st.missing.length?st.missing.length+' required left':'Requirements met'}</summary>${st.reqs.map(q=>photo(q.id,(st.shots.some(p=>p.reqId===q.id)?'✓ ':q.required?'':'Optional · ')+q.label)).join('')}</details>`:''}</div>`:''}
-    <div class="workActions">${photos?photo('extra-shot','Extra photo'):''}
-    ${fieldAccess('projects')?`<button class="btn" data-act="fieldNote" data-id="${id}">${ico('edit')}Add note</button>`:''}</div>`}
+    ${detail?`<section class="repSteps"><h4>My open tasks</h4>${leadTasks(r).filter(t=>t.assignee===cloud.techId).map(t=>`<div class="dealLine"><span>${esc(t.title)}</span><b>${t.due?shortDay(t.due):"No date"}</b></div>`).join("")||"No open tasks"}</section>`:""}
+
+
+
+
+
+
+
     </div></article>`;
 }
 document.addEventListener('keydown',e=>{
@@ -13789,11 +13900,11 @@ ACT.repFollowDone=el=>{
   save();render();toast('Follow-up completed');
 };
 ACT.fieldNote=el=>{
-  const j=myWorkRows().find(x=>x.id===el.dataset.id);
-  if(!j||isSales()||!fieldAccess('projects'))return;
+  const j=crewJob(el.dataset.id),author=cloud.techId;
+  if(!j||!crewActive(j))return;
   form({title:'Project note',fields:[{k:'note',type:'textarea',label:'Update for the office',required:true,full:true}],onSave(v){
-    if(!myWorkRows().includes(j)||isSales()||!fieldAccess('projects'))return false;
-    j.notes=[j.notes,'['+new Date().toLocaleString()+' · '+myName()+'] '+v.note].filter(Boolean).join('\n');
+    if(crewJob(j.id)!==j||!crewActive(j)||author!==cloud.techId)return false;
+    crewUpdate(j,v.note);
     toast('Note added');
   }});
 };
@@ -13806,7 +13917,7 @@ function compactPage(route,id){
   if(route==='mycomm')return ROUTES.mycomm();
   if(route==='schedule'||route==='calendar')return workCalendar();
   if(!cloud.techId)return head('Profile needed','Ask an administrator to link your sign-in email to a Team member.');
-  if(sales?!compactAllowed('pipeline'):!fieldAccess('projects')&&!fieldAccess('photos'))return denied;
+  if(sales?!compactAllowed('pipeline'):!compactAllowed('job')&&!compactAllowed('photos'))return denied;
   const rows=myWorkRows();
   if(route==='reports')return repReport(rows);
   const detail=['deal','job','photos'].includes(route);
@@ -13814,12 +13925,12 @@ function compactPage(route,id){
   if(detail&&!list.length)return denied;
   const key=JSON.stringify([cloud.company?.id,cloud.user?.id,cloud.techId,cloud.role]);
   if(key!==workFilter.key)workFilter={key,tab:'all',q:''};
-  const filters=sales?[['all','All'],['late','Overdue'],['today','Today'],['missing','No date'],['open','Open'],['won','Won'],['lost','Lost']]:[['all','All'],['today','Today'],['active','Active'],...(fieldAccess('photos')?[['photos','Photos']]:[])];
+  const filters=sales?[['all','All'],['late','Overdue'],['today','Today'],['missing','No date'],['open','Open'],['won','Won'],['lost','Lost']]:[['all','All'],['today','Today'],['active','Active'],...(compactAllowed('photos')?[['photos','Photos']]:[]),['review','Review'],['finished','Done']];
   if(!filters.some(([k])=>k===workFilter.tab))workFilter.tab='all';
   const flags=list.map(workFlags);
   if(sales)list.sort((a,b)=>Number(workFlags(b).due)-Number(workFlags(a).due)||Number(workFlags(b).open)-Number(workFlags(a).open)||String(repWhen(a)||'z').localeCompare(String(repWhen(b)||'z')));
-  else list.sort((a,b)=>Number(workFlags(b).today)-Number(workFlags(a).today)||Number(workFlags(b).active)-Number(workFlags(a).active));
-  return '<section class="workHub '+(sales?'repHub':'')+'">'+head(sales?(detail?'Deal details':'My leads'):'My projects',new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}),detail?'<a class="btn" href="#/home">Back to list</a>':sales?repPortalLink()+'<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>':'')+
+  else list.sort((a,b)=>Number(workFlags(b).today)-Number(workFlags(a).today)||Number(workFlags(b).active)-Number(workFlags(a).active)||String(a.start||'z').localeCompare(String(b.start||'z')));
+  return '<section class="workHub '+(sales?'repHub':'crewHub')+'">'+head(sales?(detail?'Deal details':'My leads'):(detail?'Work details':'My projects'),new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}),detail?'<a class="btn" href="#/home">Back to list</a>':sales?repPortalLink()+'<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>':'')+
     (sales&&!detail?repStart(rows):'')+
     (!detail&&list.length?`<div class="workTools"><label>${ico('search')}<input class="inp" id="assignedSearch" type="search" value="${esc(workFilter.q)}" placeholder="${sales?'Name, phone, city or service':'Customer, project or service'}" aria-label="Search my assignments"></label>
     <div class="workFilters">${filters.map(([k,label])=>`<button data-act="workFilter" data-filter="${k}" aria-pressed="${k===workFilter.tab}">${label} <b>${flags.filter(f=>f[k]).length}</b></button>`).join('')}</div></div>
