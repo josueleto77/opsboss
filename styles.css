@@ -2023,3 +2023,29 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .compactRole #tabbar a{font-size:clamp(9px,2.55vw,11px)}
 .compactRole #tabbar a[href="#/mycomm"]{flex:1.45}
 }
+/* Assigned field work */
+.crewHub .compactCards{grid-template-columns:repeat(auto-fill,minmax(min(100%,345px),1fr));gap:14px}
+.crewHub .compactCards:has(.crewDetail){grid-template-columns:minmax(0,1fr);max-width:750px;margin:auto}
+.crewHub .workFilters{flex:1 1 590px;flex-wrap:wrap}
+.crewHub .workFilters button{flex:1 0 auto;padding:6px}
+.crewCard h3 a{color:var(--text);text-decoration:none}
+.crewCard .workMeta{line-height:1.5}
+.crewCard .workMap{padding:6px 0;line-height:1.45}
+.crewNotice{overflow-wrap:anywhere;border-radius:12px;background:var(--brand-soft);color:var(--text);padding:14px;margin:14px 0}
+.crewNotice p{white-space:pre-wrap;margin:6px 0;line-height:1.5}
+.crewActions{display:flex;flex-wrap:wrap;gap:9px;margin-top:12px}
+.crewActions .btn{flex:1 1 125px;min-height:46px;margin:0;justify-content:center}
+.crewActions .btn:disabled{opacity:.55;cursor:not-allowed}
+.crewCard .workProgress .tabs{flex-wrap:wrap}
+.crewCard .workProgress .tabs button{min-height:44px}
+.crewCard summary{padding:14px 0;min-height:46px}
+.crewCard .workProgress>.workPhoto{justify-content:center}
+.crewCard .workProgress>.workPhoto+.workPhoto{background:var(--panel);color:var(--brand-ink);border-color:var(--border)}
+.crewCard [aria-busy=true]{opacity:.6;pointer-events:none}
+@media(max-width:640px){
+.crewHub .workFilters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%}
+.crewHub .workFilters button{padding:4px;flex-wrap:wrap}
+.crewHub .workTools label{min-width:0}
+.crewCard .workLine{font-size:12px}
+.crewCard .workPhoto{font-size:14px;line-height:1.4}
+}
