@@ -511,7 +511,7 @@ const NAV = [
   ['sec', 'Operations'], ['mywork', '★', 'My Work'], ['alerts', '🔔', 'Alerts'], ['dashboard', '◧', 'Dashboard'], ['boards', '▥', 'Team dashboards'], ['tasks', '☑', 'Tasks'], ['field', '📱', 'Field work orders'], ['schedule', '▦', 'Schedule & Dispatch'], ['pipeline', '⇶', 'Pipelines'], ['customers', '☺', 'Customers'],
   ['sec', 'Sales & Jobs'], ['quote', '✦', 'Proposal builder'], ['estimates', '✎', 'Estimates'], ['jobs', '⚒', 'Projects'], ['mycomm', '$', 'My commissions'], ['invoices', '$', 'Invoices & Payments'], ['plans', '↻', 'Memberships'], ['service', '🛠', 'Service & warranties'],
   ['sec', 'Projects'], ['permits', '⚑', 'Permits & Inspections'], ['rebates', '🏷', 'Rebates & incentives'], ['tools', '∑', 'Calculators'],
-  ['sec', 'Business'], ['finance', '◔', 'Finance'], ['accounting', '⚖', 'Accounting (QuickBooks)'], ['exceptions', '⚠', 'Exceptions'], ['purchasing', '⛟', 'Purchasing & Bills'], ['commissions', '%', 'Commissions'], ['workflows', '⚡', 'Workflows'], ['companies', '🏢', 'Companies'], ['runs', '⟳', 'Automation log'], ['audit', '🛡', 'Audit log'], ['reports', '▤', 'Reports'], ['pricebook', '☰', 'Price Book'], ['team', '◎', 'Team'], ['setup', '✓', 'Setup'], ['settings', '⚙', 'Settings'],
+  ['sec', 'Business'], ['finance', '◔', 'Finance'], ['accounting', '⚖', 'Accounting (QuickBooks)'], ['exceptions', '⚠', 'Exceptions'], ['purchasing', '⛟', 'Purchasing & Bills'], ['commissions', '%', 'Commissions'], ['workflows', '⚡', 'Automations'], ['companies', '🏢', 'Companies'], ['runs', '⟳', 'Automation log'], ['audit', '🛡', 'Audit log'], ['reports', '▤', 'Reports'], ['pricebook', '☰', 'Price Book'], ['team', '◎', 'Team'], ['setup', '✓', 'Setup'], ['settings', '⚙', 'Settings'],
 ];
 const ROUTES = {};
 // Páginas por rol (el servidor aplica los mismos límites a los datos).
@@ -2323,6 +2323,7 @@ function permitModal(p, jobId) {
     { k: 'jobId', label: 'Job', type: 'select', options: db.jobs.map(j => [j.id, `${j.number} · ${j.title} (${cust(j.customerId).name})`]), value: p.jobId, full: true },
     { k: 'type', label: 'Type', type: 'select', options: PERMIT_TYPES, value: p.type }, { k: 'jurisdiction', label: 'Jurisdiction / utility', value: p.jurisdiction, required: true },
     { k: 'number', label: 'Permit #', value: p.number }, { k: 'status', label: 'Status', type: 'select', options: Object.entries(PERMIT_ST).map(([k, v]) => [k, v[0]]), value: p.status },
+    { k:'inspectionDate', label:'Scheduled inspection date', type:'date', value:p.inspectionDate },
     { k: 'submitted', label: 'Submitted on', type: 'date', value: p.submitted }, { k: 'notes', label: 'Notes', type: 'textarea', full: true, value: p.notes },
   ], extraFoot: isNew ? '' : '<button class="btn danger" id="pmDel" style="margin-right:auto">Delete</button>',
   onSave(v) { v.updated = ymd(new Date()); if (['approved', 'passed'].includes(v.status) && !(p && p.approvedAt)) v.approvedAt = ymd(new Date()); if (isNew) { db.permits.unshift({ id: uid(), ...v }); log(`${v.type} permit added`); } else Object.assign(p, v); } });
@@ -3346,6 +3347,7 @@ function alertsAll() {
   calConflicts().forEach(c => add({ key: 'cal:' + c.key, kind: 'Schedule conflict', sev: 'warn', title: c.title, text: c.text, href: '#/schedule', age: 0 }));
   if (isFin()) { const ex = exceptionsOpen(); if (ex.length) add({ key: 'exc:count', kind: 'Accounting exceptions', sev: 'warn', title: `${ex.length} accounting exception${ex.length > 1 ? 's' : ''} to review`, text: [...new Set(ex.map(e => EXC_KIND[e.kind]))].join(' · '), href: '#/exceptions', age: 0 }); }
   (db.alerts || []).filter(a => a.kind && a.kind !== 'ack' && !(a.readBy || []).includes(me()) && daysSince(a.ts) < 14).forEach(a => add({ key: 'note:' + a.id, kind: a.kind === 'lead.new' ? 'New lead' : a.kind === 'ticket.new' ? 'Service request' : 'Notice', sev: a.sev || 'info', title: a.title, text: a.text, href: a.link ? ({ lead: '#/pipeline', job: '#/job/', invoice: '#/invoice/', ticket: '#/ticket/' }[a.link.kind] || '#/') + (['job', 'invoice', 'ticket'].includes(a.link.kind) ? a.link.id : '') : '#/alerts', age: daysSince(a.ts), stored: a.id }));
+  for(const x of operationSignals())add({key:x.key,kind:OP_RULES[x.kind],title:x.title,text:x.detail,href:x.href,sev:x.day<today?'bad':'warn'});
   p4Alerts(add);
   const acks = new Map((db.alerts || []).filter(a => a.kind === 'ack').map(a => [a.ackKey, a]));
   return out.map(a => { const k = acks.get(a.key); return { ...a, acked: !!(k && (!k.until || k.until > iso(new Date())) && (k.level || 1) >= (a.level || 1)) }; }).sort((a, b) => ({ bad: 0, warn: 1, info: 2 }[a.sev] - { bad: 0, warn: 1, info: 2 }[b.sev]) || b.age - a.age);
@@ -3801,7 +3803,7 @@ function reminderPrefs(){
 }
 function ownReminders(p=reminderPrefs()){
   const uid=cloud.techId, now=Date.now(),today=ymd(now),tomorrow=ymd(addDays(new Date(),1)),items=[];
-  if(!uid||!cloud.on||!cloud.user?.id||!cloud.company?.id)return items;
+  if((!uid&&!watchOffice())||!cloud.on||!cloud.user?.id||!cloud.company?.id)return items;
   const add=(key,label,detail,href,rank,at,kind)=>{
     const id=hash36(key+'|'+rank+'|'+today);
     const until=num(p.later[id]);
@@ -3818,6 +3820,12 @@ function ownReminders(p=reminderPrefs()){
     add(key+start,label,(ymd(time)===today?'Today':'Tomorrow')+' · '+new Date(time).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}),href,soon?1:ymd(time)===today?2:3,time,'Calendar');
   };
   const sales=isSales(),field=cloud.role==='sub'||cloud.role==='tech';
+  if(watchOffice())for(const x of operationSignals()){
+    if(x.owner&&x.owner!==uid&&!canAdmin()&&!['ops','ops_manager'].includes(cloud.role))continue;
+    const rank=x.day<today?0:x.day===today?2:3;
+    add(x.key,x.title,x.detail+(x.owner?' · '+techName(x.owner):''),x.href,rank,Date.parse(x.day),OP_RULES[x.kind]);
+  }
+  if(!uid)return items;
   const leads=new Map(db.leads.filter(l=>!l.archived&&l.owner===uid).map(l=>[l.id,l]));
   const jobs=db.jobs.filter(j=>!j.archived&&!['completed','cancelled','canceled'].includes(j.status)&&!j.ops?.closed&&Array.isArray(j.techIds)&&j.techIds.includes(uid));
   const jobIds=new Set(jobs.map(j=>j.id));
@@ -3856,9 +3864,13 @@ function ownReminders(p=reminderPrefs()){
   }
   for(const j of jobs){
     const id=encodeURIComponent(j.id);
+    if(cloud.role==='sub'&&routeAllowed('job')&&j.crewReview?.state==='returned'){
+      const at=Date.parse(j.crewReview.at)||now;
+      add('crewReturn:'+j.id+':'+at,j.title||j.number,'Office requested corrections','#/job/'+id,ymd(at)<today?0:2,at,'Projects');
+    }
     if(!sales&&routeAllowed('schedule'))appointment('job:'+j.id,j.title||j.number,routeAllowed('job')?'#/job/'+id:'#/schedule',j.start);
     if(field&&routeAllowed('photos')&&j.start&&ymd(j.start)<=today){
-      const missing=photoPacksFor(j).reduce((n,k)=>n+photoStatus(j,k).missing.length,0);
+      const missing=cloud.role==='sub'?crewPhotos(j).missing:photoPacksFor(j).reduce((n,k)=>n+photoStatus(j,k).missing.length,0);
       if(missing)add('photo:'+j.id+':'+missing,j.title||j.number,missing+' required photo'+(missing===1?'':'s')+' missing','#/photos/'+id,2,Date.parse(j.start),'Photos');
     }
   }
@@ -3955,12 +3967,12 @@ function reminderPage(){
   const groups={now:all.filter(x=>!x.paused),unread:all.filter(x=>!x.read&&!x.paused),later:all.filter(x=>x.paused)};
   const f=reminderView.filter,items=groups[f];
   const team=!compactRole()&&cloud.role!=='tech'&&routeAllowed('alerts')?'<a class="btn" href="#/alerts">Team alerts ↗</a>':'';
-  return `<section class="remDesk">${head('My reminders','Assigned to me · through tomorrow',team)}
+  return `<section class="remDesk">${head('My reminders',watchOffice()?'My assignments & office alerts · through tomorrow':'Assigned to me · through tomorrow',team)}
   ${cloud.on&&cloud.techId?'<div class="card card-b mb" id="pushDevice">Checking phone notifications…</div>':''}
   <div class="card card-b">
     <div class="remHead"><div class="remFilters">${[['now','All'],['unread','Unread'],['later','Later']].map(([k,label])=>`<button class="btn sm" data-act="remTab" data-k="${k}" aria-pressed="${k===f}">${label} · ${groups[k].length}</button>`).join('')}</div>
     ${groups.unread.length?'<button class="btn sm ghost" data-act="remChange" data-k="all">Mark all as read</button>':''}</div>
-    ${!cloud.techId?'<p class="empty">Link your team profile to see personal reminders.</p>':!items.length?'<p class="empty">No reminders in this view.</p>':[0,1,2,3].map((rank)=>{
+    ${!cloud.techId&&!watchOffice()?'<p class="empty">Link your team profile to see personal reminders.</p>':!items.length?'<p class="empty">No reminders in this view.</p>':[0,1,2,3].map((rank)=>{
       const rows=items.filter(x=>x.rank===rank);
       return !rows.length?'':`<h3 class="remRank remRank${rank}">${['Overdue','Starting soon','Today','Tomorrow'][rank]} · ${rows.length}</h3>`+rows.map(x=>`
       <article class="remItem"><a href="${x.href}" data-rem-open="${x.id}"><span class="remDot ${x.read||x.paused?'quiet':''}"></span><span><small>${x.kind}</small><strong>${esc(x.label)}</strong><span>${esc(x.detail)}</span>${x.paused?'<small>Returns '+esc(new Date(x.until).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))+'</small>':''}</span></a>
@@ -5250,7 +5262,7 @@ ROUTES.workflows = () => {
   const list = db.workflows || [];
   const unused = [...wfTemplates(), ...WF_SEQ_TEMPLATES()].filter(t => !list.some(w => w.name === t.name));
   const stepTxt = st => st.type === 'delay' ? '⏱ ' + wfDelayText(st.delay || {}) : st.type === 'branch' ? `◇ If “${st.branch.label || 'condition'}” → YES ${wfCount(st.branch.yes)} / NO ${wfCount(st.branch.no)} steps` : '⚡ ' + wfActionText(st.action || {});
-  return head('Workflows', 'HubSpot-style automation: enroll records when something happens or when they meet criteria, then run actions, delays and if/then branches until they finish or meet the goal.', `<button class="btn primary" data-act="wfNew">＋ New workflow</button>`) + `
+  return head('Automations', 'Monitor operations, review follow-ups and manage custom workflows.', `<button class="btn primary" data-act="wfNew">＋ New workflow</button>`) + `
   <div class="grid g3">${list.map(w => { const S = wfStats(w), st = wfSteps(w); return `<div class="card" style="${w.active ? '' : 'opacity:.6'}"><div class="card-h"><h3>⚡ ${esc(w.name)}</h3><button class="btn sm ${w.active ? 'ok' : ''}" data-act="wfToggle" data-id="${w.id}">${w.active ? '● Active' : '○ Paused'}</button></div><div class="card-b">
     <div class="small muted b">WHEN</div><div class="mb small">${esc(wfTriggerText(w.trigger))}${(w.filters || []).some(g => g.length) ? ' · with filters' : ''}</div>
     <div class="small muted b">STEPS (${wfCount(st)})</div><ol style="margin:4px 0 10px;padding-left:18px">${st.slice(0, 5).map(x => `<li class="small" style="margin-bottom:3px">${esc(stepTxt(x))}</li>`).join('')}${st.length > 5 ? `<li class="small muted">+${st.length - 5} more</li>` : ''}</ol>
@@ -6162,13 +6174,13 @@ function permitRow(p) {
     <td>${j ? `<a href="#/job/${j.id}">${esc(j.number || '')}</a> · ${esc(cust(j.customerId).name)}` : '—'}</td><td>${esc(p.jurisdiction || '')}${p.number ? `<div class="small muted">#${esc(p.number)}</div>` : ''}</td>
     <td style="min-width:150px">${permitWaiting(p) ? `<div class="small ${late ? 'down b' : ''}">${d} of ~${sla} days${late ? ' · late' : ''}</div><div class="progress"><div style="width:${pct}%;background:${late ? 'var(--bad)' : pct > 75 ? 'var(--warn)' : 'var(--ok)'}"></div></div>` : p.status === 'approved' || p.status === 'passed' ? `<span class="small up">${p.approvedAt ? 'Approved ' + shortDay(p.approvedAt) : 'Approved'}${p.submitted && p.approvedAt ? ` · ${Math.round((parseLocal(p.approvedAt) - parseLocal(p.submitted)) / DAY)} days` : ''}</span>` : '<span class="small muted">—</span>'}</td>
     <td class="small">${fu ? `${shortDay(ymd(new Date(fu.ts)))}: ${esc(fu.text).slice(0, 60)}` : '<span class="muted">—</span>'}${p.nextFollowUp ? `<div class="${p.nextFollowUp <= ymd(new Date()) ? 'down b' : 'muted'}">Next: ${shortDay(p.nextFollowUp)}</div>` : ''}</td>
-    <td><select class="inp sm" data-act-input="permitSt" data-id="${p.id}">${Object.entries(PERMIT_ST).map(([k, v]) => `<option value="${k}" ${p.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></td>
+    <td><select class="inp sm" data-act-input="permitSt" data-id="${p.id}">${Object.entries(PERMIT_ST).map(([k, v]) => `<option value="${k}" ${p.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select>${p.status==='inspection'?`<button class="linkbtn small" data-act="editPermit" data-id="${esc(p.id)}">${p.inspectionDate?esc(fDate(parseLocal(p.inspectionDate))):'Set inspection date'}</button>`:''}</td>
     <td class="right" style="white-space:nowrap">${portalButtons(p.jurisdiction, isUtilityPermit(p))}<button class="btn sm" data-act="permitFollow" data-id="${p.id}" title="Log a follow-up call or email">☎</button><button class="btn sm ghost" data-act="editPermit" data-id="${p.id}" title="Edit">✎</button></td></tr>`;
 }
 ROUTES.permits = () => {
   const list = db.permits.filter(p => { const j = db.jobs.find(x => x.id === p.jobId); return !j || divOK(j); });
   const us = list.filter(p => ['todo', 'rejected'].includes(p.status)), them = list.filter(permitWaiting).sort((a, b) => permitDays(b) / permitSla(b) - permitDays(a) / permitSla(a));
-  const insp = list.filter(p => p.status === 'inspection'), done = list.filter(p => ['approved', 'passed'].includes(p.status) && (!p.approvedAt || daysSince(p.approvedAt) <= 30));
+  const insp = list.filter(p => p.status === 'inspection').sort((a,b)=>String(a.inspectionDate||'').localeCompare(String(b.inspectionDate||''))), done = list.filter(p => ['approved', 'passed'].includes(p.status) && (!p.approvedAt || daysSince(p.approvedAt) <= 30));
   const late = them.filter(permitLate), ta = permitTurnaround(), recent = list.filter(p => p.approvedAt && p.submitted && daysSince(p.approvedAt) <= 90);
   const avg = recent.length ? Math.round(recent.reduce((s, p) => s + (parseLocal(p.approvedAt) - parseLocal(p.submitted)) / DAY, 0) / recent.length) : null;
   const table = (rows, empty) => `<div class="table-wrap"><table><thead><tr><th>Type</th><th>Project</th><th>Town / utility</th><th>Waiting</th><th>Last follow-up</th><th>Status</th><th></th></tr></thead><tbody>${rows.map(permitRow).join('') || `<tr><td colspan="7"><div class="empty">${empty}</div></td></tr>`}</tbody></table></div>`;
@@ -8862,7 +8874,7 @@ const ico = (n, cls = '') => `<svg class="ico ${cls}" viewBox="0 0 24 24" fill="
 const hydrateIcons = (root = document) => $$('[data-ico]', root).forEach(el => { el.outerHTML = ico(el.dataset.ico); });
 
 // Menu: two fixed groups, then collapsible areas. Each link is shown only if the role may open it.
-const NAV_LABEL = { home: 'Home', schedule: 'Schedule', pipeline: 'Pipeline', customers: 'Customers', leads: 'Leads', estimates: 'Estimates', jobs: 'Projects', invoices: 'Invoices', pricebook: 'Price book', mywork: 'My work', tasks: 'Tasks', alerts: 'Notifications', money: 'Overview', finance: 'Finance', accounting: 'Accounting (QuickBooks)', exceptions: 'Exceptions', purchasing: 'Purchasing & bills', commissions: 'Commissions', mycomm: 'My commissions', plans: 'Memberships', rebates: 'Rebates & incentives', workflows: 'Workflows', quote: 'Proposal builder', tools: 'Calculators', dashboard: 'Dashboard', boards: 'Team dashboards', reports: 'Reports', runs: 'Automation log', audit: 'Audit log', team: 'Team', field: 'Field work orders', permits: 'Permits & inspections', service: 'Service & warranties', compdocs: 'Company documents', mydocs: 'My documents', setup: 'Setup', settings: 'Settings', companies: 'Companies', platform: 'Platform' };
+const NAV_LABEL = { home: 'Home', schedule: 'Schedule', pipeline: 'Pipeline', customers: 'Customers', leads: 'Leads', estimates: 'Estimates', jobs: 'Projects', invoices: 'Invoices', pricebook: 'Price book', mywork: 'My work', tasks: 'Tasks', alerts: 'Notifications', money: 'Overview', finance: 'Finance', accounting: 'Accounting (QuickBooks)', exceptions: 'Exceptions', purchasing: 'Purchasing & bills', commissions: 'Commissions', mycomm: 'My commissions', plans: 'Memberships', rebates: 'Rebates & incentives', workflows: 'Automations', quote: 'Proposal builder', tools: 'Calculators', dashboard: 'Dashboard', boards: 'Team dashboards', reports: 'Reports', runs: 'Automation log', audit: 'Audit log', team: 'Team', field: 'Field work orders', permits: 'Permits & inspections', service: 'Service & warranties', compdocs: 'Company documents', mydocs: 'My documents', setup: 'Setup', settings: 'Settings', companies: 'Companies', platform: 'Platform' };
 const NAV_ICON = { home: 'home', schedule: 'calendar', pipeline: 'pipeline', customers: 'users', leads: 'userPlus', estimates: 'file', jobs: 'briefcase', invoices: 'receipt', pricebook: 'book' };
 const NAV_GROUPS = [
   { k: 'inbox', label: 'Inbox', ic: 'inbox', items: ['mywork', 'tasks', 'alerts'] },
@@ -10887,7 +10899,7 @@ function followQueue(){
     add('Billing','inv:'+i.id,i.due,'Review overdue invoice · '+i.number,i,'invoice',R.followBilling,i.due,stale(i.due),openInvoices.get(i.id));
   }
   for(const p of db.permits){
-    if(p.archived||(!permitLate(p)&&p.status!=='rejected'))continue;
+    if(p.archived||p.status==='rejected'&&p.corrections?.some(c=>c.status==='open')||(!permitLate(p)&&p.status!=='rejected'))continue;
     const j=jobs.get(p.jobId),late=p.status==='submitted';
     if(j?.status==='cancelled'||j?.archived)continue;
     const date=String(p.submitted||p.createdAt||'').slice(0,10);
@@ -10917,7 +10929,7 @@ function followPanel(){
   const admin=canAdmin();
   return `<div class="card mb"><div class="card-h"><h3>Internal follow-ups</h3>
   <div class="row">${admin?'<button class="btn sm" data-act="followSettings">Rules</button><button class="btn primary sm" data-act="followNow">Run now</button>':''}</div></div>
-  <div class="card-b"><p class="small muted">${followEnabled()?(serverFollow()?'Server checks every 30 minutes, even when Tasquill is closed.':'Automatic checks every 30 minutes while an owner or admin has Tasquill open.'):'Automatic follow-up creation paused.'} Escalations run separately. No customer messages.</p>
+  <div class="card-b"><p class="small muted">${followEnabled()?(serverFollow()?'Server-managed follow-ups · check run history for recent activity.':'Automatic checks every 30 minutes while an owner or admin has Tasquill open.'):'Automatic follow-up creation paused.'} Escalations run separately. No customer messages.</p>
   <div class="followStats">${['Ready','Unassigned','Assigned','Review','Reviewed'].map(k=>'<div><b>'+count(k)+'</b>'+k+'</div>').join('')}</div>
   <div class="row mb" style="flex-wrap:wrap">${['All','Leads','Projects','Billing','Permits'].map(k=>'<button class="btn sm '+(filter===k?'primary':'')+'" aria-pressed="'+(filter===k)+'" data-act="followFilter" data-k="'+k+'">'+k+'</button>').join('')}</div>
   <p class="small muted">Company-wide · oldest first. Review older items individually. Run now creates up to 25 ready tasks.</p>
@@ -10926,10 +10938,10 @@ function followPanel(){
 }
 function serverFollow(){return cloud.on&&cloud.company?.id==='c71d109b-15ef-4618-b6d2-6bfdab77a976'}
 function followEnabled(){return db.settings.alertRules.followEnabled??(!cloud.on||serverFollow()||cloud.company?.home===true)}
-ACT.followFilter=el=>{state.filters.followGroup=el.dataset.k;render()};
+ACT.followFilter=el=>{state.filters.opsExpanded=true;state.filters.followGroup=el.dataset.k;render()};
 ACT.followNow=()=>{
   if(!canAdmin())return;
-  const n=followSweep(true);render();toast(n+' new tasks created');
+  state.filters.opsExpanded=true;const n=followSweep(true);render();toast(n+' new tasks created');
 };
 const followPeople=()=>db.techs.filter(t=>!t.archived&&t.active!==false).map(t=>[t.id,t.name]);
 ACT.followSettings=()=>{
@@ -11723,12 +11735,77 @@ function wfNextOpen(from = new Date()) {
   }
   if (n) { save(); if (!$('#modalRoot').children.length) remoteRender(); }
 }; }
+const OP_RULES={crew:'Crew submissions',stage:'Stage handoffs',deadline:'Stage deadlines',permit:'Permit follow-ups',inspection:'Inspections'};
+function watchOffice(){
+  return !cloud.on||['owner','admin','ops','ops_manager','office','scheduler'].includes(cloud.role);
+}
+function operationSignals(){
+  if(!watchOffice())return [];
+  const today=ymd(new Date()),tomorrow=ymd(addDays(new Date(),1)),rows=[],rules=db.settings.operationRules||{};
+  const enabled=k=>rules[k]!==false;
+  const jobs=new Map(db.jobs.map(j=>[j.id,j]));
+  const active=j=>j&&!j.archived&&crewActive(j);
+  const put=(kind,key,title,due,href,owner,permitId='')=>{
+    if(!enabled(kind)||due>tomorrow)return;
+    const day=due||today;
+    rows.push({kind,key:'ops:'+key,title,day,owner:followOwner(owner)?.id||'',href,permitId,detail:!due?'Set an inspection date':day<today?'Overdue · '+shortDay(day):day===today?'Today':'Tomorrow'});
+  };
+  if(routeAllowed('job'))for(const j of jobs.values()){
+    if(!active(j))continue;
+    const url='#/job/'+encodeURIComponent(j.id),label=j.number||j.title||'Project',rev=j.crewReview;
+    if(rev?.state==='sent')put('crew','crew:'+j.id+':'+rev.at,label+' · Review submitted field work',Number.isFinite(Date.parse(rev.at))?ymd(new Date(rev.at)):today,url,'');
+    const stage=j.ops?.stage;if(!stage||stageIdx(j)<0)continue;
+    const plan=stageStatus({...j,ops:{...j.ops,tasks:j.ops.tasks||{}}},stage),name=stageLabel(j,stage);
+    if(plan.total&&!plan.left.length)continue;
+    if(plan.due&&plan.due<=tomorrow){
+      put('deadline','deadline:'+j.id+':'+stage+':'+plan.due,label+' · '+name+' deadline',plan.due,url,plan.owner);
+    }else if(j.ops.stageAt&&Number.isFinite(Date.parse(j.ops.stageAt))&&ymd(new Date(j.ops.stageAt))===today){
+      put('stage','stage:'+j.id+':'+stage+':'+j.ops.stageAt,label+' · Moved to '+name,today,url,plan.owner);
+    }
+  }
+  if(routeAllowed('permits'))for(const p of db.permits){
+    const j=jobs.get(p.jobId);if(p.archived||j&&(j.archived||['cancelled','canceled'].includes(j.status)))continue;
+    const label=[p.type,j?.number,p.jurisdiction].filter(Boolean).join(' · ');
+    if(p.status==='inspection'){
+      put('inspection','inspection:'+p.id+':'+(p.inspectionDate||'unset'),label+(p.inspectionDate&&p.inspectionDate<today?' · Record inspection result':' · Inspection'),p.inspectionDate||'','#/permits',p.owner,p.id);
+    }else if(p.status==='submitted'&&p.nextFollowUp){
+      const existing=(db.tasks||[]).find(t=>!t.done&&!t.archived&&(t.id===p.fuTaskId||t.followKey?.startsWith('permit:'+p.id+'@')));
+      if(!existing)put('permit','permit:'+p.id+':'+p.nextFollowUp,label+' · Follow up',p.nextFollowUp,'#/permits',p.owner,p.id);
+    }
+  }
+  return rows.sort((a,b)=>a.day.localeCompare(b.day)||a.title.localeCompare(b.title));
+}
+function operationsPanel(){
+  if(!watchOffice())return '';
+  const rules=db.settings.operationRules||{},rows=operationSignals(),filter=state.filters.opsWatch||'all';
+  const shown=rows.filter(x=>filter==='all'||x.kind===filter);
+  return `<section class="card mb opsWatch"><div class="card-h"><h3>Operations reminders</h3>
+  <div class="row">${canAdmin()?'<button class="btn sm" data-act="opsRules">Edit rules</button>':''}<a class="btn sm" href="#/reminders">My reminders</a></div></div>
+  <div class="card-b"><div class="opsButtons">${Object.entries({all:'All',...OP_RULES}).map(([k,label])=>`<button data-act="opsWatch" data-k="${k}" aria-pressed="${k===filter}"><span>${label}</span><strong>${rules[k]===false?'Off':rows.filter(x=>k==='all'||x.kind===k).length}</strong></button>`).join('')}</div>
+  <p class="small muted">In-app alerts through tomorrow. Resolved items disappear automatically. These rules do not send customer messages or change project stages.</p>
+  <div class="opsList">${shown.map(x=>`<div class="dealLine"><div><b>${esc(x.title)}</b><div class="small muted">${esc(techName(x.owner)||'Office queue')} · ${esc(x.detail)}</div></div>
+    ${x.permitId?`<button class="btn sm" data-act="${x.kind==='permit'?'permitFollow':'editPermit'}" data-id="${esc(x.permitId)}">${x.kind==='permit'?'Log follow-up':'Edit inspection'}</button>`:`<a class="btn sm" href="${esc(x.href)}" data-act="openProjectDesk" data-id="${esc(decodeURIComponent(x.href.split('/').pop()))}">Review project →</a>`}</div>`).join('')||'<div class="empty">No pending reminders in this view.</div>'}</div>
+  </div></section>${canAdmin()?`<details class="card mb opsFollow" ${state.filters.opsExpanded?"open":""}><summary>Follow-up tasks · Leads, projects, permits &amp; billing</summary>${followPanel()}</details>`:''}`;
+}
+ACT.opsWatch=el=>{state.filters.opsWatch=el.dataset.k;render()};
+ACT.opsRules=()=>{
+  if(!canAdmin()||!routeAllowed('workflows'))return;
+  const rules=db.settings.operationRules||{};
+  form({title:'Operations reminders',fields:[
+    {type:'html',html:'<p class="f full">Company-wide in-app reminders. Task creation and custom workflows have separate settings.</p>'},
+    ...Object.entries(OP_RULES).map(([k,label])=>({k,label,type:'select',options:[['on','Enabled'],['off','Paused']],value:rules[k]===false?'off':'on'}))
+  ],onSave(v){
+    if(!canAdmin()||!routeAllowed('workflows'))return false;
+    db.settings.operationRules=Object.fromEntries(Object.keys(OP_RULES).map(k=>[k,v[k]!=='off']));
+  }});
+};
 { const _r = ROUTES.workflows; ROUTES.workflows = () => {
   const html = _r(), on = wfServerOn(), last = WF_ENGINE.lastRun ? Math.max(0, Math.round((Date.now() - new Date(WF_ENGINE.lastRun)) / 6e4)) : null;
   const bar = `<div class="card mb wf-engine ${on ? 'on' : ''}" id="wfEngine"><div class="card-b row" style="justify-content:space-between;gap:10px;flex-wrap:wrap">
     <div><b>${on ? '● Running 24/7 on the server' : cloud.on ? '○ Runs while Tasquill is open' : '○ Demo: runs in this browser'}</b><div class="small muted">${on ? `Delays, time-based and criteria triggers keep running when nobody has the app open · last check ${last === 0 ? 'just now' : last + ' min ago'}` : cloud.on ? 'The server engine hasn’t checked in yet. Workflows run whenever someone has Tasquill open.' : 'Sign in to run workflows on the server.'}</div></div>
     <div class="small">Business hours: <b>${esc(wfHoursText())}</b> ${canAdmin() ? '<button class="btn sm ghost" data-act="wfHoursEdit">Change</button>' : ''}</div></div></div>`;
-  const i = html.indexOf('<div class="grid g3">'); return i > 0 ? html.slice(0, i) + bar + html.slice(i) : bar + html;
+  const i=html.indexOf('<div class="grid g3">'),intro=operationsPanel()+'<h2>Custom workflows</h2>'+bar;
+  return i>0?html.slice(0,i)+intro+html.slice(i):intro+html;
 }; }
 ROUTES['workflows:after'] = () => { if (cloud.on && Date.now() - WF_ENGINE.at > 6e4) wfEngineStatus(true).then(() => { if (location.hash.startsWith('#/workflows') && !$('#modalRoot').children.length) render(); }); };
 Object.assign(ACT, {
