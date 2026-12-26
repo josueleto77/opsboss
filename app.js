@@ -1988,7 +1988,7 @@ function serviceBucket(j) {
   return j.division==='electric'?'electrical':j.division;
 }
 function serviceTabs(rows){
-  return '<div class="row mb" style="flex-wrap:wrap">'+Object.entries({all:'All services',...projectServices}).map(([k,label])=>
+  return '<div class="row mb pjServices" style="flex-wrap:wrap">'+Object.entries({all:'All services',...projectServices}).map(([k,label])=>
     `<button class="btn sm ${(state.filters.projectService||'all')===k?'primary':''}" data-act="serviceFilter" data-k="${k}">${label} · ${rows.filter(j=>k==='all'||serviceBucket(j)===k).length}</button>`).join('')+'</div>';
 }
 const canScheduleDeal=()=>routeAllowed('jobs')&&(!cloud.on||['owner','admin','ops','ops_manager','office'].includes(cloud.role));
@@ -2032,7 +2032,7 @@ function dealOperations(l,summary=false){
 }
 
 function scheduleService(l){
-  const service=serviceBucket({...l,title:l.title||PIPELINES[leadPipe(l)]?.name});
+  const service=serviceBucket({...l,division:l.division||leadPipe(l),title:l.title||PIPELINES[leadPipe(l)]?.name});
   return projectServices[service]?service:'';
 }
 function jobModal(j, preset = {}) {
@@ -2042,7 +2042,7 @@ function jobModal(j, preset = {}) {
     title: preset.deal ? 'Schedule project' : isNew ? 'New job' : 'Edit job ' + j.number,
     fields: [
       { k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: j.customerId || preset.customerId },
-      ...(preset.deal || j.projectService ? [{k:'projectService',label:'Project group',type:'select',options:Object.entries(projectServices),value:j.projectService || preset.service}] : []),
+      ...(preset.deal || preset.service || j.projectService ? [{k:'projectService',label:'Project group',type:'select',options:Object.entries(projectServices),value:j.projectService || preset.service}] : []),
       { k: 'division', label: 'Division', type: 'select', options: [...divOptions(),['electrical','Electrical']], value: j.division || preset.division || (state.div !== 'all' ? state.div : 'hvac') },
       { type: 'html', html: `<div class="f full"><span>Job type <span class="muted small">· select one or more</span></span><div id="jtBox">${jtChips(j.division || preset.division || (state.div !== 'all' ? state.div : 'hvac'), j.jobTypes || preset.jobTypes || [])}</div></div>` },
       { k: 'title', label: 'Job description', full: true, required: true, value: j.title || preset.title, ph: 'Pick job types above or type a description' },
@@ -2058,7 +2058,7 @@ function jobModal(j, preset = {}) {
       if(group){
         const syncGroup=()=>{div.value=group.value==='combined'?'solar':group.value;box.innerHTML=jtChips(div.value);};
         if(isNew){group.onchange=syncGroup;div.onchange=()=>{group.value=div.value;};}
-        else if(preset.deal){group.disabled=true;div.disabled=true;}
+        else if(preset.deal){group.disabled=true;div.disabled=true;box.hidden=true;}
       }
       let autoTitle = !title.value || (j.jobTypes || []).join(' + ') === title.value, autoDur = isNew;
       title.addEventListener('input', () => autoTitle = !title.value); dur.addEventListener('input', () => autoDur = false);
@@ -2077,17 +2077,18 @@ function jobModal(j, preset = {}) {
         if(isNew)data.division=v.projectService==='combined'?'solar':v.projectService;
       }
       if(preset.deal){
+        if(!isNew){data.division=j.division;data.jobTypes=j.jobTypes||[];if(j.projectService)data.projectService=j.projectService;}
         const l=dealOf(preset.deal);
-        if(!canScheduleDeal()||!l||l.customerId!==v.customerId||!start||!Number.isFinite(Date.parse(start))||leadJob(l)?.id!==j.id){
+        if((!isNew&&(!['scheduled','unscheduled'].includes(j.status)||(j.leadId&&j.leadId!==preset.deal)))||!canScheduleDeal()||!l||l.customerId!==v.customerId||!start||!Number.isFinite(Date.parse(start))||leadJob(l)?.id!==j.id){
           toast('Check the date, linked customer and current project.');return false;
         }
         data.leadId=l.id;
         l.jobId=j.id||uid();
         if(isNew) data.id=l.jobId;
-        (l.history||=[]).unshift({ts:iso(new Date()),by:me(),text:'Project scheduled · '+v.date+' '+v.time});
+        (l.history||=[]).unshift({ts:iso(new Date()),by:me(),text:(isNew?"Project scheduled · ":"Project rescheduled · ")+v.date+' '+v.time});
       }
       if (isNew) {
-        const nj = { id: uid(), ...data, status: start ? 'scheduled' : 'unscheduled', items: preset.items || [], checklist: CHECKLISTS[data.division].map(t => ({ id: uid(), t, done: false })), photos: [], estimateId: preset.estimateId || null, createdAt: iso(new Date()) };
+        const nj = { id: uid(), ...data, status: start ? 'scheduled' : 'unscheduled', items: preset.items || [], checklist: (data.projectService==='combined'?[...new Set([...CHECKLISTS.solar,...CHECKLISTS.roofing])]:CHECKLISTS[data.division]).map(t => ({ id: uid(), t, done: false })), photos: [], estimateId: preset.estimateId || null, createdAt: iso(new Date()) };
         if (preset.planId && !savePlanVisit(nj, preset)) {
           toast('Check the date, customer and plan. Reopen the membership if it was updated.');
           return false;
@@ -2111,18 +2112,54 @@ function jobModal(j, preset = {}) {
     },
   });
 }
+function linkedSale(j){
+  const rows=db.leads.filter(l=>l.customerId===j.customerId&&!l.archived);
+  if(j.leadId)return rows.find(l=>l.id===j.leadId);
+  const links=rows.filter(l=>l.jobId===j.id);
+  if(links.length)return links.length===1?links[0]:null;
+  const matches=j.estimateId?rows.filter(l=>!l.jobId&&l.estimateId===j.estimateId):[];
+  return matches.length===1?matches[0]:null;
+}
+function projectSnapshot(j){
+  projInit(j);
+  const flow=flowOf(j),i=Math.max(0,stageIdx(j)),closed=j.ops.closed||j.status==='completed',active=!closed&&j.status!=='cancelled';
+  const s=stageStatus(j,j.ops.stage),block=active&&blockersOf(j)[0],crew=(j.techIds||[]).map(techName).filter(Boolean);
+  const pct=closed?100:flow.length?Math.round(i/flow.length*100):null;
+  const next=!active?JOB_ST[j.status]?.[0]||'Closed':block?block.reason:!j.start?'Schedule installation':!crew.length?'Assign crew':s.left[0]?.t||'Review stage';
+  return {j,active,crew,pct,s,next,blocked:!!block,late:s.late,unplanned:active&&!j.start,noCrew:active&&!crew.length,today:active&&j.start&&ymd(new Date(j.start))===ymd(new Date())};
+}
+function projectTile(r){
+  const {j,s,pct,next,crew,active}=r,c=cust(j.customerId),service=serviceBucket(j);
+  const tag=r.blocked?'<span class="pill bad">Blocked</span>':r.late?'<span class="pill bad">Overdue</span>':pill(JOB_ST,j.status);
+  return `<a class="card projectTile" href="#/job/${esc(j.id)}" data-act="openProjectDesk" data-id="${esc(j.id)}">
+    <div class="pjLine"><span class="pjSvc" data-service="${esc(service)}">${esc(projectServices[service]||service)} · ${esc(j.number)}</span>${tag}</div>
+    <div><h3>${esc(c.name||j.title)}</h3><div class="small muted">${esc([j.title,c.city].filter(Boolean).join(' · '))}</div></div>
+    <div><div class="pjLine small"><b>${esc(j.status==='cancelled'?'Cancelled':pct===100?'Completed':stageLabel(j))}</b>${pct==null?'':`<b>${pct}%</b>`}</div>
+    ${pct==null?'':`<div class="progress mt"><div style="width:${pct}%"></div></div>`}</div>
+    ${active?`<div class="pjNext ${r.late||r.blocked?'pjAlert':''}"><div class="pjLine small"><span>${r.blocked?'Blocked':'Next action'}</span>${s.due?`<b>${r.late?'Overdue · ':''}${esc(shortDay(s.due))}</b>`:''}</div><b>${esc(next)}</b><div class="small">${esc(techName(s.owner)||'No stage owner')}</div></div>`:''}
+    <div class="pjLine pjFoot small"><div>Installation<b>${j.start?fDay(j.start)+' · '+fTime(j.start):'Unscheduled'}</b></div><div>Crew<b>${esc(crew.join(', ')||'Unassigned')}</b></div></div>
+  </a>`;
+}
 ROUTES.jobs = () => {
   const f = state.filters.job || 'open';
   const available = db.jobs.filter(j=>state.div==='all'||serviceBucket(j)===state.div||serviceBucket(j)==='combined'&&['solar','roofing'].includes(state.div));
   if(state.div!=='all' && !available.some(j=>serviceBucket(j)===state.filters.projectService))state.filters.projectService='all';
   const all = available.filter(j=>!state.filters.projectService || state.filters.projectService==='all'||serviceBucket(j)===state.filters.projectService);
-  const list = all.filter(j => f === 'all' ? true : f === 'open' ? !['completed', 'cancelled'].includes(j.status) : j.status === f).sort((a, b) => (a.start ? new Date(a.start) : 9e15) - (b.start ? new Date(b.start) : 9e15));
-  return head('Projects', `${all.filter(j => !['completed', 'cancelled'].includes(j.status)).length} open projects`, `<button class="btn" data-act="exportCsv" data-what="jobs">⇩ CSV</button><button class="btn primary" data-act="newJob">＋ Job</button>`) + `
-  ${serviceTabs(db.jobs.filter(j=>f==='all'||(f==='open'?!['completed','cancelled'].includes(j.status):j.status===f)))}
-  <div class="card"><div class="toolbar">${[['open', 'Open'], ['all', 'All'], ...Object.entries(JOB_ST).map(([k, v]) => [k, v[0]])].map(([k, v]) => `<button class="btn sm ${f === k ? 'primary' : ''}" data-act="filt" data-f="job" data-v="${k}">${v} <span class="muted">${k === 'all' ? all.length : k === 'open' ? all.filter(j => !['completed', 'cancelled'].includes(j.status)).length : all.filter(j => j.status === k).length}</span></button>`).join('')}</div>
-  <div class="table-wrap"><table class="jb-table"><thead><tr><th>#</th><th>Job</th><th>Customer</th><th>Scheduled</th><th>Crew</th><th>Progress</th><th class="right">Amount</th><th>Status</th></tr></thead><tbody>
-  ${list.map(j => { const done = j.checklist.filter(c => c.done).length; return `<tr class="click" data-go="#/job/${j.id}"><td class="b">${j.number}</td><td><div class="b">${esc(j.title)}</div><span class="pill">${esc(projectServices[serviceBucket(j)]||j.division)}</span></td><td>${custLink(j.customerId)}<div class="small muted">${esc(cust(j.customerId).city || '')}</div></td><td>${j.start ? fDay(j.start) + '<div class="small muted">' + fTime(j.start) + ' · ' + j.duration + 'h</div>' : '<span class="muted">—</span>'}</td><td><div class="row">${j.techIds.map(t => avatar(tech(t))).join('') || '<span class="muted small">Unassigned</span>'}</div></td><td style="min-width:110px"><div class="progress"><div style="width:${j.checklist.length ? done / j.checklist.length * 100 : 0}%"></div></div><div class="small muted">${done}/${j.checklist.length}</div></td><td class="right">${money(totalOf(j.items))}</td><td>${pill(JOB_ST, j.status)}</td></tr>`; }).join('') || '<tr><td colspan="8" class="empty">No jobs</td></tr>'}
-  </tbody></table></div></div>`;
+  const matching = all.filter(j => f === 'all' ? true : f === 'open' ? !['completed', 'cancelled'].includes(j.status) : j.status === f).sort((a, b) => (a.start ? new Date(a.start) : 9e15) - (b.start ? new Date(b.start) : 9e15));
+  const rows=matching.map(projectSnapshot),key=state.filters.pjFocus||'',table=state.filters.projectMode==='list';
+  const visible=rows.filter(r=>!key||r[key]),list=visible.map(r=>r.j);
+  const focus=(k,label)=>`<button class="pipeStat ${['blocked','late'].includes(k)?'risk':''}" data-act="pjFocus" data-k="${k}" aria-pressed="${key===k}"><span>${label}</span><b>${k?rows.filter(r=>r[k]).length:rows.length}</b></button>`;
+  const controls=`<section class="projectDesk">${serviceTabs(db.jobs)}
+    <div class="pjLine mb"><select class="inp sm" aria-label="Project status" data-act-input="pjStatus">${[['open','Open'],['all','All statuses'],...Object.entries(JOB_ST).map(([k,v])=>[k,v[0]])].map(([k,v])=>`<option value="${k}" ${f===k?'selected':''}>${v} (${all.filter(j=>k==='all'||(k==='open'?!['completed','cancelled'].includes(j.status):j.status===k)).length})</option>`).join('')}</select>
+    <div class="row">${['cards','list'].map(k=>`<button class="btn sm ${(table?'list':'cards')===k?'primary':''}" data-act="pjMode" data-k="${k}">${k==='cards'?'Cards':'Table'}</button>`).join('')}</div></div>
+    <div class="pipeStats">${focus('','Projects')}${focus('blocked','Blocked')}${focus('late','Overdue stage')}${focus('today','Scheduled today')}${focus('unplanned','Unscheduled')}${focus('noCrew','No crew')}</div>
+    <div class="pjLine small muted mb"><span aria-live="polite">${visible.length} of ${rows.length} projects · ${table?'Checklist':'Stage'} progress</span><button class="btn sm ghost" data-act="pjReset">Reset filters</button></div>`;
+  return head('Projects', `${all.filter(j => !['completed', 'cancelled'].includes(j.status)).length} open projects`, `<button class="btn" data-act="exportCsv" data-what="jobs">⇩ CSV</button><button class="btn primary" data-act="newJob">＋ Project</button>`) +controls+(!list.length?'<div class="card empty">No projects match these filters.</div>':!table?'<div class="pjCards">'+visible.map(projectTile).join('')+'</div>':`<div class="card">
+
+
+  <div class="table-wrap"><table class="jb-table"><thead><tr><th>#</th><th>Job</th><th>Customer</th><th>Scheduled</th><th>Crew</th><th>Progress</th>${canMoney()?'<th class="right">Amount</th>':''}<th>Status</th></tr></thead><tbody>
+  ${list.map(j => { const done = j.checklist.filter(c => c.done).length; return `<tr class="click" data-go="#/job/${j.id}"><td class="b">${j.number}</td><td><div class="b">${esc(j.title)}</div><span class="pill">${esc(projectServices[serviceBucket(j)]||j.division)}</span></td><td>${custLink(j.customerId)}<div class="small muted">${esc(cust(j.customerId).city || '')}</div></td><td>${j.start ? fDay(j.start) + '<div class="small muted">' + fTime(j.start) + ' · ' + j.duration + 'h</div>' : '<span class="muted">—</span>'}</td><td><div class="row">${j.techIds.map(t => avatar(tech(t))).join('') || '<span class="muted small">Unassigned</span>'}</div></td><td style="min-width:110px"><div class="progress"><div style="width:${j.checklist.length ? done / j.checklist.length * 100 : 0}%"></div></div><div class="small muted">${done}/${j.checklist.length}</div></td>${canMoney()?`<td class="right">${money(totalOf(j.items))}</td>`:""}<td>${pill(JOB_ST, j.status)}</td></tr>`; }).join('') || '<tr><td colspan="8" class="empty">No jobs</td></tr>'}
+  </tbody></table></div></div>`)+"</section>";
 };
 function jobOverview(id) {
   const j = db.jobs.find(x => x.id === id); if (!j) return '<div class="empty">Project not found</div>';
@@ -2691,7 +2728,7 @@ const ACT = {
   newCustomer: () => customerModal(null),
   editCustomer: el => customerModal(byId('customers', el.dataset.id)),
   newEstimate: el => newEstimateModal(el.dataset.cust),
-  serviceFilter: el=>{state.div='all';state.filters.projectService=el.dataset.k;render();},
+  serviceFilter: el=>{state.filters.pjFocus='';state.div='all';state.filters.projectService=el.dataset.k;render();},
   scheduleDeal: el=>{
     const l=dealOf(el.dataset.id);
     if(!canScheduleDeal()||!l?.customerId)return;
@@ -2703,7 +2740,10 @@ const ACT = {
     }
     jobModal(j,{deal:l.id,stage:el.dataset.stage,customerId:l.customerId,title:l.title||projectServices[service],service,division:CHECKLISTS[service]?service:CHECKLISTS[l.division]?l.division:'solar',estimateId:l.estimateId||null});
   },
-  newJob: el => jobModal(null, { customerId: el.dataset.cust }),
+  newJob: el => {
+    const key=state.filters.projectService,service=location.hash==='#/jobs'&&projectServices[key]?key:'';
+    jobModal(null,{customerId:el.dataset.cust,service,division:service==='combined'?'solar':service});
+  },
   editJob: el => jobModal(byId('jobs', el.dataset.id)),
   newInvoice: el => form({ title: 'New invoice', fields: [{ k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: el.dataset.cust }, { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: state.div !== 'all' ? state.div : 'hvac' }], saveLabel: 'Create', onSave(v) { const i = createInvoice(v); setTimeout(() => location.hash = '#/invoice/' + i.id); } }),
   saveNotes: el => { byId('customers', el.dataset.id).notes = $('#custNotes').value; save(); toast('Notes saved'); },
@@ -4290,7 +4330,7 @@ function periodRange() {
 }
 const signDate = j => { const e = j.estimateId && db.estimates.find(x => x.id === j.estimateId); return (e && e.approvedAt) || (j.fin && j.fin.budget && j.fin.budget.lockedAt) || j.createdAt; };
 const leadOwner = l => (tech(l.owner) || {}).name || l.owner || '';
-function projSource(j) { const l = db.leads.find(x => x.customerId === j.customerId && x.stage === 'won' && (!x.division || x.division === j.division)) || db.leads.find(x => x.customerId === j.customerId); return srcEN((l && l.source) || cust(j.customerId).source || '') || 'Unknown'; }
+function projSource(j) { const l=linkedSale(j); return srcEN((l && l.source) || cust(j.customerId).source || '') || 'Unknown'; }
 let DR = {};
 const drillRow = (t, s, v, href) => ({ t, s, v, href });
 function tile(label, value, sub, key, rows, tone = '') { if (key) DR[key] = { title: label, rows: rows || [] }; return `<div class="card kpi ${key ? 'click' : ''}" ${key ? `data-act="drill" data-k="${key}" style="cursor:pointer" title="Open the records behind this number"` : ''}><div class="l">${label}</div><div class="v ${tone}">${value}</div>${sub ? `<div class="s">${sub}</div>` : ''}</div>`; }
@@ -5216,6 +5256,11 @@ function pipePulse(all,f,leads,P){
   ${PV_KEYS.some(k=>f[k])?'<button class="hs-link" data-act="pvClear">Clear filters</button>':''}
   ${f.view==='table'?'':`<select class="inp sm" data-act-input="jumpColumn" aria-label="Jump to stage"><option value="">Jump to stage</option>${P.stages.map(([key,label])=>`<option value="${esc(key)}">${esc(label)} (${leads.filter(l=>l.stage===key).length})</option>`).join('')}</select>`}</div>`;
 }
+ACT.openProjectDesk=el=>{state.tabs.proj='overview';location.hash='#/job/'+el.dataset.id;};
+ACT.pjMode=el=>{state.filters.projectMode=el.dataset.k;render();};
+ACT.pjFocus=el=>{state.filters.pjFocus=state.filters.pjFocus===el.dataset.k?'':el.dataset.k;render();};
+ACT.pjReset=()=>{state.filters.pjFocus='';state.filters.job='open';state.filters.projectService='all';state.div='all';render();};
+INPUT.pjStatus=el=>{state.filters.job=el.value;state.filters.pjFocus='';render();};
 ACT.pipeFocus=el=>{
   const f=PV();f.focus=f.focus===el.dataset.k?'':el.dataset.k;f.rows=200;f.open='';render();
 };
@@ -9161,8 +9206,9 @@ function jobHeader(j) {
   const stepOk = next && (!['invoiced', 'paid'].includes(next[0]) || can) && j.status !== 'cancelled';
   const chip = j.status === 'cancelled' ? ['Cancelled', 'lost'] : done.paid ? ['Paid', 'won'] : done.invoiced ? ['Invoiced', 'estimate'] : done.completed ? ['Finished', 'won'] : done.inprogress ? ['In progress', 'contacted'] : done.enroute ? ['On my way', 'contacted'] : done.scheduled ? ['Scheduled', 'new'] : ['Unscheduled', 'estimate'];
   const tracker = `<ol class="jt-steps" aria-label="Job progress">${JOB_STEPS.map(([k, l], i) => { const w = done[k] ? stepWhen(j, k) : null, cur = next && next[0] === k; return `<li class="jt-step ${done[k] ? 'done' : ''} ${cur ? 'cur' : ''}" ${cur ? 'aria-current="step"' : ''}><span class="jt-dot">${done[k] ? ico('check') : i + 1}</span><span class="jt-lbl">${l}</span><span class="jt-when">${w && w.ts ? `${new Date(w.ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} ${new Date(w.ts).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}${w.by ? ' · ' + esc(String(w.by).split('@')[0]) : ''}` : ''}</span></li>`; }).join('')}</ol>`;
-  return `<nav class="crumbs" aria-label="Breadcrumb"><a href="#/jobs">Jobs</a> <span aria-hidden="true">/</span> <span>Job #${esc(String(j.number).replace(/^[A-Z]+-/, ''))}</span></nav>
-  <div class="page-head jd-head"><div><h1>${esc(j.title || 'Job')} <span class="chip ${chip[1]}">${chip[0]}</span></h1><p>${esc(j.number)} · ${custLink(j.customerId)} · ${divPill(j.division)}</p></div><div class="row">
+  const sale=routeAllowed("deal")?linkedSale(j):null;
+  return `<nav class="crumbs" aria-label="Breadcrumb"><a href="#/jobs">Projects</a> <span aria-hidden="true">/</span> <span>Job #${esc(String(j.number).replace(/^[A-Z]+-/, ''))}</span>${sale?`<a data-act="dealOpen" data-id="${esc(sale.id)}" href="#/deal/${esc(sale.id)}">View deal ↗</a>`:""}</nav>
+  <div class="page-head jd-head"><div><h1>${esc(j.title || 'Job')} <span class="chip ${chip[1]}">${chip[0]}</span></h1><p>${esc(j.number)} · ${custLink(j.customerId)} · ${esc(projectServices[serviceBucket(j)]||j.division)}</p></div><div class="row">
     <button class="btn" data-act="jobMsg" data-id="${j.id}"${c.phone || c.email ? '' : ' disabled title="Add a phone or email to this customer"'}>${ico('chat')} Message customer</button>
     ${stepOk ? `<button class="btn primary" data-act="jobStep" data-id="${j.id}" data-s="${next[0]}">${next[2]}</button>` : ''}</div></div>
   <div class="card mb job-track"><div class="card-b">${tracker}</div></div>`;
@@ -10579,7 +10625,7 @@ NAV_LABEL.profit = 'Weekly profit'; NAV_ICON.profit = 'chart';
 if (!PRIVATE_SETTINGS.includes('cashPlan')) PRIVATE_SETTINGS.push('cashPlan');
 const cashPlan = () => { const c = db.settings.cashPlan = db.settings.cashPlan || {}; c.entries = c.entries || []; if (c.probOverdue == null) c.probOverdue = 70; return c; };
 const projCity = j => { const c = cust(j.customerId), p = (c.properties || []).find(x => x.id === j.propertyId); return ((p && p.city) || c.city || '').trim() || 'Unknown'; };
-const projRep = j => { if (j.salesRep) return j.salesRep; const l = db.leads.find(x => x.customerId === j.customerId && x.stage === 'won' && (!x.division || x.division === j.division)) || db.leads.find(x => x.customerId === j.customerId); return (l && leadOwner(l)) || 'Unassigned'; };
+const projRep = j => { const l=linkedSale(j); return (l && leadOwnerName(l)) || j.salesRep || 'Unassigned'; };
 const projCrew = j => (j.techIds || []).map(t => (tech(t) || {}).name).filter(Boolean).join(', ') || 'No crew';
 const isDone = j => j.status === 'completed' || (j.ops && j.ops.closed);
 const ccJobs = () => db.jobs.filter(divOK).filter(j => j.status !== 'cancelled');
