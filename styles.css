@@ -2049,3 +2049,20 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .crewCard .workLine{font-size:12px}
 .crewCard .workPhoto{font-size:14px;line-height:1.4}
 }
+/* Operations reminders */
+.opsWatch .card-h,.opsWatch .card-h>.row,.opsFollow .card-h,.opsFollow .row{flex-wrap:wrap;gap:8px}
+.opsButtons{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
+.opsButtons button{font:inherit;font-size:12px;color:var(--muted);background:var(--panel-2);border:1px solid var(--border);border-radius:12px;display:flex;flex-direction:column;justify-content:space-between;align-items:start;padding:13px;gap:7px;cursor:pointer;text-align:left}
+.opsButtons button strong{font-size:21px;color:var(--text);font-variant-numeric:tabular-nums}
+.opsButtons button:hover,.opsButtons button[aria-pressed=true]{border-color:var(--brand)}
+.opsButtons button[aria-pressed=true]{background:var(--brand-soft);color:var(--brand-ink)}
+.opsList{max-height:44dvh;overflow:auto}
+.opsList .dealLine{padding:13px 4px}
+.opsList .muted{margin-top:5px}
+.opsFollow>summary{cursor:pointer;padding:17px;font-weight:650}
+.opsFollow .card{margin:0;border:0;box-shadow:none}
+.opsFollow .followItem{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;padding:12px 0;gap:9px;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
+.opsFollow .followStats{display:flex;flex-wrap:wrap;gap:12px;margin:15px 0}
+.opsFollow .followStats b{margin-right:5px}
+@media(max-width:1100px){.opsButtons{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:620px){.opsButtons{grid-template-columns:repeat(2,minmax(0,1fr))}.opsButtons button{flex-direction:row;align-items:center;padding:9px;min-height:53px}.opsWatch .btn,.opsFollow .btn{min-height:44px}.opsList .dealLine>div{width:100%}}
