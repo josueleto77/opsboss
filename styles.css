@@ -1914,3 +1914,33 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 @media(max-width:1100px){.pipeStats{grid-template-columns:repeat(3,minmax(0,1fr))}.recordGrid .deal-hl{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:860px){.recordGrid{grid-template-columns:minmax(0,1fr)}.dealHero{padding:16px}.dealTotal{display:flex;align-items:center;flex-wrap:wrap;width:100%;gap:10px}.dealTotal button{margin-left:auto}.dealDesk .dealNav{flex-wrap:wrap;gap:3px}.dealDesk .dealNav button{flex:1 1 auto;padding:8px;font-size:12px}.pipeStat{padding:9px}.pipeStats{gap:5px}}
 @media(max-width:700px){.pipeDesk .kanban.hs .kcol{flex-basis:84vw}.pipeStat:first-child{grid-column:span 2}.pipeStats{grid-template-columns:repeat(4,minmax(0,1fr))}.pipeStat:last-child{grid-column:span 2}.pipeStat span{font-size:11px;overflow-wrap:anywhere}.pipeStat b{font-size:15px}.pipeGuide select{max-width:54%;min-height:40px}}
+
+/* Project dashboard */
+#view:has(.projectDesk){max-width:none}
+.projectDesk .pjServices{gap:7px}
+.projectDesk .pjServices button{min-height:38px;padding-inline:14px}
+.projectDesk .pipeStats{grid-template-columns:repeat(6,minmax(0,1fr));margin-bottom:18px}
+.projectDesk .pipeStat{grid-column:auto}
+.projectDesk .pjLine{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.projectDesk select{width:auto;max-width:100%;min-height:38px}
+.pjCards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr));gap:16px}
+.projectDesk .projectTile{display:flex;flex-direction:column;gap:16px;padding:18px;border-radius:16px;color:var(--text);text-decoration:none;min-width:0;overflow-wrap:anywhere;transition:border-color .15s,box-shadow .15s}
+.projectDesk .projectTile:is(:hover,:focus-visible){border-color:var(--brand);box-shadow:0 5px 16px #172a4412}
+.projectTile h3{font-size:18px;letter-spacing:-.025em;line-height:1.2;margin:0 0 5px}
+.projectTile .progress{margin-top:7px;height:7px}
+.pjSvc{font-size:12px;font-weight:650;display:flex;align-items:center;gap:7px}
+.pjSvc:before{content:"";width:9px;height:9px;border-radius:50%;background:var(--brand)}
+.pjSvc[data-service=solar]:before{background:#ed9800}
+.pjSvc[data-service=roofing]:before{background:#b95640}
+.pjSvc[data-service=hvac]:before{background:#008eb9}
+.pjSvc[data-service=electrical]:before{background:#188776}
+.pjNext{border-radius:10px;background:var(--panel-2);padding:12px;line-height:1.45}
+.pjNext>b{display:block;font-size:14px;margin:4px 0}
+.pjNext .small,.pjFoot{color:var(--muted)}
+.pjAlert{background:color-mix(in srgb,var(--bad) 6%,var(--panel))}
+.pjAlert .pjLine{color:var(--bad)}
+.pjFoot{margin-top:auto;padding-top:12px;border-top:1px solid var(--border)}
+.pjFoot b{display:block;color:var(--text);margin-top:4px}
+.pjFoot>div:last-child{text-align:right}
+@media(max-width:1120px){.projectDesk .pipeStats{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:640px){.projectDesk .pjServices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}.projectDesk .pjServices button{padding:6px;white-space:normal;min-height:44px;font-size:12px}.projectDesk .btn{min-height:40px}.projectDesk .projectTile{padding:14px}.pjCards{gap:12px}.pjFoot>div:last-child{text-align:left}}
