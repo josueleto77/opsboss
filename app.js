@@ -2879,7 +2879,7 @@ const ACT = {
   taskSend: el => { const t = byId('tasks', el.dataset.id); t.done = true; t.doneAt = iso(new Date()); log(`${t.channel === 'email' ? 'Email' : 'SMS'} sent to ${cust(t.customerId).name}`); save(); setTimeout(render, 300); location.href = el.getAttribute('href'); },
   removeMember: el => confirmDlg('Remove this person’s access to Tasquill?', async () => { const { error } = await cloud.sb.from('opsboss_members').delete().eq('user_id', el.dataset.id); toast(error ? error.message : 'Access removed'); cloud.aclForce = true; render(); if (!error) billingAfterTeamChange(); }),
   removeInvite: async el => { const { error } = await cloud.sb.from('opsboss_invites').delete().eq('email', el.dataset.email); toast(error ? error.message : 'Invitation removed'); cloud.aclForce = true; ROUTES['settings:after'](); if (!error) billingAfterTeamChange(); },
-  signOut: async () => { if (cloud.on) { clearTimeout(cloud.timer); await sync(); } await cloud.sb.auth.signOut(); location.reload(); },
+  signOut: async () => { if (cloud.on) { clearTimeout(cloud.timer); await sync(); } await pushLogout(); await cloud.sb.auth.signOut(); location.reload(); },
   exitDemo: () => { try { localStorage.removeItem('opsboss.mode'); } catch (e) { /* ignore */ } location.href = location.pathname; },
   resetDemo: () => confirmDlg('This replaces all data with demo data. Continue?', () => { db = seed(); toast('Demo data restored'); }),
   wipe: () => confirmDlg('This deletes all customers, jobs, estimates and invoices (settings, team and price book are kept). Continue?', () => { Object.assign(db, { customers: [], leads: [], estimates: [], jobs: [], invoices: [], plans: [], permits: [], activity: [] }); toast('Done — start adding your data'); }),
@@ -3062,7 +3062,7 @@ function authScreen(mode = 'login', msg = '', kind = 'bad') {
   if (mode === 'noaccess' || mode === 'setup') {
     el.innerHTML = `<div class="auth-card">${logo}<h1>${mode === 'setup' ? 'Database setup needed' : 'No access yet'}</h1>${note}<p>${mode === 'setup' ? 'Run <code>opsboss/supabase/schema.sql</code> in the Supabase SQL Editor and reload this page.' : `Your account <b>${esc(cloud.user && cloud.user.email)}</b> hasn’t been invited to Tasquill yet. Ask your admin to send you an invite link (Settings → Team & access → 🔗 Invite link) and open it.`}</p><div class="row"><button class="btn" id="aRetry">Retry</button><button class="btn" id="aOut">Sign out</button><button class="btn ghost" id="aDemo">View demo</button></div></div>`;
     $('#aRetry').onclick = () => location.reload();
-    $('#aOut').onclick = async () => { await cloud.sb.auth.signOut(); location.reload(); };
+    $('#aOut').onclick = async () => { await pushLogout(); await cloud.sb.auth.signOut(); location.reload(); };
     $('#aDemo').onclick = enterDemo;
     return;
   }
@@ -3165,7 +3165,7 @@ async function boot() {
   cloud.sb = window.supabase.createClient(CFG.url, CFG.key, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, storageKey: 'opsboss-auth' } });
   if (demo) { enterDemo(); return; }
   const inviteToken = new URLSearchParams(location.search).get('invite');
-  if (inviteToken && /^[a-f0-9]{64}$/.test(inviteToken)) { await cloud.sb.auth.signOut().catch(() => {}); joinScreen(inviteToken); return; }
+  if (inviteToken && /^[a-f0-9]{64}$/.test(inviteToken)) { await pushLogout(); await cloud.sb.auth.signOut().catch(() => {}); joinScreen(inviteToken); return; }
   // Regreso de Google con error (p. ej. el usuario canceló): Supabase lo deja en el hash.
   let ssoErr = ''; { const h = new URLSearchParams(location.hash.replace(/^#/, '')); if (!location.hash.startsWith('#/') && (h.get('error_description') || h.get('error'))) { ssoErr = h.get('error_description') || h.get('error'); history.replaceState(null, '', location.pathname + location.search); } }
   cloud.sb.auth.onAuthStateChange((ev, session) => {
@@ -3764,13 +3764,92 @@ function renderBell(){
   $('#bellN').textContent=n?(n>99?'99+':n):'';$('#bellN').hidden=!n;
   b.classList.toggle('has-dot',!!n);b.setAttribute('aria-label','My reminders · '+n+' unread');
 }
+let pushDevice=null;
+async function pushCall(action,sub){
+  const {data,error}=await cloud.sb.functions.invoke('tasquill-push',{body:{action,endpoint:sub?.endpoint,minutes:reminderPrefs().minutes}});
+  if(error||!data)throw Error('Push service unavailable');
+  return data;
+}
+function paintPush(d){
+  const panel=$('#pushDevice');
+  if(!panel||pushDevice!==d||d.scope!==reminderScope())return;
+  const button=(action,title,primary='')=>'<button class="btn sm '+primary+'" data-act="pushAction" data-mode="'+action+'" '+(d.busy?'disabled':'')+'>'+title+'</button>';
+  panel.innerHTML='<div class="row" style="flex-wrap:wrap;justify-content:space-between"><strong>Phone notifications</strong><span class="pill '+(d.enabled?'ok':'')+'">'+(d.enabled?'On':'Off')+'</span></div>'+
+    '<p role="status" class="small muted">'+esc(d.message)+'</p><div class="row" style="flex-wrap:wrap">'+
+    (d.enabled?button('preview','Local preview')+button('off','Turn off'):d.sub?button('off','Disconnect device'):d.key?button('on','Enable notifications','primary'):d.retry?button('retry','Retry'):'')+'</div>';
+}
+async function checkPush(){
+  if(!$('#pushDevice')||!cloud.on||!cloud.techId)return;
+  const scope=reminderScope();
+  if(pushDevice?.scope===scope&&(pushDevice.busy||Date.now()-pushDevice.checked<45000)){paintPush(pushDevice);return;}
+  const d=pushDevice={scope,checked:Date.now(),busy:true,message:'Checking this device…'};
+  paintPush(d);
+  try{
+    if((/iPhone|iPad|iPod/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1)&&!isStandalone()){
+      d.message='In Safari, tap Share → Add to Home Screen. Open Tasquill from its new icon and return here.';return;
+    }
+    if(!window.isSecureContext||!('serviceWorker' in navigator)||!('Notification' in window)||!('PushManager' in window)){
+      d.message='This browser does not support phone notifications. Your in-app reminders are still available.';return;
+    }
+    d.reg=await Promise.race([navigator.serviceWorker.ready,new Promise((_,reject)=>setTimeout(()=>reject(Error()),10000))]);
+    d.sub=await d.reg.pushManager.getSubscription();
+    if(d.scope!==reminderScope())return;
+    if(Notification.permission==='denied'){d.message='Notifications are blocked. Allow them in your device settings and reopen this page.';return;}
+    if(d.sub){
+      d.enabled=(await pushCall('status',d.sub)).enabled;
+      d.message=d.enabled?'Active on this device. Local preview checks the display only.':'Disconnect the previous subscription before enabling this account.';return;
+    }
+    const key=(await pushCall('key')).publicKey.replace(/-/g,'+').replace(/_/g,'/');
+    d.key=Uint8Array.from(atob(key.padEnd(Math.ceil(key.length/4)*4,'=')),c=>c.charCodeAt(0));
+    d.message='Receive private alerts for assigned work and visits, even when the app is closed. Tasks and new leads use 8 am–8 pm Eastern. No customer details on the lock screen.';
+  }catch{d.message='Could not verify notifications. Check your connection and retry.';d.retry=true;}
+  finally{d.busy=false;paintPush(d);}
+}
+async function disconnectPush(sub){
+  if(!sub)return;
+  const removed=await sub.unsubscribe().catch(()=>false);
+  const deleted=await pushCall('remove',sub).then(x=>x.ok).catch(()=>false);
+  if(!removed&&!deleted)throw Error('Unable to disconnect');
+}
+async function pushLogout(){
+  pushDevice=null;
+  if(!('serviceWorker' in navigator))return;
+  try{const reg=await navigator.serviceWorker.getRegistration();if(reg?.pushManager)await disconnectPush(await reg.pushManager.getSubscription());}
+  catch{toast('Check notification permissions in device settings.');}
+}
+ACT.pushAction=async el=>{
+  const d=pushDevice,k=el.dataset.mode;
+  if(!d||d.busy||d.scope!==reminderScope())return;
+  if(k==='retry'){pushDevice=null;return checkPush();}
+  d.busy=true;paintPush(d);
+  try{
+    if(k==='on'&&d.key&&!d.sub){
+      d.sub=await d.reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:d.key});
+      if(d.scope!==reminderScope()||!(await pushCall('subscribe',d.sub)).ok)throw Error();
+      d.enabled=true;d.message='Notifications enabled. Local preview checks the display only.';
+    }else if(k==='off'){
+      await disconnectPush(d.sub);pushDevice=null;return checkPush();
+    }else if(k==='preview'&&d.enabled){
+      await d.reg.showNotification('Tasquill',{body:'Local preview · Open My reminders to see your work.',tag:'tasquill-preview',icon:'./icons/icon-192.png'});
+    }
+  }catch{
+    if(k==='on'&&d.sub){await d.sub.unsubscribe().catch(()=>false);d.sub=null;}
+    d.message=Notification.permission==='denied'?'Allow notifications in your phone settings, then retry.':'Could not complete this request. Check the connection and retry.';
+    d.retry=true;d.key=null;
+  }finally{d.busy=false;paintPush(d);}
+};
+if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',e=>{
+  if(e.data?.type==='tasquill-open-reminders')location.hash='#/reminders';
+});
 function reminderPage(){
+  if(cloud.on&&cloud.techId)queueMicrotask(checkPush);
   const scope=reminderScope(),p=reminderPrefs(),all=ownReminders(p);
   if(reminderView.scope!==scope)reminderView={scope,filter:'now'};
   const groups={now:all.filter(x=>!x.paused),unread:all.filter(x=>!x.read&&!x.paused),later:all.filter(x=>x.paused)};
   const f=reminderView.filter,items=groups[f];
   const team=!compactRole()&&cloud.role!=='tech'&&routeAllowed('alerts')?'<a class="btn" href="#/alerts">Team alerts ↗</a>':'';
   return `<section class="remDesk">${head('My reminders','Assigned to me · through tomorrow',team)}
+  ${cloud.on&&cloud.techId?'<div class="card card-b mb" id="pushDevice">Checking phone notifications…</div>':''}
   <div class="card card-b">
     <div class="remHead"><div class="remFilters">${[['now','All'],['unread','Unread'],['later','Later']].map(([k,label])=>`<button class="btn sm" data-act="remTab" data-k="${k}" aria-pressed="${k===f}">${label} · ${groups[k].length}</button>`).join('')}</div>
     ${groups.unread.length?'<button class="btn sm ghost" data-act="remChange" data-k="all">Mark all as read</button>':''}</div>
@@ -3781,7 +3860,7 @@ function reminderPage(){
       <div class="remButtons">${x.paused?'<button class="btn sm" data-act="remChange" data-k="restore" data-id="'+x.id+'">Restore</button>':`<button class="btn sm" data-act="remChange" data-k="toggle" data-id="${x.id}">${x.read?'Mark unread':'Mark read'}</button>${x.rank===1?'':`<button class="btn sm" data-act="remChange" data-k="later" data-id="${x.id}">In 1 hour</button>`}`}</div></article>`).join('');
     }).join('')}
     <div class="remFoot">${routeAllowed('schedule')?`<label>Highlight upcoming visits <select class="inp" data-act-input="remTime">${[15,30,60].map(n=>`<option value="${n}" ${n===p.minutes?'selected':''}>${n} min before</option>`).join('')}</select></label>`:''}
-    <p class="small muted">In-app reminders only. Read status and snoozes stay on this device. Reading a reminder keeps its task open.</p></div>
+    <p class="small muted">Read status and snoozes apply to the in-app list on this device. Reading a reminder keeps its task open.</p></div>
   </div></section>`;
 }
 function changeReminder(k,id){
@@ -3801,7 +3880,11 @@ function changeReminder(k,id){
 ROUTES.reminders=reminderPage;
 ACT.remTab=el=>{reminderView.filter=el.dataset.k;render();};
 ACT.remChange=el=>changeReminder(el.dataset.k,el.dataset.id);
-INPUT.remTime=el=>changeReminder('time',el.value);
+INPUT.remTime=async el=>{
+  changeReminder('time',el.value);
+  const d=pushDevice;
+  if(d?.enabled&&d.scope===reminderScope())try{await pushCall('subscribe',d.sub);}catch{toast('Saved in app only. Reconnect notifications to update the phone.');}
+};
 document.addEventListener('click',e=>{const link=e.target.closest?.('[data-rem-open]');if(link)changeReminder('open',link.dataset.remOpen);});
 function refreshReminders(){
   if(!db||document.hidden||!cloud.on||!cloud.user||!$('#view'))return;
