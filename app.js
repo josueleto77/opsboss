@@ -2097,6 +2097,55 @@ function scheduleService(l){
   const service=serviceBucket({...l,division:l.division||leadPipe(l),title:l.title||PIPELINES[leadPipe(l)]?.name});
   return projectServices[service]?service:'';
 }
+function crewPlanning(){return routeAllowed('jobs')&&(!cloud.on||['owner','admin','ops','ops_manager','office','scheduler'].includes(cloud.role))}
+function installQueue(day){
+  if(!crewPlanning())return '';
+  const pending=db.jobs.filter(j=>calendarJobVisible(j)&&!j.start&&j.status==='unscheduled');
+  return `<details class="installPlan"><summary>Plan an installation · ${pending.length} unscheduled</summary>
+    <div><select class="inp" aria-label="Project to schedule"><option value="">New job</option>${pending.map(j=>`<option value="${esc(j.id)}">${esc(j.number)} · ${esc(j.title)}</option>`).join('')}</select>
+    <button class="btn primary" data-act="installOpen" data-day="${esc(day)}">Check availability</button></div></details>`;
+}
+function installBusy(start,hours,skip){
+  const s=Date.parse(start),e=s+num(hours)*36e5,busy=new Map();
+  function add(ids,a,b){
+    if(!(Date.parse(a)<e && +new Date(b)>s))return;
+    for(const id of ids.filter(Boolean))busy.set(id,(busy.get(id)||0)+1);
+  }
+  for(const j of db.jobs)if((!skip||j.id!==skip)&&!j.archived&&j.start&&!['cancelled','canceled','unscheduled'].includes(j.status))
+    add(j.techIds||[],j.start,new Date(Date.parse(j.start)+(num(j.duration)||2)*36e5));
+  for(const a of db.appts||[])if(a.start&&!['cancelled','canceled','declined'].includes(a.status))
+    add([...new Set([...apptWho(a),a.assignedTo])],a.start,apptEnd(a));
+  return busy;
+}
+function installCheck(j,start,hours,ids){
+  if(!crewPlanning()||!start||!ids.length)return true;
+  const busy=installBusy(start,hours,j.id);
+  const names=ids.filter(id=>busy.has(id)).map(id=>tech(id)?.name||'Team member');
+  return !names.length||window.confirm('Scheduling conflict for '+names.join(', ')+'. Another job or calendar event overlaps. Schedule anyway?');
+}
+function installPicker(bg,j){
+  const panel=$('#installCrew',bg);
+  if(!panel)return ()=>{};
+  const field=k=>$('[name='+k+']',bg);
+  const redraw=()=>{
+    const day=field('date').value,h=num(field('duration').value);
+    if(!day||h<=0){panel.textContent='Choose a date and duration to check availability.';return;}
+    const busy=installBusy(iso(parseLocal(day,field('time').value||'08:00')),h,j.id);
+    const ids=['tech1','tech2'].map(k=>field(k).value);
+    const people=db.techs.filter(t=>t.active!==false||ids.includes(t.id)).sort((a,b)=>Number(busy.has(a.id))-Number(busy.has(b.id)));
+    panel.innerHTML=`<b>${people.filter(t=>!busy.has(t.id)).length} free in Tasquill</b> · Jobs and appointments only. Check external calendars separately.
+      <div>${people.map(t=>`<button type="button" class="btn sm" data-person="${esc(t.id)}" aria-pressed="${ids.includes(t.id)}">${esc(t.name)} · ${busy.has(t.id)?'Conflict':'Free'}${ids.includes(t.id)?' ✓':''}</button>`).join('')}</div>`;
+  };
+  panel.onclick=e=>{
+    const id=e.target.closest('[data-person]')?.dataset.person;if(!id)return;
+    const slots=['tech1','tech2'].map(field),selected=slots.find(x=>x.value===id);
+    const slot=selected||slots.find(x=>!x.value);
+    if(!slot)return toast('Remove a selected technician first.');
+    slot.value=selected?'':id;redraw();
+  };
+  for(const k of ['date','time','duration','tech1','tech2'])field(k).addEventListener('input',redraw);
+  redraw();return redraw;
+}
 function jobModal(j, preset = {}) {
   const isNew = !j; j = j || {};
   const st = j.start ? new Date(j.start) : null;
@@ -2112,6 +2161,7 @@ function jobModal(j, preset = {}) {
       { k: 'duration', label: 'Duration (hours)', type: 'number', step: '0.5', value: j.duration ?? 2 },
       { k: 'tech1', label: 'Lead technician', type: 'select', options: techOptions(), value: (j.techIds || [])[0] || '' },
       { k: 'tech2', label: 'Additional technician', type: 'select', options: techOptions(), value: (j.techIds || [])[1] || '' },
+      ...(crewPlanning()?[{type:'html',html:'<div class="f full installCrew" id="installCrew"></div>'}]:[]),
       { k: 'notes', label: 'Private office notes', type: 'textarea', full: true, value: j.notes },
     ],
     mount(bg) {
@@ -2122,16 +2172,19 @@ function jobModal(j, preset = {}) {
         if(isNew){group.onchange=syncGroup;div.onchange=()=>{group.value=div.value;};}
         else if(preset.deal){group.disabled=true;div.disabled=true;box.hidden=true;}
       }
+      const refreshCrew=installPicker(bg,j);
       let autoTitle = !title.value || (j.jobTypes || []).join(' + ') === title.value, autoDur = isNew;
       title.addEventListener('input', () => autoTitle = !title.value); dur.addEventListener('input', () => autoDur = false);
       const sync = () => { const sel = $$('.jt.on', box).map(b => b.dataset.jt); if (autoTitle) title.value = sel.join(' + ');
-        if (autoDur && sel.length) { const h = jobTypesOf(div.value).filter(([n]) => sel.includes(n)).reduce((a, [, x]) => a + (x || 0), 0); dur.value = Math.min(40, h || 2); } };
+        if (autoDur && sel.length) { const h = jobTypesOf(div.value).filter(([n]) => sel.includes(n)).reduce((a, [, x]) => a + (x || 0), 0); dur.value = Math.min(40, h || 2); } refreshCrew(); };
       box.addEventListener('click', e => { const b = e.target.closest('.jt'); if (!b) return; b.classList.toggle('on'); b.textContent = (b.classList.contains('on') ? '✓ ' : '') + b.dataset.jt; sync(); });
       div.addEventListener('change', () => { box.innerHTML = jtChips(div.value); sync(); });
     },
     onSave(v, bg) {
       const techIds = [v.tech1, v.tech2].filter((x, i, a) => x && a.indexOf(x) === i);
       const start = v.date ? iso(parseLocal(v.date, v.time||'08:00')) : null;
+      if(start&&!(v.duration>0)){toast('Enter a positive duration.');return false;}
+      if((start!==j.start||v.duration!==j.duration||techIds.join()!==(j.techIds||[]).join())&&!installCheck(j,start,v.duration,techIds))return false;
       const jobTypes = $$('#jtBox .jt.on', bg).map(b => b.dataset.jt);
       const data = { customerId: v.customerId, division: v.division, title: v.title, jobTypes, duration: v.duration, techIds, start, notes: v.notes };
       if(v.projectService){
@@ -2792,6 +2845,13 @@ const ACT = {
   editCustomer: el => customerModal(byId('customers', el.dataset.id)),
   newEstimate: el => newEstimateModal(el.dataset.cust),
   serviceFilter: el=>{state.filters.pjFocus='';state.div='all';state.filters.projectService=el.dataset.k;render();},
+  installOpen: el=>{
+    if(!crewPlanning())return;
+    const id=el.closest('.installPlan').querySelector('select').value;
+    const j=id&&db.jobs.find(x=>x.id===id&&calendarJobVisible(x)&&!x.start&&x.status==='unscheduled');
+    if(id&&!j)return toast('Refresh the schedule and try again.');
+    jobModal(j||null,{date:el.dataset.day});
+  },
   scheduleDeal: el=>{
     const l=dealOf(el.dataset.id);
     if(!canScheduleDeal()||!l?.customerId)return;
@@ -9448,7 +9508,7 @@ ROUTES.schedule = () => {
     ${S.view==="agenda"?"":`<label class="small muted sch-colorby">Color by <select data-act-input="schColor"><option value="emp" ${S.color === 'emp' ? 'selected' : ''}>Employee</option><option value="type" ${S.color === 'type' ? 'selected' : ''}>Job type</option></select></label>
     <button class="btn ${S.bulk ? 'on' : ''}" data-act="schBulk" aria-pressed="${S.bulk}">Bulk actions</button>`}
   </div>
-  ${S.bulk && S.view!=="agenda" ? `<div class="sch-bulk card mb"><b>${S.sel.length} selected</b><span class="small muted">Tick jobs on the calendar or in the tray.</span><span style="flex:1"></span><select id="bkTech" aria-label="Assign to"><option value="">Assign to…</option>${techs.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select><input type="date" id="bkDate" aria-label="Move to date"><button class="btn sm" data-act="schBulkApply" ${S.sel.length ? '' : 'disabled'}>Apply</button><button class="btn sm" data-act="schBulkUn" ${S.sel.length ? '' : 'disabled'}>Unschedule</button><button class="btn sm ghost" data-act="schBulk">Done</button></div>` : ''}
+  ${installQueue(S.day)}${S.bulk && S.view!=="agenda" ? `<div class="sch-bulk card mb"><b>${S.sel.length} selected</b><span class="small muted">Tick jobs on the calendar or in the tray.</span><span style="flex:1"></span><select id="bkTech" aria-label="Assign to"><option value="">Assign to…</option>${techs.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select><input type="date" id="bkDate" aria-label="Move to date"><button class="btn sm" data-act="schBulkApply" ${S.sel.length ? '' : 'disabled'}>Apply</button><button class="btn sm" data-act="schBulkUn" ${S.sel.length ? '' : 'disabled'}>Unschedule</button><button class="btn sm ghost" data-act="schBulk">Done</button></div>` : ''}
   ${trayOpen ? `<div class="card mb sch-tray-card"><div class="card-h"><h3>Unscheduled jobs <span class="muted small">${unsched.length}</span></h3><span class="small muted">Drag onto the calendar to schedule. Drop a job here to unschedule it.</span></div><div class="card-b"><div class="tray" data-sdrop="unscheduled">${unsched.map(j => `<div class="jchip ${j.division}" draggable="${S.bulk ? 'false' : 'true'}" data-job="${j.id}" ${S.bulk ? '' : `data-go="#/job/${j.id}"`} tabindex="0">${S.bulk ? `<input type="checkbox" data-bsel="${j.id}" ${S.sel.includes(j.id) ? 'checked' : ''} aria-label="Select ${esc(j.number)}"> ` : ''}<b>${esc(j.title)}</b>${esc(cust(j.customerId).name)} · ${num(j.duration)}h</div>`).join('')}</div></div></div>` : ''}
   <div class="sch-legend">${S.view==='agenda'?legend:S.color === 'type' ? typeLegend : legend}</div>
   ${grid}
@@ -9458,8 +9518,10 @@ function schDrop(j, target, y, from) {
   if (target === 'unscheduled') { if (j.start) hist(j, `Unscheduled (was ${fDay(j.start)} ${fTime(j.start)})`); j.start = null; j.status = 'unscheduled'; log(`${j.number} unscheduled`); toast(`${j.number} unscheduled`); return; }
   const parts = target.split('|'), day = parts[0] === 'day' ? parts[1] : parts[2];
   let mins = SCH_H0 * 60 + Math.round((Math.max(0, y) / SCH_PX * 60) / 15) * 15; mins = Math.min(mins, (SCH_H1 - 0.5) * 60);
+  const oldIds=j.techIds; j.techIds=[...(oldIds||[])];
   const oldStart = j.start; j.start = iso(parseLocal(day, `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`));
   if (parts[0] === 'tech') { const tid = parts[1]; j.techIds = j.techIds || []; if (!tid) j.techIds = []; else if (!j.techIds.includes(tid)) { if (from && j.techIds.includes(from)) j.techIds = j.techIds.map(x => x === from ? tid : x); else if (j.techIds.length) j.techIds[0] = tid; else j.techIds = [tid]; } }
+  if(!installCheck(j,j.start,j.duration||2,j.techIds)){j.start=oldStart;j.techIds=oldIds;return;}
   projInit(j);
   if (oldStart && oldStart !== j.start) { hist(j, `Rescheduled from ${fDay(oldStart)} ${fTime(oldStart)} to ${fDay(j.start)} ${fTime(j.start)}`); j.reschedules = (j.reschedules || 0) + 1; } else if (!oldStart) hist(j, `Scheduled for ${fDay(j.start)} ${fTime(j.start)}`);
   if (j.status === 'unscheduled') j.status = 'scheduled';
@@ -13370,7 +13432,7 @@ ROUTES.calendar = () => {
     <h2 class="sch-title">${calTitle(V)}</h2><span style="flex:1"></span>
     <div class="seg" role="group" aria-label="View">${[['day', 'Day'], ['week', 'Week'], ['month', 'Month']].map(([k, v]) => `<button data-act="calView" data-v="${k}" class="${V.view === k ? 'on' : ''}" aria-pressed="${V.view === k}">${v}</button>`).join('')}<button data-act="go" data-href="#/calappts">List</button></div>
   </div>
-  <div class="cal-fil">${calFilters(V)}
+  ${installQueue(V.day)}<div class="cal-fil">${calFilters(V)}
     <label class="small"><input type="checkbox" data-act-input="calFil" data-k="jobs" ${V.jobs ? 'checked' : ''}> Show jobs</label>
     <label class="small"><input type="checkbox" data-act-input="calFil" data-k="cancelled" ${V.cancelled ? 'checked' : ''}> Show cancelled</label>
     <button class="btn sm ghost" data-act="calManage">${ico('settings')} Manage view</button></div>
