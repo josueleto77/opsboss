@@ -2523,7 +2523,7 @@ async function loadCompanyAccess(){
 ROUTES.settings = () => {
   const s = db.settings;
   const f = (k, l, type = 'text', step) => `<label class="f">${l}<input class="inp" type="${type}" ${step ? `step="${step}"` : ''} data-act-input="setting" data-k="${k}" value="${esc(s[k])}"></label>`;
-  return head('Settings', 'Company info, tax, financing and backups') + `<div class="row mb">${appInstall()}${canAdmin()?'<a class="btn" href="#/photoSetup">Required photos</a><a class="btn" href="#/coverage">Warranty packages</a>':''}</div>
+  return head('Settings', 'Company info, tax, financing and backups',navOK('integrations')?'<a class="btn primary" href="#/integrations">'+ico('plug')+' Integrations</a>':'') + `<div class="row mb">${appInstall()}${canAdmin()?'<a class="btn" href="#/photoSetup">Required photos</a><a class="btn" href="#/coverage">Warranty packages</a>':''}</div>
   <div class="grid g2">
     <div class="card"><div class="card-h"><h3>Company</h3>${cloud.on && cloud.company && !cloud.company.home ? '<span class="pill brand">Your Tasquill workspace</span>' : ''}</div><div class="card-b form">
       <div class="qb-ph full"><div class="th">${/^https:\/\//.test(s.logo || '') ? `<img src="${esc(s.logo)}" alt="">` : '<span>No logo</span>'}</div><div class="bd"><b>Logo</b><span class="small muted">Shown in the customer portal, proposals and emails. PNG with a transparent background works best.</span><div class="row">${canAdmin() || !cloud.on ? upBtn('company.logo') : ''}${s.logo && canAdmin() ? '<button class="btn sm ghost" data-act="coLogoDel">Remove</button>' : ''}</div></div></div>
@@ -12434,9 +12434,9 @@ function desktopPins(){
     <button type="button" class="btn sm ghost" data-act="pinsEdit">${ico('settings')} Edit pins</button></section>`;
 }
 function appMatches(value){
-  const aliases={estimates:'estimates quotes propuestas presupuestos',jobs:'jobs proyectos',schedule:'schedule agenda calendario',invoices:'billing facturas',customers:'customers clientes',pipeline:'pipeline deals ventas',command:'cash flow finanzas',tasks:'tareas'};
+  const aliases={integrations:'gmail google calendar integraciones email cuentas',estimates:'estimates quotes propuestas presupuestos',jobs:'jobs proyectos',schedule:'schedule agenda calendario',invoices:'billing facturas',customers:'customers clientes',pipeline:'pipeline deals ventas',command:'cash flow finanzas',tasks:'tareas'};
   const words=value.trim().toLowerCase().split(/\s+/);
-  return appsAll().flatMap(([,apps])=>apps).filter(([k,label])=>!k.startsWith('@') && words.every(w=>(k+' '+label+' '+(aliases[k]||'')).toLowerCase().includes(w)));
+  return appsAll().flatMap(([,apps])=>apps).concat(navOK('integrations')?[['integrations','Integrations','plug']]:[]).filter(([k,label])=>!k.startsWith('@') && words.every(w=>(k+' '+label+' '+(aliases[k]||'')).toLowerCase().includes(w)));
 }
 function bindNavSearch(){
   const field=$('#navSearch'), results=$('#navMatches'), nav=$('#nav');
@@ -14191,7 +14191,7 @@ function compactPage(route,id){
   if(route==='reminders')return reminderPage();
   const sales=isSales(), denied=head('Not available','This page is outside your assignments.','<a href="#/home" class="btn">My work</a>');
   if(!compactAllowed(route))return denied;
-  if(route==='integrations')return head('Settings','Personal connections',appInstall())+googleSteps()+
+  if(route==='integrations')return head('Settings','Integrations · Personal connections',appInstall())+googleSteps()+
     '<div class="in-grid">'+integFor().map(integCard).join('')+'</div><button class="btn mt" data-act="signOut">Sign out</button>';
   if(route==='salesRank')return salesPage(true);
   if(route==='mycomm')return ROUTES.mycomm();
