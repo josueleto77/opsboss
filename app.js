@@ -6172,6 +6172,49 @@ function custEvents(c) {
   (db.tickets || []).filter(t => t.customerId === c.id).forEach(t => add(t.createdAt, 'project', '🛠', `Service ticket: ${t.title || t.subject || ''}`, t.status || '', t.id ? `#/ticket/${t.id}` : ''));
   return ev.sort((a, b) => b.ts.localeCompare(a.ts));
 }
+function conversationRows(c,l,personal=false){
+  const rows=[],copies=new Map();
+  const key=x=>JSON.stringify([x.kind,x.by||'',x.text]);
+  if(!l&&c.id)for(const x of c.log||[]){
+    const kind=x.kind==='text'?'sms':x.kind;
+    if(!['sms','call','email'].includes(kind))continue;
+    const row={...x,kind};rows.push(row);
+    const k=key(row);if(!copies.has(k))copies.set(k,[]);copies.get(k).push(row);
+  }
+  for(const d of l?[l]:db.leads.filter(d=>c.id&&d.customerId===c.id)){
+    for(const h of d.history||[]){
+      if(personal&&(!cloud.techId||h.repId!==cloud.techId))continue;
+      const match=/^(Call|Text|Email) · (.*)$/s.exec(h.text||'');
+      if(!match)continue;
+      const row={ts:h.ts,by:h.by,kind:({Call:'call',Text:'sms',Email:'email'})[match[1]],text:match[2],deal:d.title||'Deal'};
+      const copy=!h.repId&&copies.get(key(row))?.find(x=>!x.deal&&Math.abs(Date.parse(x.ts)-Date.parse(h.ts))<1000);
+      if(copy)copy.deal=row.deal;else rows.push(row);
+    }
+  }
+  return rows.sort((a,b)=>Date.parse(b.ts)-Date.parse(a.ts));
+}
+function conversationPanel(c,l,personal=false){
+  const rows=conversationRows(c,l,personal),labels={call:'Call',sms:'SMS',email:'Email'};
+  const phone=String(c.phone||'').replace(/[^+0-9]/g,'');
+  const links={call:phone&&'tel:'+phone,sms:phone&&'sms:'+phone,email:c.email&&'mailto:'+encodeURIComponent(c.email).replace('%40','@')};
+  return `<section class="card card-b commPanel">
+    <div class="commActions">${Object.entries(labels).map(([k,label])=>links[k]&&!ctDnd(c,k)?`<a class="btn sm" href="${esc(links[k])}">${label}</a>`:`<span class="small muted">${label} · ${ctDnd(c,k)?'Opted out':'Missing'}</span>`).join('')}
+    ${personal?`<button class="btn sm primary" data-act="repUpdate" data-id="${esc(l.id)}">Log update</button>`:l?'<button class="btn sm primary" data-act="dealCompose" data-k="call">Log activity</button>':'<button class="btn sm primary" data-act="tab" data-t="cust" data-v="timeline">Log in Timeline</button>'}</div>
+    <p class="small muted">Opens your device apps. Log the outcome separately. ${personal?'Only your updates on this deal.':l?'Showing this deal only.':'Contact and linked deals.'}</p>
+    <div class="commActions"><input class="inp" type="search" aria-label="Search communications" placeholder="Search communications"><select class="inp" aria-label="Channel"><option value="">All channels</option><option value="call">Calls</option><option value="sms">SMS</option><option value="email">Email</option></select></div>
+    <p class="small muted" role="status">${rows.length} logged</p>
+    <div class="commRows">${rows.map(x=>`<article data-channel="${x.kind}"><b>${labels[x.kind]}</b> · ${esc(x.by||'Team')} <time>${esc(x.ts?fDT(x.ts):'')}</time>${!l&&x.deal?`<div class="small muted">${esc(x.deal)}</div>`:''}<p>${esc(x.text||'')}</p></article>`).join('')}</div></section>`;
+}
+document.addEventListener('input',e=>{
+  const panel=e.target.closest?.('.commPanel');if(!panel)return;
+  const query=panel.querySelector('input').value.trim().toLowerCase(),kind=panel.querySelector('select').value;
+  let count=0;
+  for(const row of panel.querySelectorAll('[data-channel]')){
+    row.hidden=!!(kind&&row.dataset.channel!==kind)||!row.textContent.toLowerCase().includes(query);
+    if(!row.hidden)count++;
+  }
+  panel.querySelector('[role=status]').textContent=count?count+' logged':'No matching communications';
+});
 function custTimeline(c) {
   const f = (state.tabs.tlf || 'all'), all = custEvents(c), list = all.filter(e => f === 'all' || e.cat === f), cap = state.tabs.tlMore === c.id ? 400 : 60;
   const jobs = db.jobs.filter(j => j.customerId === c.id && j.status !== 'cancelled');
@@ -6190,8 +6233,8 @@ ROUTES.customer = id => {
   const c = byId('customers', id); if (!c) return _custV3(id);
   if (!state.tabs.cust) state.tabs.cust = 'timeline';
   let html = _custV3(id); const on = state.tabs.cust === 'timeline';
-  html = html.replace('<div class="tabs">', `<div class="tabs"><button data-act="tab" data-t="cust" data-v="timeline" class="${on ? 'on' : ''}">🕒 Timeline</button>`);
-  return on ? html + custTimeline(c) : html;
+  html = html.replace('<div class="tabs">', `<div class="tabs"><button data-act="tab" data-t="cust" data-v="timeline" class="${on ? 'on' : ''}">🕒 Timeline</button><button data-act="tab" data-t="cust" data-v="communications" class="${state.tabs.cust==='communications'?'on':''}">Communications</button>`);
+  return on ? html + custTimeline(c) : state.tabs.cust==='communications'?html+conversationPanel(c):html;
 };
 ROUTES['customer:after'] = (prev => id => {
   if (prev) prev(id);
@@ -6651,7 +6694,7 @@ function linkedQuotePanel(l){
   ${history.length?`<details class="mt"><summary>Quote history · ${history.length}</summary>${history.map(h=>`<div class="dealLine"><span>${esc(h.date?fDate(h.date):'—')} ${h.id===l.nexisQuoteId?' · Selected':h.current?' · Current':''}</span><b>${money2(h.amount)}</b></div>`).join('')}</details>`:''}</div></section>`;
 }
 function dealMenu(tab,tasks,files){
-  const items=[['overview','Overview'],['activity','Activity'],['tasks','Tasks · '+tasks],['scope','Proposals & projects'],['files','Files · '+files]];
+  const items=[['overview','Overview'],['communications','Communications'],['activity','Activity'],['tasks','Tasks · '+tasks],['scope','Proposals & projects'],['files','Files · '+files]];
   if(canRates())items.push(['costs','Financials']);
   return '<div class="tabs dealNav">'+items.map(([k,label])=>`<button data-act="tab" data-t="deal" data-v="${k}" aria-pressed="${k===tab}" class="${k===tab?'on':''}">${label}</button>`).join('')+'</div>';
 }
@@ -6702,6 +6745,7 @@ ROUTES.deal = id => {
       <div class="grid g4 mb deal-hl">${kpi('Open tasks',tasks.length)}${kpi('In this stage', `${daysIn(l)}d`, `limit ${stageLimit(l)}d`)}${kpi('Last activity', lastAct ? shortDay(ymd(new Date(lastAct.ts))) : '—', lastAct ? esc(lastAct.title).slice(0, 28) : '')}${kpi('Created', l.createdAt ? shortDay(ymd(new Date(l.createdAt))) : '—', esc(srcEN(l.source) || ''))}</div>
       ${l.notes ? `<div class="card mb"><div class="card-h"><h3>Description</h3></div><div class="card-b small" style="white-space:pre-wrap">${esc(l.notes)}</div></div>` : ''}
       <div class="card"><div class="card-h"><h3>Recent activity</h3><button class="btn sm ghost" data-act="tab" data-t="deal" data-v="activity">See all</button></div><div class="card-b tl">${recent.map(evRow).join('') || '<div class="empty">No activity yet.</div>'}</div></div>`
+    : tab==='communications'?conversationPanel(c,l)
     : tab==='tasks'?`<button class="btn primary mb" data-act="dealCompose" data-k="task">＋ Add task</button>
     ${box('Open tasks', tasks.length, tasks.map(t => `<label class="check pv-task ${t.due && t.due < ymd(new Date()) ? 'late' : ''}"><input type="checkbox" data-act="dealTaskDone" data-id="${t.id}"><span>${esc(t.title)}${t.due ? ` <span class="small muted">· ${shortDay(t.due)}</span>` : ''}</span></label>`).join('') || '<div class="small muted">No open tasks.</div>')}`
     : tab==='scope'?`<p class="small muted">Only records linked to this deal appear here.</p>
@@ -13784,6 +13828,7 @@ function repRecord(r){
     <details><summary>Photos · ${pics.length}</summary>
     <label class="btn" role="button" tabindex="0">Choose photos<input type="file" accept="image/*" multiple hidden data-doc-upload="lead" data-id="${id}"></label>
     ${pics.map(d=>`<button class="linkbtn" data-act="docOpen" data-kind="lead" data-id="${id}" data-doc="${esc(d.id)}">${esc(d.name)}</button>`).join('')}</details>
+    <details><summary>My communications</summary>${conversationPanel(cust(r.customerId),r,true)}</details>
     <details><summary>My recent updates</summary>${(r.history||[]).filter(h=>h.repId===cloud.techId).slice(0,10).map(h=>`<p class="small"><b>${esc(fDT(h.ts))}</b><br>${esc(h.text)}</p>`).join('')||'No updates yet.'}</details></div>`;
 }
 ACT.repUpdate=el=>{
