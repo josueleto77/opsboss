@@ -9044,7 +9044,15 @@ function ownerOverview() {
   const pending=salesQueueContext().proposals.filter(({e})=>divOK(e) && !e.pendingEmail && salesFocus(e).expiring);
   const jobs=db.jobs.filter(j=>divOK(j) && !j.archived && j.status!=='cancelled');
   const blocked=jobs.filter(j=>!isDone(j) && blockersOf(j).length);
-  const losses=jobs.map(j=>({j,profit:finOf(j).gross})).filter(x=>x.profit<-.005).sort((a,b)=>a.profit-b.profit);
+  const projects=jobs.map(j=>({j,F:finOf(j)}));
+  const groups=divisionResults(projects);
+  const gross=sumBy(groups,g=>g.gross), revenue=sumBy(groups,g=>g.revenue);
+  const invoices=openInvoices(db.invoices.filter(divOK));
+  const ar=receivableSummary(invoices,projects).total;
+  const overdue=sumBy(invoices.filter(i=>invStatus(i)==='overdue'),invBal);
+  const commissions=db.jobs.filter(divOK).flatMap(j=>commsOf(j));
+  const commissionTotal=status=>sumBy(commissions.filter(c=>c.status===status),c=>Math.round(num(c.amount)*100))/100;
+  const losses=projects.map(({j,F})=>({j,profit:F.gross})).filter(x=>x.profit<-.005).sort((a,b)=>a.profit-b.profit);
   const team=ownerWorkload(db.tasks||[],range,ymd(new Date()));
   const late=sumBy(team,r=>r.late);
   const tile=(route,label,value,note)=>`<a href="#/${route}"><span>${label}</span><strong>${esc(String(value))}</strong><small>${esc(note)} →</small></a>`;
@@ -9052,9 +9060,18 @@ function ownerOverview() {
   const jobLink=(j,note)=>`<a href="#/job/${encodeURIComponent(j.id)}">${esc(j.number)} · ${esc(j.title)} · ${esc(note)}</a>`;
   return `<section class="priority-strip owner-overview mb"><header class="row" style="justify-content:space-between"><h2>Owner overview</h2>
     <select aria-label="Owner report period" class="inp" style="width:auto" data-act-input="ownerRange">${HM_PERIODS.map(([k,label])=>`<option value="${k}" ${period===k?'selected':''}>${label}</option>`).join('')}</select></header>
-    <p class="small muted">Period applies to approvals and completed tasks. Other indicators show current conditions.</p>
+    <p class="small muted">The date range covers approved sales and completed tasks. Balances and projections reflect the current service filter.</p>
     <div>${tile('estimates','Approved contracts',money2(sumBy(deals,e=>estTotal(e))),deals.length+' approved · '+pending.length+' expiring within 3 days')}
-    ${tile('jobs','Blocked projects',blocked.length,jobs.filter(j=>!isDone(j)).length+' active projects')}
+    ${tile('finance','Projected gross profit',money2(gross),revenue>0?pct2(gross/revenue)+' margin':'No contract revenue')}
+    ${tile('invoices','Outstanding invoices',money2(ar),money2(overdue)+' overdue')}
+    ${tile('commissions','Approved, unpaid commissions',money2(commissionTotal('approved')),money2(commissionTotal('paid'))+' paid to date')}
+    </div>
+    <section class="ownerServices"><h3>Projected profit by service</h3>
+    ${groups.map(g=>`<article><div><b>${esc(DIV[g.key]?.name||g.key)}</b><small>${g.count} ${g.count===1?'project':'projects'} · ${money2(g.revenue)} contracted</small></div>
+      <div class="ownerTrack" aria-hidden="true"><i class="${g.gross<0?'negative':''}" style="width:${Math.min(100,100*Math.abs(g.gross)/Math.max(1,...groups.map(x=>Math.abs(x.gross))))}%"></i></div>
+      <div><b class="${g.gross<0?'down':''}">${money2(g.gross)}</b><small>${g.revenue>0?pct2(g.gross/g.revenue)+' margin':'Margin unavailable'}</small></div></article>`).join('')||'<p class="muted">No projects for this service yet.</p>'}
+    ${groups.length?'<p class="small muted">Each project counts once under its primary service. Excludes archived and cancelled projects.</p>':''}</section>
+    <div>${tile('jobs','Blocked projects',blocked.length,jobs.filter(j=>!isDone(j)).length+' active projects')}
     ${tile('finance','Projected losses',money2(-sumBy(losses,x=>x.profit)||0),losses.length+' projects at risk')}
     ${tile('tasks','Overdue tasks · all services',late,sumBy(team,r=>r.done)+' completed in period')}</div>
     ${list('Proposals expiring soon',pending.map(({e})=>`<a href="#/estimate/${encodeURIComponent(e.id)}">${esc(e.number)} · ${esc(cust(e.customerId).name)} · ${esc(salesFocus(e).label)}</a>`))}
