@@ -527,7 +527,10 @@ const ROLE_DENY = {
   ops: ['accounting', 'commissions', 'audit'], purchasing: ['accounting', 'commissions', 'audit'],
   ops_manager: ['accounting', 'commissions', 'audit'],
 };
-const routeAllowed = r => { if(r==='reminders')return true; if(compactRole())return compactAllowed(r); if(["coverage","photoSetup"].includes(r))return canAdmin(); if (PROP_ROUTES.includes(r) && !propsOn()) return false; if (r === 'companies' || r === 'platform' || r === 'agency') return cloud.on && (cloud.platform || cloud.superadmin); if (r === 'mydocs') return !cloud.on || ['tech', 'sub'].includes(cloud.role); if (r === 'compdocs') return !cloud.on || ['owner', 'admin', 'ops', 'ops_manager', 'office', 'finance'].includes(cloud.role); if (r === 'setup') return !cloud.on || ['owner', 'admin'].includes(cloud.role); if (r === 'mycomm') return cloud.on ? cloud.role === 'sales' || (!!cloud.techId && !['tech', 'sub'].includes(cloud.role)) : false; if (!cloud.on || !cloud.role) return true; const a = roleAllowList(); if (a) return a.includes(r); return !(ROLE_DENY[cloud.role] || []).includes(r); };
+const routeAllowed = r => {
+  if(['subs','salesReps'].includes(r))return routeAllowed('team');
+  if(['salesRank','salesTotal'].includes(r))return !cloud.on||cloud.role==='sales'&&r==='salesRank'||['owner','admin','sales_manager','ops','ops_manager','finance'].includes(cloud.role)&&routeAllowed('reports');
+   if(r==='reminders')return true; if(compactRole())return compactAllowed(r); if(["coverage","photoSetup"].includes(r))return canAdmin(); if (PROP_ROUTES.includes(r) && !propsOn()) return false; if (r === 'companies' || r === 'platform' || r === 'agency') return cloud.on && (cloud.platform || cloud.superadmin); if (r === 'mydocs') return !cloud.on || ['tech', 'sub'].includes(cloud.role); if (r === 'compdocs') return !cloud.on || ['owner', 'admin', 'ops', 'ops_manager', 'office', 'finance'].includes(cloud.role); if (r === 'setup') return !cloud.on || ['owner', 'admin'].includes(cloud.role); if (r === 'mycomm') return cloud.on ? cloud.role === 'sales' || (!!cloud.techId && !['tech', 'sub'].includes(cloud.role)) : false; if (!cloud.on || !cloud.role) return true; const a = roleAllowList(); if (a) return a.includes(r); return !(ROLE_DENY[cloud.role] || []).includes(r); };
 function render() {
   leadTaskIdx = null;
   const [route, id] = (location.hash.slice(2).split('?')[0] || 'home').split('/');
@@ -538,6 +541,7 @@ function render() {
     $('#view').innerHTML=compactPage(route,id);
     if($('#assignedSearch'))filterWork();
     if(compactAllowed(route)){
+      if(route==='salesRank')loadSales(true);
       if(route==='mycomm')ROUTES['mycomm:after']();
       if(route==='integrations')integLoad();
       if(route==='schedule'||route==='calendar')personalGoogle();
@@ -2454,9 +2458,9 @@ ROUTES.pricebook = () => {
 ROUTES.team = group => {
   const filterGroup=Object.hasOwn(teamGroups,group);
   const people=db.techs.filter(t => filterGroup?teamGroup(t)===group:state.div === 'all' || t.division === state.div);
-  const others=filterGroup&&canAdmin()?(cloud.members||[]).filter(m=>m.email&&teamGroup(m)===group&&!db.techs.some(t=>t.email?.toLowerCase()===m.email.toLowerCase())):[];
+  const others=canAdmin()?(cloud.members||[]).filter(m=>m.role!=='customer'&&m.email&&(!filterGroup||teamGroup(m)===group)&&!db.techs.some(t=>t.email?.toLowerCase()===m.email.toLowerCase())):[];
   const ws = weekStart(new Date());
-  return head(filterGroup?teamGroups[group]:'Team', 'People, app access and this week’s workload', `${canAdmin() && cloud.on ? '<button class="btn" data-act="inviteUser">✉ Invite user</button>' : ''}<button class="btn primary" data-act="newTech">＋ Team member</button>`) + `<div class="grid g3">${others.map(m=>`<div class="card"><div class="card-b"><b>${esc(m.name||m.email)}</b><p>${esc(ROLE_LABEL[m.role]||m.role)}</p>${esc(m.email)}</div></div>`).join('')+(people.length||others.length?'':'<div class="empty">No members in this group yet.</div>')+people.map(t => {
+  return head(filterGroup?teamGroups[group]:'Users', 'People, app access and this week’s workload', `${canAdmin() && cloud.on ? '<button class="btn" data-act="inviteUser">✉ Invite user</button>' : ''}<button class="btn primary" data-act="newTech">＋ Team member</button>`) + userGroups() + `<div class="grid g3">${others.map(m=>`<div class="card"><div class="card-b"><b>${esc(m.name||m.email)}</b><p>${esc(ROLE_LABEL[m.role]||m.role)}</p>${esc(m.email)}</div></div>`).join('')+(people.length||others.length?'':'<div class="empty">No members in this group yet.</div>')+people.map(t => {
     const wk = db.jobs.filter(j => j.techIds.includes(t.id) && j.start && new Date(j.start) >= ws && new Date(j.start) < addDays(ws, 7)), hrs = wk.reduce((s, j) => s + num(j.duration), 0);
     const today = db.jobs.filter(j => j.techIds.includes(t.id) && j.start && sameDay(j.start, new Date()));
     const cur = today.find(j => ['enroute', 'inprogress'].includes(j.status));
@@ -3221,7 +3225,7 @@ function renderUserBox() {
   } else if (CFG.url) b.innerHTML = `<div class="me-box"><span class="me-av" aria-hidden="true">D</span><div class="me-txt"><div class="me-name">Demo mode</div><div class="me-role"><button class="btn ghost sm" data-act="exitDemo" style="padding:0;min-height:0">Sign in</button></div></div><div class="me-acts">${theme}</div></div>`;
   else b.innerHTML = `<div class="me-box"><div class="me-txt"></div><div class="me-acts">${theme}</div></div>`;
 }
-function start() { p3Init(); p4Init(); setTimeout(() => permitSweep().then(rebateSweep).catch(() => {}), 4000); if (!window.__psTimer) window.__psTimer = setInterval(() => permitSweep().then(rebateSweep).catch(() => {}), 600000); if (cloud.on) { setTimeout(() => { uqRefresh(); uqFlush(); }, 2500); if (!window.__uqTimer) window.__uqTimer = setInterval(() => uqFlush(), 120000); } if (cloud.on) cloud.sb.from('opsboss_members').select('name,email,role').then(({ data }) => { cloud.members = data || []; renderUserBox(); if(location.hash.startsWith("#/team/"))render(); }); setTimeout(alertScan, 4000); if (!window.__alTimer) window.__alTimer = setInterval(alertScan, 30 * 60 * 1000); renderUserBox(); renderInstall(); render(); setTimeout(processPortal, 1200); setTimeout(processGhlLeads, 1400); setTimeout(wfTimers, 1500); if (!window.__wfTimer) window.__wfTimer = setInterval(wfTimers, 60 * 1000); }
+function start() { p3Init(); p4Init(); setTimeout(() => permitSweep().then(rebateSweep).catch(() => {}), 4000); if (!window.__psTimer) window.__psTimer = setInterval(() => permitSweep().then(rebateSweep).catch(() => {}), 600000); if (cloud.on) { setTimeout(() => { uqRefresh(); uqFlush(); }, 2500); if (!window.__uqTimer) window.__uqTimer = setInterval(() => uqFlush(), 120000); } if (cloud.on) cloud.sb.from('opsboss_members').select('name,email,role').then(({ data }) => { cloud.members = data || []; renderUserBox(); if(/^#\/(team|salesReps|subs)/.test(location.hash))render(); }); setTimeout(alertScan, 4000); if (!window.__alTimer) window.__alTimer = setInterval(alertScan, 30 * 60 * 1000); renderUserBox(); renderInstall(); render(); setTimeout(processPortal, 1200); setTimeout(processGhlLeads, 1400); setTimeout(wfTimers, 1500); if (!window.__wfTimer) window.__wfTimer = setInterval(wfTimers, 60 * 1000); }
 function authScreen(mode = 'login', msg = '', kind = 'bad') {
   const el = $('#auth'); el.hidden = false;
   const logo = `<div class="logo" style="width:44px;height:44px">${LOGO_GLYPH}</div>`;
@@ -8985,7 +8989,9 @@ const NAV_GROUPS = [
   { k: 'money', label: 'Money', ic: 'dollar', items: ['money', 'finance', 'accounting', 'exceptions', 'purchasing', 'commissions', 'mycomm', 'plans', 'rebates'] },
   { k: 'marketing', label: 'Marketing', ic: 'megaphone', items: ['leads', 'workflows', 'quote', 'tools'] },
   { k: 'reporting', label: 'Reporting', ic: 'chart', items: ['dashboard', 'boards', 'reports', 'runs', 'audit'] },
-  { k: 'team', label: 'Team', ic: 'team', items: ['team', 'field', 'permits', 'service', 'compdocs', 'mydocs', 'setup', 'settings', 'platform', 'companies'] },
+  {k:'operations',label:'Operations',ic:'briefcase',items:['field','permits','service','compdocs','subs']},
+  {k:'sales',label:'Sales',ic:'chart',items:['salesReps','salesRank','salesTotal']},
+  {k:'team',label:'Teams',ic:'team',items:['team','mydocs','setup','settings','platform','companies']},
 ];
 const NAV_PARENT = { deal: 'pipeline', workflow: 'workflows', pipelinesEdit: 'pipeline', sheet: 'jobs', customer: 'customers', lead: 'leads', estimate: 'estimates', job: 'jobs', invoice: 'invoices', photos: 'field', wo: 'field', ticket: 'service', duplicates: 'customers', proposal: 'quote' };
 const navOK = r => (r==='estimates' && nexisProposals()) || (ROUTES[r] || r === 'money') && routeAllowed(r);
@@ -10354,7 +10360,7 @@ ROUTES.integrations = () => {
   const list = integFor(), me_ = list.filter(x => x.scope === 'me'), co = list.filter(x => x.scope === 'co');
   return head('Integrations', 'Connect the tools you already use. One click to connect, one click to disconnect.') +
     (!cloud.on ? '<div class="card mb"><div class="card-b small">Sign in to connect your accounts. In demo mode nothing is connected.</div></div>' : '') +
-    `<h3 class="in-h">Your accounts</h3><div class="in-grid">${me_.map(integCard).join('')}</div>` +
+    googleSteps()+`<h3 class="in-h">Your accounts</h3><div class="in-grid">${me_.map(integCard).join('')}</div>` +
     (co.length ? `<h3 class="in-h">Company accounts</h3><div class="in-grid">${co.map(integCard).join('')}</div>` : '') +
     `<p class="small muted mt">Connections use each service’s own sign-in page — Tasquill never sees your passwords. Access tokens are stored encrypted on the server and can be removed any time with Disconnect.</p>`;
 };
@@ -10410,7 +10416,7 @@ ACT.integOff = el => {
 };
 { const _gd = ACT.gcalDisconnect; ACT.gcalDisconnect = () => { _gd(); const ok = $('#cfYes'); if (ok) { const f = ok.onclick; ok.onclick = async () => { await f(); setTimeout(integLoad, 600); }; } }; }
 NAV_LABEL.integrations = 'Integrations'; NAV_ICON.integrations = 'plug';
-{ const g = NAV_GROUPS.find(x => x.k === 'team'); if (g && !g.items.includes('integrations')) g.items.splice(g.items.indexOf('settings') + 1, 0, 'integrations'); }
+NAV_PARENT.integrations='settings';
 ['sub', 'sales', 'sales_manager', 'marketing', 'scheduler'].forEach(r => { if (ROLE_ALLOW[r] && !ROLE_ALLOW[r].includes('integrations')) ROLE_ALLOW[r].push('integrations'); });
 
 // Correo al cliente desde el Gmail/Outlook de la persona (o desde su app de correo si no hay ninguno conectado). Queda en el historial.
@@ -12386,9 +12392,12 @@ function portalChrome() {
 const APP_CATS = [
   ['Insights & Productivity', [['home', 'Dashboard', 'home'], ['dashboard', 'Business dashboard', 'chart'], ['schedule', 'Calendar', 'calendar'], ['tasks', 'Tasks', 'checkSquare'], ['mywork', 'My Work', 'star'], ['reports', 'Reports', 'chart'], ['@ai', 'Ask AI', 'sparkle']]],
   ['Communication', [['@chats', 'Conversations', 'chat'], ['@call', 'Dialer', 'phone'], ['customers', 'Contacts', 'users'], ['alerts', 'Notifications', 'bell']]],
-  ['Sales & Operations', [['estimates', 'Proposals', 'file'], ['invoices', 'Invoices', 'receipt'], ['pricebook', 'Products', 'book'], ['pipeline', 'Opportunities', 'pipeline'], ['leads', 'Leads', 'userPlus'], ['jobs', 'Projects', 'briefcase'], ['field', 'Field work orders', 'form'], ['permits', 'Permits', 'shield'], ['service', 'Service', 'settings'], ['plans', 'Memberships', 'clock'], ['purchasing', 'Purchasing', 'dollar'], ['tools', 'Calculators', 'code'], ['rebates', 'Rebates', 'star'], ['compdocs', 'Documents', 'file'], ['mydocs', 'My documents', 'file']]],
+  ['Projects & products', [['estimates', 'Proposals', 'file'], ['invoices', 'Invoices', 'receipt'], ['pricebook', 'Products', 'book'], ['pipeline', 'Opportunities', 'pipeline'], ['leads', 'Leads', 'userPlus'], ['jobs', 'Projects', 'briefcase'], ['plans', 'Memberships', 'clock'], ['purchasing', 'Purchasing', 'dollar'], ['tools', 'Calculators', 'code'], ['rebates', 'Rebates', 'star'], ['mydocs', 'My documents', 'file']]],
+  ['Operations', [['field','Field work orders','form'],['permits','Permits & inspections','shield'],['service','Service & warranties','settings'],['compdocs','Company documents','file'],['subs','Subs','team']]],
+  ['Sales', [['salesReps','Sales reps','users'],['salesRank','Sales ranking','chart'],['salesTotal','Total sales','dollar']]],
+  ['Teams', [['team','Users','team']]],
   ['Marketing & Growth', [['workflows', 'Campaigns & workflows', 'megaphone'], ['runs', 'Automation log', 'clock']]],
-  ['Business', [['money', 'Money overview', 'dollar'], ['finance', 'Finance', 'dollar'], ['accounting', 'Accounting', 'book'], ['commissions', 'Commissions', 'dollar'], ['mycomm', 'My commissions', 'dollar'], ['boards', 'Team dashboards', 'chart'], ['team', 'Team', 'team'], ['integrations', 'Integrations', 'globe'], ['settings', 'Settings', 'settings'], ['platform', 'Companies', 'globe']]],
+  ['Business', [['money', 'Money overview', 'dollar'], ['finance', 'Finance', 'dollar'], ['accounting', 'Accounting', 'book'], ['commissions', 'Commissions', 'dollar'], ['mycomm', 'My commissions', 'dollar'], ['boards', 'Team dashboards', 'chart'], ['settings', 'Settings', 'settings'], ['platform', 'Companies', 'globe']]],
 ];
 const appOK = k => k === '@ai' ? true : k === '@chats' ? chatAllowed() : k === '@call' ? navOK('customers') : navOK(k);
 function appsAll() {
@@ -12614,7 +12623,7 @@ const SET_SOON = { email: 'Email Services', phone: 'Phone System', whatsapp: 'Wh
 function setNavGroups() {
   const g = [
     ['My business', [['bizprofile', 'Business Profile', 'home'], ['myprofile', 'My Profile', 'users'], ['settings', 'Company & billing', 'settings'], ['coverage','Warranty packages','shield'], ['photoSetup','Required photos','camera'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield'], ['pipelinesEdit', 'Opportunities & Pipelines', 'pipeline']]],
-    ['Business services', [['integrations', 'Calendars & accounts', 'calendar'], ['setsoon/email', 'Email Services', 'mail'], ['setsoon/phone', 'Phone System', 'phone'], ['setsoon/whatsapp', 'WhatsApp', 'chat']]],
+    ['Business services', [['integrations', 'Gmail, Calendar & integrations', 'calendar'], ['setsoon/phone', 'Phone System', 'phone'], ['setsoon/whatsapp', 'WhatsApp', 'chat']]],
     ['Other settings', [['setsoon/fields', 'Custom Fields', 'form'], ['setsoon/values', 'Custom Values', 'form'], ['setsoon/import', 'Import Data', 'file'], ['setsoon/tags', 'Tags', 'star'], ['setsoon/scoring', 'Manage Scoring', 'chart'], ['setsoon/objects', 'Objects', 'book'], ['setsoon/domains', 'Domains & URL Redirects', 'globe'], ['setsoon/tracking', 'External Tracking', 'code'], ['setsoon/brand', 'Brand Boards', 'star'], ['setsoon/labs', 'Labs', 'sparkle']]],
   ];
   if (isAgency() && cloud.on) g.push(['Tasquill agency', [['agency', 'Agency View', 'globe'], ['audit', 'Audit Logs', 'clock']]]);
@@ -12713,7 +12722,7 @@ ACT.pfSave = async () => {
 ACT.meProfile = () => { location.hash = '#/myprofile'; };
 
 // ── Users: el equipo con acceso; perfiles para owner/admin y roles autorizados ──
-ROUTES.users = () => setWrap('users', head('Users', 'Everyone with access to ' + esc(coInfo().name), canAdmin() ? '<a class="btn" href="#/settings">✉ Invite or change roles</a>' : '') + `<div class="card"><div id="usersBox" class="card-b"><span class="small muted">${cloud.on ? 'Loading…' : 'Sign in to see your team.'}</span></div></div>`
+ROUTES.users = () => setWrap('users', userGroups()+head('Users', 'Everyone with access to ' + esc(coInfo().name), canAdmin() ? '<a class="btn" href="#/settings">✉ Invite or change roles</a>' : '') + `<div class="card"><div id="usersBox" class="card-b"><span class="small muted">${cloud.on ? 'Loading…' : 'Sign in to see your team.'}</span></div></div>`
   + (canSeeProfiles() ? '' : '<p class="small muted mt">Ask the owner if you need to see your teammates’ profiles.</p>'));
 ROUTES['users:after'] = async () => {
   const box = $('#usersBox'); if (!box || !cloud.on) return;
@@ -13757,16 +13766,77 @@ ACT.pkgSave=el=>{
   else (s.photoReqs||={})[k]=rows;
   save();box.outerHTML=packageList(w,k).replace('<details ','<details open ');toast('Package saved');
 };
-const teamGroups={sales:'Sales Reps',sub:'Subs',ops:'Ops'};
+function userGroups(){
+  if(!navOK('team'))return '';
+  return '<nav class="deptTabs mb" aria-label="User groups">'+[['','All users'],...Object.entries(teamGroups)].map(([k,name])=>{
+    const href='#/team'+(k?'/'+k:'');
+    return `<a href="${href}" class="btn sm ${location.hash===href?'primary':''}">${name}</a>`;
+  }).join('')+'</nav>';
+}
+function googleSteps(){
+  return `<details class="card card-b mb setupGoogle"><summary>Google Calendar & Gmail · Setup guide</summary>
+  <ol><li>Choose Connect Google Calendar below. Sign in with your work account and approve access.</li>
+  <li>Choose Sync now and check an assigned visit in <a href="https://calendar.google.com/" target="_blank" rel="noopener">Google Calendar</a>. Busy times appear on the dispatch board.</li>
+  ${!compactRole()||isSales()?'<li>Connect Gmail separately. Send a test email to yourself from a contact and check <a href="https://mail.google.com/" target="_blank" rel="noopener">Sent</a>. Gmail sends email only. Incoming replies stay in Gmail.</li>':''}</ol>
+  ${cloud.platform||cloud.superadmin?`<details><summary>Platform setup · only if Connect is missing</summary><ol>
+  <li>Use the existing Tasquill project or <a href="https://console.cloud.google.com/projectcreate">create a project</a>. Enable <a href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com">Calendar</a>, <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com">Gmail</a> and optionally <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com">Drive</a>.</li>
+  <li>Set <a href="https://console.cloud.google.com/auth/overview">Google Auth</a> branding to Tasquill, tasquill.com and your support email. Choose <a href="https://console.cloud.google.com/auth/audience">External</a>, add test users and complete verification before public use if requested.</li>
+  <li>In <a href="https://console.cloud.google.com/auth/scopes">Data Access</a> add openid and https://www.googleapis.com/auth/ scopes for userinfo.email, calendar.events, calendar.freebusy and gmail.send.</li>
+  <li>Create a <a href="https://console.cloud.google.com/auth/clients/create">Web application client</a> with origin https://tasquill.com and both redirects
+  <code>${esc(CFG.url)}/functions/v1/opsboss-gcal</code><code>${esc(CFG.url)}/functions/v1/opsboss-connect</code></li>
+  <li>Store GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in <a href="https://supabase.com/dashboard/project/nkmgpsbqmqwlsaxtbgaq/functions/secrets">Supabase Secrets</a>. Never paste secrets into chat. Return here and connect each account.</li></ol></details>`:''}</details>`;
+}
+function salesBoard(rows,rank){
+  const sorted=rows.filter(x=>x.rep).sort((a,b)=>b.amount-a.amount||b.wins-a.wins||a.rep.localeCompare(b.rep));
+  const amount=sumBy(rows,x=>num(x.amount)),wins=sumBy(rows,x=>num(x.wins)),missing=sumBy(rows.filter(x=>!x.rep),x=>num(x.wins));
+  let place=0;
+  return `<div class="grid g3 mb">${kpi('Total sales',money2(amount))}${kpi('Won deals',wins)}${kpi('Average sale',wins?money2(amount/wins):'—')}</div>
+  ${missing?'<p class="small muted">'+missing+' won deals included in totals have no linked seller. They are excluded from ranking.</p>':''}
+  <div class="card card-b"><h3>${rank?'Sales ranking':'Sales by seller'}</h3>
+  ${[...sorted,...(rank?[]:rows.filter(x=>!x.rep))].map((x,i)=>{
+    if(!i||+x.amount!==+sorted[i-1]?.amount)place=i+1;
+    return `<div class="salesLine">${rank?'<b>#'+place+'</b>':''}<div><b>${esc(x.rep||'Unassigned or unmatched')}</b><div class="small muted">${num(x.wins)} won</div></div><strong>${money2(num(x.amount))}</strong></div>`;
+  }).join('')||'<p>No ranked sellers yet.</p>'}</div>`;
+}
+function localSales(){
+  const demo=new Map();
+  for(const l of db.leads.filter(x=>!x.archived&&x.stage==='won')){
+    const t=tech(l.owner),k=t?.id||'',x=demo.get(k)||{rep:t?.name||'',wins:0,amount:0};
+    x.wins++;x.amount+=num(l.value);demo.set(k,x);
+  }
+  return [...demo.values()];
+}
+function salesPage(rank){
+  return head(rank?'Sales ranking':'Total sales','All dates · Won stage · current owner · all services')+
+    '<nav class="deptTabs mb"><a class="btn sm" href="#/salesRank">Sales ranking</a>'+(!compactRole()?'<a class="btn sm" href="#/salesTotal">Total sales</a>':'')+'</nav>'+
+    '<section id="salesResults" aria-live="polite">'+(cloud.on?'Loading sales…':salesBoard(localSales(),rank))+'</section>';
+}
+async function loadSales(rank){
+  const box=$('#salesResults');if(!box||!cloud.on)return;
+  try{
+    const {data,error}=await cloud.sb.rpc('tasquill_sales_summary');
+    if(error||!Array.isArray(data))throw Error();
+    if(box.isConnected)box.innerHTML=salesBoard(data,rank);
+  }catch{if(box.isConnected)box.innerHTML=compactRole()?'<p class="muted">Shared rankings are awaiting activation.</p>':'<p class="small muted">Based on deals visible in your account.</p>'+salesBoard(localSales(),rank)}
+}
+ROUTES.salesRank=()=>salesPage(true);
+ROUTES.salesTotal=()=>salesPage(false);
+ROUTES['salesRank:after']=()=>loadSales(true);
+ROUTES['salesTotal:after']=()=>loadSales(false);
+ROUTES.salesReps=()=>ROUTES.team('sales');
+ROUTES.subs=()=>ROUTES.team('sub');
+Object.assign(NAV_LABEL,{team:'Users',field:'Field work orders',permits:'Permits & inspections',service:'Service & warranties',salesRank:'Sales ranking',salesTotal:'Total sales',salesReps:'Sales reps',subs:'Subs'});
+ROUTES['salesReps:after']=ROUTES['subs:after']=ROUTES['team:after'];
+const teamGroups={sub:'Subs',ops:'Operations team',sales:'Sales team'};
 function teamGroup(t){
   const access=t.email&&(cloud.members||[]).find(m=>m.email&&m.email.toLowerCase()===t.email.toLowerCase());
   const role=String(access?.role||t.role||'').toLowerCase();
   return /^(sub|contractor|subcontractor)\b/.test(role)||(!access&&t.contractor)?'sub':/sales|setter|closer|representative|^rep$/.test(role)?'sales':
-    /ops|operation|office|scheduler|permit|project manager|dispatcher|purchasing/.test(role)?'ops':'';
+    'ops';
 }
 function teamLinks(){
   return (canAdmin()?`<a href="#/team" data-act="teamPlus"><span>＋ Add member</span></a>`:'')+
-    Object.entries(teamGroups).map(([k,v])=>`<a href="#/team/${k}"><span>${v}</span></a>`).join('');
+    '';
 }
 ACT.teamPlus=()=>{if(canAdmin())cloud.on?inviteModal(null):techModal()};
 
@@ -13794,7 +13864,7 @@ function repReport(rows){
     else if(workFlags(r).won)entry.won++;else entry.lost++;
     services.set(key,entry);
   }
-  return head('My reports','All dates · currently assigned deals','<a class="btn" href="#/leads">My leads</a>')+
+  return head('My reports','All dates · currently assigned deals','<a class="btn primary" href="#/salesRank">Sales ranking</a> <a class="btn" href="#/leads">My leads</a>')+
     `<div class="grid g4 mb">${kpi('Open deals',open.length,money(sumBy(open,r=>r.value))+' pipeline')+kpi('Won',won.length,money(sumBy(won,r=>r.value))+' won')+kpi('Lost',lost,'Closed without a sale')+kpi('Close rate',won.length+lost?pct2(won.length/(won.length+lost)):'—','Won ÷ closed deals')}</div>
     <div class="card card-b"><h3>My pipeline by service</h3>${[...services].map(([key,x])=>`<div class="dealLine"><div><b>${esc(projectServices[key]||'Other')}</b><div class="small muted">${x.open} open · ${x.won} won · ${x.lost} lost</div></div><strong>${money(x.value)} open</strong></div>`).join('')||'No assignments yet.'}</div>`;
 }
@@ -13936,6 +14006,7 @@ function compactTabs(){
   return tabs.filter(([r])=>!(ROLE_DENY[cloud.role]||[]).includes(r)).concat([['integrations','Settings','settings']]);
 }
 function compactAllowed(r){
+  if(r==='salesRank')return isSales();
   if(r==='reminders')return true;
   if((ROLE_DENY[cloud.role]||[]).includes(r))return false;
   if(r==='calendar')return compactAllowed('schedule');
@@ -13946,7 +14017,8 @@ function compactAllowed(r){
 }
 function compactNav(){
   const links=compactTabs().map(([r,label,ic])=>`<a href="#/${r}" class="${(navParse(location.hash).r===r||(r==="home"&&["job","photos","jobs"].includes(navParse(location.hash).r))||(r==='leads'&&['home','pipeline','deal','mywork'].includes(navParse(location.hash).r)))?'active on':''}">${ico(ic)}<span>${label}</span></a>`).join('');
-  $('#nav').innerHTML=links;$('#tabbar').innerHTML=links;
+  const rank=isSales()?'<a href="#/salesRank">'+ico('chart')+'<span>Sales ranking</span></a>':'';
+  $('#nav').innerHTML=links+rank;$('#tabbar').innerHTML=links;
 }
 function crewActive(j){return !j.ops?.closed&&!['completed','cancelled','canceled'].includes(j.status)}
 function crewJob(id,perm='job'){
@@ -14113,8 +14185,9 @@ function compactPage(route,id){
   if(route==='reminders')return reminderPage();
   const sales=isSales(), denied=head('Not available','This page is outside your assignments.','<a href="#/home" class="btn">My work</a>');
   if(!compactAllowed(route))return denied;
-  if(route==='integrations')return head('Settings','Personal connections',appInstall())+
+  if(route==='integrations')return head('Settings','Personal connections',appInstall())+googleSteps()+
     '<div class="in-grid">'+integFor().map(integCard).join('')+'</div><button class="btn mt" data-act="signOut">Sign out</button>';
+  if(route==='salesRank')return salesPage(true);
   if(route==='mycomm')return ROUTES.mycomm();
   if(route==='schedule'||route==='calendar')return workCalendar();
   if(!cloud.techId)return head('Profile needed','Ask an administrator to link your sign-in email to a Team member.');
@@ -14132,7 +14205,7 @@ function compactPage(route,id){
   if(sales)list.sort((a,b)=>Number(workFlags(b).due)-Number(workFlags(a).due)||Number(workFlags(b).open)-Number(workFlags(a).open)||String(repWhen(a)||'z').localeCompare(String(repWhen(b)||'z')));
   else list.sort((a,b)=>Number(workFlags(b).today)-Number(workFlags(a).today)||Number(workFlags(b).active)-Number(workFlags(a).active)||String(a.start||'z').localeCompare(String(b.start||'z')));
   return '<section class="workHub '+(sales?'repHub':'crewHub')+'">'+head(sales?(detail?'Deal details':'My leads'):(detail?'Work details':'My projects'),new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}),detail?'<a class="btn" href="#/home">Back to list</a>':sales?repPortalLink()+'<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>':'')+
-    (sales&&!detail?repStart(rows):'')+
+    (sales&&!detail?'<a class="btn sm mb" href="#/salesRank">Sales ranking →</a>'+repStart(rows):'')+
     (!detail&&list.length?`<div class="workTools"><label>${ico('search')}<input class="inp" id="assignedSearch" type="search" value="${esc(workFilter.q)}" placeholder="${sales?'Name, phone, city or service':'Customer, project or service'}" aria-label="Search my assignments"></label>
     <div class="workFilters">${filters.map(([k,label])=>`<button data-act="workFilter" data-filter="${k}" aria-pressed="${k===workFilter.tab}">${label} <b>${flags.filter(f=>f[k]).length}</b></button>`).join('')}</div></div>
     <div class="workLine workMeta"><span id="assignedCount" aria-live="polite"></span><span>${sales?'Due first':'Today first'}</span></div>
