@@ -180,7 +180,7 @@ Deno.serve(async (req) => {
       return json({ url: (ms ? MS_AUTH : GOOGLE_AUTH) + '?' + q });
     }
 
-    if (action === 'drive_upload') {
+    if (action === 'drive_upload' || action === 'drive_folders') {
       const c = await cfgGet(co, 'gdrive', who.id);
       if (!c?.refresh || c.broken) return json({ error: 'not_connected', message: 'Connect Google Drive in Integrations first.' }, 400);
       // El proyecto se lee con la sesión de la persona: solo puede copiar lo que ya puede ver.
@@ -191,19 +191,41 @@ Deno.serve(async (req) => {
       const [cust] = await fetch(`${SB_URL}/rest/v1/opsboss_records?company_id=eq.${co}&coll=eq.customers&id=eq.${encodeURIComponent(job.customerId || '')}&select=data`, { headers: { apikey: SB_ANON, Authorization: who.auth } }).then((r) => r.ok ? r.json() : []);
       const tok = await access(co, 'gdrive', who.id, c);
       const g = async (method: string, path: string, b?: BodyInit, ct = 'application/json') => { const r = await fetch('https://www.googleapis.com' + path, { method, headers: { Authorization: `Bearer ${tok}`, ...(b ? { 'Content-Type': ct } : {}) }, body: b }); const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(`Google Drive ${r.status}: ${d?.error?.message || ''}`); return d; };
-      const folder = async (name: string, parent?: string) => (await g('POST', '/drive/v3/files?fields=id', JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', ...(parent ? { parents: [parent] } : {}) }))).id as string;
-      const exists = async (id?: string) => { if (!id) return false; try { const f = await g('GET', `/drive/v3/files/${id}?fields=id,trashed`); return !f.trashed; } catch { return false; } };
-      if (!(await exists(c.folderId))) { c.folderId = await folder('Tasquill'); c.jobs = {}; }
-      c.jobs = c.jobs || {};
-      let jf = c.jobs[job.id] as Rec | undefined;
-      if (!jf || !(await exists(jf.id))) { jf = { id: await folder(`${job.number || 'Project'} · ${cust?.data?.name || ''}`.trim(), c.folderId), files: [] }; c.jobs[job.id] = jf; }
+      const ensure = async (name: string, key: string, parent?: string, prior?: string): Promise<string> => {
+        if (prior && /^[a-zA-Z0-9_-]+$/.test(prior)) {
+          try {
+            const old = await g('GET','/drive/v3/files/'+prior+'?fields=id,trashed,mimeType');
+            if (!old.trashed && old.mimeType==='application/vnd.google-apps.folder') return prior;
+          } catch(e) { if (!String(e).includes('Google Drive 404:')) throw e; }
+        }
+        const tag = encodeURIComponent(String(co)+':'+key).replaceAll("'","%27");
+        if (tag.length>115) throw Error('Folder reference too long');
+        const q = "trashed=false and mimeType='application/vnd.google-apps.folder' and appProperties has { key='tasquill' and value='"+tag+"' }"+(parent?" and '"+parent+"' in parents":"");
+        const found = await g('GET','/drive/v3/files?fields=files(id)&q='+encodeURIComponent(q));
+        if (found.files?.length) return found.files[0].id;
+        return (await g('POST','/drive/v3/files?fields=id',JSON.stringify({name,mimeType:'application/vnd.google-apps.folder',appProperties:{tasquill:tag},...(parent?{parents:[parent]}:{})}))).id;
+      };
+      if (!job.id || !job.customerId || !cust) return json({error:'Customer unavailable'},404);
+      c.folderId = await ensure('Tasquill','root',undefined,c.folderId);
+      c.jobs ||= {};
+      const prior = c.jobs[job.id];
+      const client = prior?.id ? undefined : await ensure(cust.data.name || 'Customer','c:'+job.customerId,c.folderId);
+      const id = await ensure([job.number || 'Project',job.title || cust.data.name].filter(Boolean).join(' · '),'j:'+job.id,client || c.folderId,prior?.id);
+      const jf: Rec = {id,files:prior?.id===id ? prior.files || [] : []};
+      c.jobs[job.id] = jf;
+      const sections = ['Contracts & proposals','Before photos','After photos','Permits & inspections','Plans & designs','Invoices & warranties','Project photos'];
+      const dirs = await Promise.all(sections.map((n,i)=>ensure(n,'s:'+i,id)));
+      if (action==='drive_folders') {
+        if (prior?.id!==id) await cfgSet(co,'gdrive',who.id,c);
+        return json({ok:true,folderUrl:'https://drive.google.com/drive/folders/'+id});
+      }
       const [coRow] = await fetch(`${SB_URL}/rest/v1/opsboss_companies?id=eq.${co}&select=is_home`, { headers: H }).then((r) => r.ok ? r.json() : []);
       const prefix = coRow?.is_home ? 'jobs/' : `${co}/`, shots = (job.reqPhotos || []).filter((s: Rec) => s.path && !s.pending && String(s.path).startsWith(prefix) && !jf!.files.includes(s.id + ':' + s.path)).slice(0, 40);
       let n = 0;
       for (const s of shots) {
         const f = await fetch(`${SB_URL}/storage/v1/object/opsboss-photos/${s.path.split('/').map(encodeURIComponent).join('/')}`, { headers: { apikey: SB_SERVICE, Authorization: `Bearer ${SB_SERVICE}` } });
         if (!f.ok) continue;
-        const bnd = 'tq' + crypto.randomUUID().replace(/-/g, ''), meta = JSON.stringify({ name: `${String(s.label || 'Photo').slice(0, 80)} — ${String(s.takenAt || '').slice(0, 10)}.jpg`, parents: [jf.id] });
+        const bnd = 'tq' + crypto.randomUUID().replace(/-/g, ''), meta = JSON.stringify({ name: `${String(s.label || 'Photo').slice(0, 80)} — ${String(s.takenAt || '').slice(0, 10)}.jpg`, parents: [dirs[/\bbefore\b/i.test(s.label)?1:/\bafter\b/i.test(s.label)?2:6]] });
         const img = new Uint8Array(await f.arrayBuffer()), enc = new TextEncoder();
         const head = enc.encode(`--${bnd}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${bnd}\r\nContent-Type: image/jpeg\r\n\r\n`), tail = enc.encode(`\r\n--${bnd}--`);
         const all = new Uint8Array(head.length + img.length + tail.length); all.set(head); all.set(img, head.length); all.set(tail, head.length + img.length);
