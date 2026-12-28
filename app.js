@@ -341,6 +341,7 @@ async function sync() {
     setSync('ok');
     if (rejected.length) rejectedRows(rejected);
     for(const u of freshDriveJobs)if(!rejected.includes(u))void projectDrive(u.id);
+    archiveChanges(ups.filter(u=>!rejected.includes(u)&&['jobs','invoices','leads','estimates','permits'].includes(u.coll)));
   } catch (e) {
     console.error('Tasquill sync', e);
     setSync(navigator.onLine === false ? 'offline' : 'error', e.message || String(e));
@@ -10370,7 +10371,7 @@ function integCard(x) {
     <div class="in-top"><span class="in-logo" style="background:${x.color}">${ico(x.ic)}</span><div style="flex:1;min-width:0"><div class="b in-name">${esc(x.name)}</div><div class="small muted">${x.scope === 'me' ? 'Your account' : 'Company account'}</div></div>${pill}</div>
     <p class="small in-what">${x.what}</p>
     ${on && s.account ? `<div class="small in-acct">${ico('check')} ${esc(s.account)}</div>` : ''}${s && s.error ? `<div class="auth-msg bad small">${esc(s.error)}</div>` : ''}
-    <div class="in-acts">${acts}</div></div></div>`;
+    <div class="in-acts">${acts}</div>${on&&x.k==='gdrive'&&driveOwner()?`<p class="small">Archive linked documents and photos when you save changes on this device.</p><button class="btn sm" data-act="archiveToggle">Auto-archive · ${archiveEnabled()?'On':'Off'}</button>`:''}</div></div>`;
 }
 ROUTES.integrations = () => {
   const list = integFor(), me_ = list.filter(x => x.scope === 'me'), co = list.filter(x => x.scope === 'co');
@@ -10469,6 +10470,95 @@ ACT.ctEmail = async el => {
   if (cloud.on && ph && j && (j.reqPhotos || []).length && !$('#driveSave')) { const acts = ph.lastElementChild; if (acts && acts !== ph.firstElementChild) acts.insertAdjacentHTML('afterbegin', `<button class="btn" id="driveSave" data-act="driveSave" data-id="${j.id}">${ico('folder')} Save to Google Drive</button>`); }
   return _pa2(id);
 }; }
+function driveOwner(){return cloud.on&&cloud.role==='owner'&&!cloud.acting&&cloud.company?.id&&cloud.user?.id}
+function archiveEnabled(){return driveOwner()&&localStorage.getItem('tq.archive.'+driveAccount())==='yes'}
+ACT.archiveToggle=()=>{
+  if(!driveOwner())return;
+  localStorage.setItem('tq.archive.'+driveAccount(),archiveEnabled()?'no':'yes');
+  render();
+};
+function archiveSources(j){
+  const same=x=>x.customerId===j.customerId&&!x.archived;
+  return {
+    leads:db.leads.filter(x=>same(x)&&(x.jobId===j.id||(!x.jobId&&j.leadId===x.id))),
+    estimates:db.estimates.filter(x=>same(x)&&(x.jobId===j.id||(!x.jobId&&j.estimateId===x.id))&&!['draft','declined','void'].includes(x.status)),
+    invoices:projInvoices(j).filter(x=>same(x)&&x.status!=='draft'),
+    permits:db.permits.filter(x=>x.jobId===j.id&&!x.archived)
+  };
+}
+function archiveDir(d){
+  const k=(d.cat||'')+' '+d.name;
+  return /permit|inspection/i.test(k)?3:/design|engineering|manualj|roof_report|plan/i.test(k)?4:/invoice|warrant/i.test(k)?5:/contract|proposal|agreement/i.test(k)?0:6;
+}
+async function archiveFiles(j){
+  const files=[],src=archiveSources(j),missing=[];
+  const html=(dir,key,name,body)=>files.push({dir,key,name:name+'.html',html:`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src data: https:;style-src 'unsafe-inline'"><title>${esc(name)}</title><style>body{max-width:960px;margin:32px auto;font:15px/1.5 system-ui;color:#162634}table{width:100%}img{max-width:100%}td,th{padding:6px;text-align:left}</style>${body}`});
+  for(const rec of [j,...src.leads]){
+    const kind=rec===j?'job':'lead';
+    for(const d of rec.docs||[]){
+      if(!d.path||!d.path.startsWith(docFolder(kind,rec)+'/')||d.pending)continue;
+      if(kind==='lead'&&(!['proposal','contract','permit','solar_design','engineering','manualj','roof_report'].includes(d.cat)&&!/^image\//.test(d.type||'')))continue;
+      if(d.cat==='utility')continue;
+      files.push({dir:archiveDir(d),name:d.name,key:kind+':'+rec.id+':'+d.id,path:d.path});
+    }
+  }
+  for(const i of src.invoices){
+    const paid=invPaid(i);
+    html(5,'invoice:'+i.id,'Invoice '+(i.number||i.id),docHTML({kind:i.kind==='deposit'?'DEPOSIT INVOICE':'INVOICE',number:i.number,date:'Issued '+fDate(i.createdAt),extraMeta:i.due?'<br>Due '+fDate(parseLocal(i.due)):'',customerId:i.customerId,items:i.items,notes:i.notes,footer:'Paid '+money2(paid)+' · Balance '+money2(invBal(i))}));
+  }
+  for(const p of src.permits)html(3,'permit:'+p.id,'Permit record '+(p.number||p.id),'<h1>Permit record</h1>'+[p.type,p.jurisdiction,p.number,PERMIT_ST[p.status]?.[0]||p.status,p.submitted&&'Submitted '+p.submitted,p.inspectionDate&&'Inspection '+p.inspectionDate].filter(Boolean).map(x=>'<p>'+esc(x)+'</p>').join(''));
+  for(const e of src.estimates){
+    const pub=e.proposal?.pub,ref=e.number||e.id;
+    if(pub)html(0,'proposal:'+e.id,'Proposal '+ref,window.NexisProposal.html(pub,propCtx(e)));
+    else if(e.options?.length)html(0,'estimate:'+e.id,'Estimate '+ref,e.options.map(o=>docHTML({kind:'ESTIMATE',number:ref,date:fDate(e.createdAt),customerId:e.customerId,items:o.items||[],notes:e.notes,extraMeta:esc(o.name||'')})).join('<hr>'));
+    const signedPub=e.agreement?.pub||pub;
+    if(e.status!=='approved'||!signedPub?.agreement){if(e.signedAt)missing.push(ref);continue}
+    const {data,error}=await cloud.sb.from('opsboss_portal_events').select('signature,created_at,signer_name').eq('record_id',e.id).eq('event','approved').order('created_at',{ascending:false}).limit(1);
+    const sign=data?.[0];
+    if(error||!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(sign?.signature||'')){missing.push(ref);continue}
+    html(0,'agreement:'+e.id,'Signed agreement copy '+ref,window.NexisProposal.agreement(signedPub,{...propCtx(e),signed:{name:sign.signer_name||e.signedBy,at:sign.created_at,image:sign.signature}}));
+  }
+  return {files,missing};
+}
+async function archiveJob(id,manual=false){
+  const j=db.jobs.find(x=>x.id===id);
+  if(!driveOwner()||!j?.customerId||j.archived||j.status==='cancelled'||!manual&&!archiveEnabled())return;
+  const account=driveAccount();
+  try{
+    if(!(await connStatus())?.providers?.gdrive?.connected)throw Error('Connect Drive in Settings');
+    const check=()=>{if(account!==driveAccount()||!driveOwner()||!manual&&!archiveEnabled())throw Error('Archive stopped')};
+    check();
+    const {files,missing}=await archiveFiles(j);
+    check();
+    await driveTask(async()=>{
+      let total=0,url='';
+      for(let i=0;i<files.length;i+=12){
+        check();
+        const r=await connCall('drive_archive',{provider:'gdrive',jobId:id,files:files.slice(i,i+12)});
+        total+=r.uploaded;url=r.folderUrl;
+      }
+      if(j.reqPhotos?.some(x=>x.path&&!x.pending)){
+        let r;
+        do{
+          check();r=await connCall('drive_upload',{jobId:id});total+=r.uploaded;url=r.folderUrl;
+          if(r.remaining&&!r.uploaded)throw Error('Some photos could not be saved');
+        }while(r.remaining);
+      }
+      check();
+      const msg=total+' new files saved'+(missing.length?' · Signed copy unavailable for '+missing.join(', '):'');
+      if(manual)modal({title:'Google Drive archive',body:'<p>'+esc(msg)+'</p>',foot:'<button class="btn" data-dismiss>Close</button>'+(url?.startsWith('https://drive.google.com/drive/folders/')?'<a class="btn primary" target="_blank" rel="noopener" href="'+esc(url)+'">Open folder</a>':'')});
+      else if(total||missing.length)toast(msg);
+    });
+  }catch(e){if(account===driveAccount())toast('Drive archive incomplete. Retry from project. '+e.message)}
+}
+ACT.archiveNow=async el=>{el.disabled=true;try{await archiveJob(el.dataset.id,true)}finally{el.disabled=false}};
+function archiveChanges(changes){
+  if(!changes.length||!archiveEnabled())return;
+  const keys=new Set(changes.map(u=>u._k));
+  for(const j of db.jobs){
+    if(keys.has('jobs'+SEP+j.id)||Object.entries(archiveSources(j)).some(([k,rows])=>rows.some(x=>keys.has(k+SEP+x.id))))void archiveJob(j.id);
+  }
+}
 let driveQueue=Promise.resolve();
 const driveAccount=()=>[cloud.company?.id,cloud.user?.id].join(':');
 function driveTask(task){
@@ -10501,7 +10591,7 @@ ACT.projectDrive=async el=>{el.disabled=true;try{await projectDrive(el.dataset.i
   ROUTES.job=id=>{
     const html=page(id),j=db.jobs.find(x=>x.id===id);
     if(!cloud.on||!j?.customerId||compactRole()||!routeAllowed('integrations')||j.archived||j.status==='cancelled')return html;
-    return `<div class="row mb" style="justify-content:flex-end"><button class="btn sm" data-act="projectDrive" data-id="${esc(id)}">${ico('folder')} Google Drive · Prepare or open folder</button></div>`+html;
+    return `<div class="row mb" style="justify-content:flex-end"><button class="btn sm" data-act="projectDrive" data-id="${esc(id)}">${ico('folder')} Google Drive · Prepare or open folder</button>${driveOwner()?'<button class="btn sm primary" data-act="archiveNow" data-id="'+esc(id)+'">Archive files now</button>':''}</div>`+html;
   };
 }
 ACT.driveSave = async el => {
