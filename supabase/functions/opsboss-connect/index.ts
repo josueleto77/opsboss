@@ -180,7 +180,7 @@ Deno.serve(async (req) => {
       return json({ url: (ms ? MS_AUTH : GOOGLE_AUTH) + '?' + q });
     }
 
-    if (action === 'drive_upload' || action === 'drive_folders') {
+    if (action === 'drive_upload' || action === 'drive_folders' || action === 'drive_archive') {
       const c = await cfgGet(co, 'gdrive', who.id);
       if (!c?.refresh || c.broken) return json({ error: 'not_connected', message: 'Connect Google Drive in Integrations first.' }, 400);
       // El proyecto se lee con la sesión de la persona: solo puede copiar lo que ya puede ver.
@@ -215,6 +215,39 @@ Deno.serve(async (req) => {
       c.jobs[job.id] = jf;
       const sections = ['Contracts & proposals','Before photos','After photos','Permits & inspections','Plans & designs','Invoices & warranties','Project photos'];
       const dirs = await Promise.all(sections.map((n,i)=>ensure(n,'s:'+i,id)));
+      if (action==='drive_archive') {
+        if (who.role!=='owner') return json({error:'forbidden'},403);
+        const rows = body.files;
+        if (!Array.isArray(rows) || rows.length>12) return json({error:'Invalid batch'},400);
+        let uploaded=0;
+        for (const x of rows) {
+          if (![0,3,4,5,6].includes(x.dir) || !x.name || !x.key) return json({error:'Invalid document'},400);
+          let bytes: Uint8Array, mime='text/html';
+          if (x.path) {
+            const path=String(x.path);
+            if (!/^[\w./-]+$/.test(path)||path.split('/').some(v=>!v||v==='.'||v==='..')) throw Error('Invalid path');
+            const file=await fetch(SB_URL+'/storage/v1/object/authenticated/opsboss-photos/'+path,{headers:{apikey:SB_ANON,Authorization:who.auth}});
+            if (!file.ok) throw Error('Storage '+file.status);
+            bytes=new Uint8Array(await file.arrayBuffer());
+            mime=file.headers.get('content-type')||'application/octet-stream';
+          } else {
+            if (typeof x.html!=='string'||!x.html.startsWith('<!doctype html>')) throw Error('Invalid snapshot');
+            bytes=new TextEncoder().encode(x.html);
+          }
+          const digest=async (data: Uint8Array)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data))).map(n=>n.toString(16).padStart(2,'0')).join('');
+          const version=await digest(new TextEncoder().encode(x.key+':'+await digest(bytes)));
+          const parent=dirs[x.dir];
+          const q="trashed=false and '"+parent+"' in parents and appProperties has { key='revision' and value='"+version+"' }";
+          if ((await g('GET','/drive/v3/files?fields=files(id)&q='+encodeURIComponent(q))).files?.length) continue;
+          const meta=JSON.stringify({name:String(x.name).slice(0,220),parents:[parent],appProperties:{revision:version}});
+          const b='tq'+crypto.randomUUID();
+          const data=new Blob(['--'+b+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n',meta,'\r\n--'+b+'\r\nContent-Type: '+mime+'\r\n\r\n',bytes,'\r\n--'+b+'--']);
+          await g('POST','/upload/drive/v3/files?uploadType=multipart&fields=id',data,'multipart/related; boundary='+b);
+          uploaded++;
+        }
+        if (prior?.id!==id) await cfgSet(co,'gdrive',who.id,c);
+        return json({ok:true,uploaded,folderUrl:'https://drive.google.com/drive/folders/'+id});
+      }
       if (action==='drive_folders') {
         if (prior?.id!==id) await cfgSet(co,'gdrive',who.id,c);
         return json({ok:true,folderUrl:'https://drive.google.com/drive/folders/'+id});
