@@ -317,6 +317,7 @@ async function sync() {
   try {
     const cur = snapshot(), ups = [], dels = {}, rejected = [];
     for (const [k, v] of cur) if (cloud.shadow.get(k) !== v) { const [coll, id] = k.split(SEP); ups.push({ coll, id, data: JSON.parse(v), _k: k, _v: v }); }
+    const freshDriveJobs=ups.filter(u=>u.coll==='jobs'&&!cloud.shadow.has(u._k));
     for (const k of cloud.shadow.keys()) if (!cur.has(k)) { const [coll, id] = k.split(SEP); (dels[coll] = dels[coll] || []).push(id); }
     for (let i = 0; i < ups.length; i += 200) {
       const chunk = ups.slice(i, i + 200);
@@ -339,6 +340,7 @@ async function sync() {
     }
     setSync('ok');
     if (rejected.length) rejectedRows(rejected);
+    for(const u of freshDriveJobs)if(!rejected.includes(u))void projectDrive(u.id);
   } catch (e) {
     console.error('Tasquill sync', e);
     setSync(navigator.onLine === false ? 'offline' : 'error', e.message || String(e));
@@ -10467,11 +10469,46 @@ ACT.ctEmail = async el => {
   if (cloud.on && ph && j && (j.reqPhotos || []).length && !$('#driveSave')) { const acts = ph.lastElementChild; if (acts && acts !== ph.firstElementChild) acts.insertAdjacentHTML('afterbegin', `<button class="btn" id="driveSave" data-act="driveSave" data-id="${j.id}">${ico('folder')} Save to Google Drive</button>`); }
   return _pa2(id);
 }; }
+let driveQueue=Promise.resolve();
+const driveAccount=()=>[cloud.company?.id,cloud.user?.id].join(':');
+function driveTask(task){
+  const account=driveAccount();
+  const start=()=>{if(!cloud.on||account!==driveAccount())throw Error('Account changed');return task()};
+  const result=driveQueue.then(()=>navigator.locks?.request?navigator.locks.request('tasquill-drive-'+account,start):start());
+  driveQueue=result.catch(()=>{});
+  return result;
+}
+async function projectDrive(id,manual=false){
+  const j=db.jobs.find(x=>x.id===id);
+  if(!cloud.on||!j||!j.customerId||j.archived||j.status==='cancelled'||compactRole()||!routeAllowed('integrations'))return;
+  const account=driveAccount();
+  try{
+    const s=await connStatus();
+    if(account!==driveAccount())return;
+    if(!s?.providers?.gdrive?.connected){
+      if(manual)toast('Connect Google Drive in Settings → Integrations.');
+      return;
+    }
+    const r=await driveTask(()=>connCall('drive_folders',{provider:'gdrive',jobId:id}));
+    if(account!==driveAccount()||!r.folderUrl?.startsWith('https://drive.google.com/drive/folders/'))return;
+    if(manual)modal({title:'Project folder ready',body:'<p>Open the project folder to add documents. Save photos separately from the photo checklist.</p>',foot:'<button class="btn" data-dismiss>Close</button><a class="btn primary" target="_blank" rel="noopener" href="'+esc(r.folderUrl)+'">Open folder</a>'});
+    else toast('Drive folder ready · '+(j.number||'Project'));
+  }catch(e){if(account===driveAccount())toast('Drive folder unavailable. Retry from the project. '+e.message)}
+}
+ACT.projectDrive=async el=>{el.disabled=true;try{await projectDrive(el.dataset.id,true)}finally{el.disabled=false}};
+{
+  const page=ROUTES.job;
+  ROUTES.job=id=>{
+    const html=page(id),j=db.jobs.find(x=>x.id===id);
+    if(!cloud.on||!j?.customerId||compactRole()||!routeAllowed('integrations')||j.archived||j.status==='cancelled')return html;
+    return `<div class="row mb" style="justify-content:flex-end"><button class="btn sm" data-act="projectDrive" data-id="${esc(id)}">${ico('folder')} Google Drive · Prepare or open folder</button></div>`+html;
+  };
+}
 ACT.driveSave = async el => {
   const s = await connStatus(); const p = s && s.providers && s.providers.gdrive;
   if (!p || !p.connected) { modal({ title: 'Connect Google Drive', body: '<p>Connect your Google Drive once, then save project photos with one tap.</p>', foot: '<button class="btn" data-dismiss>Not now</button><a class="btn primary" href="#/integrations" data-dismiss>Go to Integrations</a>' }); return; }
   el.disabled = true; const t = el.innerHTML; let total = 0, url = '';
-  try { for (let i = 0; i < 6; i++) { el.textContent = `Saving… ${total ? total + ' done' : ''}`; const r = await connCall('drive_upload', { jobId: el.dataset.id }); total += r.uploaded; url = r.folderUrl; if (!r.remaining || !r.uploaded) break; }
+  try { for (let i = 0; i < 6; i++) { el.textContent = `Saving… ${total ? total + ' done' : ''}`; const r = await driveTask(()=>connCall('drive_upload', { jobId: el.dataset.id })); total += r.uploaded; url = r.folderUrl; if (!r.remaining || !r.uploaded) break; }
     toast(total ? `${total} photo${total > 1 ? 's' : ''} saved to Google Drive ✓` : 'Everything is already in Google Drive');
     if (url) modal({ title: 'Saved to Google Drive', body: `<p>${total ? `${total} photo${total > 1 ? 's were' : ' was'} copied` : 'The photos are already there'}.</p>`, foot: `<button class="btn" data-dismiss>Close</button><a class="btn primary" href="${esc(url)}" target="_blank" rel="noopener" data-dismiss>${ico('folder')} Open folder</a>` });
   } catch (e) { toast(e.message); }
