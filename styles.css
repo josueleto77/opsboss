@@ -2077,3 +2077,10 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .ownerTrack .negative{background:#d45648}
 @media(max-width:600px){.ownerServices article{grid-template-columns:1.3fr 1fr;gap:8px}.ownerTrack{grid-row:2;grid-column:1/-1}.owner-overview a{overflow-wrap:anywhere}}
 @media(min-width:821px){.owner-overview>div:first-of-type{grid-template-columns:repeat(4,minmax(0,1fr))}}
+
+.installPlan,.installCrew{padding:12px 16px;background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:12px;font-size:13px}
+.installPlan summary{cursor:pointer;font-weight:650;color:var(--brand-ink);padding:4px 0}
+.installPlan>div,.installCrew>div{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.installPlan select{flex:1 1 240px;min-width:0}
+.installCrew>div{max-height:175px;overflow:auto;padding:3px}
+.installCrew button[aria-pressed=true]{background:var(--brand-soft);border-color:var(--brand);color:var(--brand-ink)}
