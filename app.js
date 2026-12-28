@@ -3331,6 +3331,14 @@ function firstRun() {
     onMount(bg, close) { bg.addEventListener('click', e => { const b = e.target.closest('[data-fr]'); if (!b) return; const k = b.dataset.fr; db = k === 'local' ? normalize(local) : k === 'demo' ? seed() : { ...blankDb(), settings: db.settings, pricebook: db.pricebook }; db.settings.wfSeeded = true; COLLS.forEach(c => db[c] = db[c] || []); log('Database initialized'); close(); save(); render(); toast('Done ✓'); }); },
   });
 }
+async function sessionRejected(auth,session){
+  try{
+    const {error}=await auth.getUser(session.access_token);
+    if(!error||![401,403].includes(error.status))return false;
+    const current=await auth.getSession();
+    return !current.data.session||current.data.session.access_token===session.access_token;
+  }catch{return false}
+}
 async function boot() {
   let demo = false; try { demo = localStorage.getItem('opsboss.mode') === 'demo' || new URLSearchParams(location.search).has('demo'); } catch (e) { /* ignore */ }
   if (!CFG.url || !window.supabase || !window.supabase.createClient) { cloud.on = false; db = load(); setSync('local', 'Local mode: data is stored only in this browser.'); start(); return; }
@@ -3345,7 +3353,13 @@ async function boot() {
     if (ev === 'SIGNED_IN' && session && !cloud.on) setTimeout(() => enter(session.user), 0);
   });
   const { data: { session } } = await cloud.sb.auth.getSession();
-  if (session) enter(session.user); else if (!cloud.entering) authScreen('login', ssoErr ? esc('Google sign-in did not finish: ' + ssoErr) : '');
+  if (session) {
+    if (await sessionRejected(cloud.sb.auth,session)) {
+      if(!cloud.entering&&!cloud.on)authScreen('login','Your session expired. Sign in again to reconnect your accounts.');
+      return;
+    }
+    if(!cloud.entering&&!cloud.on)enter(session.user);
+  } else if (!cloud.entering) authScreen('login', ssoErr ? esc('Google sign-in did not finish: ' + ssoErr) : '');
   window.addEventListener('beforeunload', e => { if (cloud.on && (cloud.busy || $('#syncStatus').classList.contains('saving'))) { e.preventDefault(); e.returnValue = ''; } });
   window.addEventListener('online', () => cloud.on && sync());
 }
@@ -10344,7 +10358,7 @@ const integFor = () => INTEG.filter(x => compactRole()?(x.k==='gcal'?(isSales()|
 const iState = {};
 function integCard(x) {
   const s = iState[x.k], on = s && s.connected, pill = !cloud.on ? '<span class="pill">Sign in</span>' : !s ? '<span class="pill">Checking…</span>' : s.error ? '<span class="pill bad">Error</span>' : on ? '<span class="pill ok">● Connected</span>' : s.configured === false ? '<span class="pill">Coming soon</span>' : '<span class="pill">Not connected</span>';
-  let acts = '';
+  let acts = cloud.on&&s?.error==='unauthorized'?'<button class="btn" data-act="checkAccountSession">Check session</button>':'';
   if (cloud.on && s && !s.error) {
     if (on) acts = `${s.extra || ''}<button class="btn ghost danger in-dis" data-act="integOff" data-k="${x.k}">Disconnect</button>`;
     else if (s.configured === false) acts = cloud.platform ? `<span class="small muted">${esc(s.setup || '')}</span>` : '<span class="small muted">Tasquill is switching this on — the Connect button will appear here.</span>';
@@ -10363,6 +10377,11 @@ ROUTES.integrations = () => {
     googleSteps()+`<h3 class="in-h">Your accounts</h3><div class="in-grid">${me_.map(integCard).join('')}</div>` +
     (co.length ? `<h3 class="in-h">Company accounts</h3><div class="in-grid">${co.map(integCard).join('')}</div>` : '') +
     `<p class="small muted mt">Connections use each service’s own sign-in page — Tasquill never sees your passwords. Access tokens are stored encrypted on the server and can be removed any time with Disconnect.</p>`;
+};
+ACT.checkAccountSession=async()=>{
+  const {data:{session}}=await cloud.sb.auth.getSession();
+  if(!session||await sessionRejected(cloud.sb.auth,session)){location.reload();return}
+  integLoad();
 };
 async function integLoad() {
   if (!cloud.on || !$('.in-grid')) return;
