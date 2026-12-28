@@ -8991,7 +8991,7 @@ const NAV_GROUPS = [
   { k: 'reporting', label: 'Reporting', ic: 'chart', items: ['dashboard', 'boards', 'reports', 'runs', 'audit'] },
   {k:'operations',label:'Operations',ic:'briefcase',items:['field','permits','service','compdocs','subs']},
   {k:'sales',label:'Sales',ic:'chart',items:['salesReps','salesRank','salesTotal']},
-  {k:'team',label:'Teams',ic:'team',items:['team','mydocs','setup','settings','platform','companies']},
+  {k:'team',label:'Teams',ic:'team',items:['team','mydocs']},
 ];
 const NAV_PARENT = { deal: 'pipeline', workflow: 'workflows', pipelinesEdit: 'pipeline', sheet: 'jobs', customer: 'customers', lead: 'leads', estimate: 'estimates', job: 'jobs', invoice: 'invoices', photos: 'field', wo: 'field', ticket: 'service', duplicates: 'customers', proposal: 'quote' };
 const navOK = r => (r==='estimates' && nexisProposals()) || (ROUTES[r] || r === 'money') && routeAllowed(r);
@@ -12397,7 +12397,7 @@ const APP_CATS = [
   ['Sales', [['salesReps','Sales reps','users'],['salesRank','Sales ranking','chart'],['salesTotal','Total sales','dollar']]],
   ['Teams', [['team','Users','team']]],
   ['Marketing & Growth', [['workflows', 'Campaigns & workflows', 'megaphone'], ['runs', 'Automation log', 'clock']]],
-  ['Business', [['money', 'Money overview', 'dollar'], ['finance', 'Finance', 'dollar'], ['accounting', 'Accounting', 'book'], ['commissions', 'Commissions', 'dollar'], ['mycomm', 'My commissions', 'dollar'], ['boards', 'Team dashboards', 'chart'], ['settings', 'Settings', 'settings'], ['platform', 'Companies', 'globe']]],
+  ['Business', [['money', 'Money overview', 'dollar'], ['finance', 'Finance', 'dollar'], ['accounting', 'Accounting', 'book'], ['commissions', 'Commissions', 'dollar'], ['mycomm', 'My commissions', 'dollar'], ['boards', 'Team dashboards', 'chart'], ['settings', 'Settings', 'settings']]],
 ];
 const appOK = k => k === '@ai' ? true : k === '@chats' ? chatAllowed() : k === '@call' ? navOK('customers') : navOK(k);
 function appsAll() {
@@ -12529,6 +12529,7 @@ ROUTES.me = () => {
       ${cloud.on ? row('shield', 'Security', 'Change your password', 'data-act="mePassword"') : ''}
       ${navOK('settings') && canAdmin() ? row('dollar', 'Payment settings', 'Card / ACH payments in the customer portal', 'href="#/settings"') : ''}
       ${navOK('settings') && canAdmin() ? row('phone', 'Inbound call settings', 'Calls and texts come in through HighLevel', 'href="#/integrations"') : ''}
+      ${navOK('integrations') ? row('plug','Integrations','Google Calendar, Gmail and connected accounts','href="#/integrations"') : ''}
       ${navOK('settings') ? row('team', 'Company settings', 'Business profile, industry, logo', 'href="#/settings"') : ''}
     </div>
     <div class="me-grp"><h3>App settings</h3>
@@ -12622,11 +12623,12 @@ const canSeeProfiles = () => !cloud.on || isAgency() || ['owner', 'admin'].inclu
 const SET_SOON = { email: 'Email Services', phone: 'Phone System', whatsapp: 'WhatsApp', objects: 'Objects', fields: 'Custom Fields', values: 'Custom Values', import: 'Import Data', scoring: 'Manage Scoring', domains: 'Domains & URL Redirects', tracking: 'External Tracking', tags: 'Tags', labs: 'Labs', brand: 'Brand Boards' };
 function setNavGroups() {
   const g = [
-    ['My business', [['bizprofile', 'Business Profile', 'home'], ['myprofile', 'My Profile', 'users'], ['settings', 'Company & billing', 'settings'], ['coverage','Warranty packages','shield'], ['photoSetup','Required photos','camera'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield'], ['pipelinesEdit', 'Opportunities & Pipelines', 'pipeline']]],
-    ['Business services', [['integrations', 'Gmail, Calendar & integrations', 'calendar'], ['setsoon/phone', 'Phone System', 'phone'], ['setsoon/whatsapp', 'WhatsApp', 'chat']]],
+    ['Workspace', [['setup','Setup','checkSquare'],['settings','Settings','settings'],['integrations','Integrations','plug'],['platform','Platform','globe'],['companies','Companies','briefcase'],['agency','Agency View','shield']]],
+    ['My business', [['bizprofile', 'Business Profile', 'home'], ['myprofile', 'My Profile', 'users'], ['coverage','Warranty packages','shield'], ['photoSetup','Required photos','camera'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield'], ['pipelinesEdit', 'Opportunities & Pipelines', 'pipeline']]],
+    ['Business services', [['setsoon/phone', 'Phone System', 'phone'], ['setsoon/whatsapp', 'WhatsApp', 'chat']]],
     ['Other settings', [['setsoon/fields', 'Custom Fields', 'form'], ['setsoon/values', 'Custom Values', 'form'], ['setsoon/import', 'Import Data', 'file'], ['setsoon/tags', 'Tags', 'star'], ['setsoon/scoring', 'Manage Scoring', 'chart'], ['setsoon/objects', 'Objects', 'book'], ['setsoon/domains', 'Domains & URL Redirects', 'globe'], ['setsoon/tracking', 'External Tracking', 'code'], ['setsoon/brand', 'Brand Boards', 'star'], ['setsoon/labs', 'Labs', 'sparkle']]],
   ];
-  if (isAgency() && cloud.on) g.push(['Tasquill agency', [['agency', 'Agency View', 'globe'], ['audit', 'Audit Logs', 'clock']]]);
+  if (isAgency() && cloud.on) g.push(['Tasquill agency', [['audit', 'Audit Logs', 'clock']]]);
   return g.map(([h, l]) => [h, l.filter(([r]) => navOK(r.split('/')[0]))]).filter(([, l]) => l.length);
 }
 function setNav(active) {
@@ -12855,8 +12857,12 @@ ACT.agProfile = async el => {
   modal({ title: esc(c.name), wide: true, body: `<dl class="pf-dl">${row('Legal name', bp.legalName)}${row('Industries', (p.industries || []).map(k => (DIV[k] || {}).name || k).join(', ') || 'Not set')}${row('Email', p.email)}${row('Phone', p.phone)}${row('Website', p.website)}${row('Address', [p.address, p.city, p.state, bp.zip].filter(Boolean).join(', '))}${row('Time zone', bp.timezone)}${row('Business type', bp.businessType)}${row('Registration', [bp.regType, bp.regNumber].filter(Boolean).join(' · '))}${row('Representative', [rep.first, rep.last, rep.title].filter(Boolean).join(' '))}${row('Plan', c.plan + ' · ' + c.status)}</dl>
     <h4 class="mt">Users</h4>${(c.users || []).map(u => `<div class="list-item"><div style="flex:1"><div class="b">${esc(u.name || u.email)}</div><div class="small muted">${esc(u.email)} · ${esc(ROLE_LABEL[u.role] || u.role)}${u.profile && u.profile.title ? ' · ' + esc(u.profile.title) : ''}${u.profile && u.profile.phone ? ' · ' + esc(u.profile.phone) : ''}</div></div></div>`).join('') || '<p class="muted">No users.</p>'}`, foot: '<button class="btn" data-dismiss>Close</button>' });
 };
-NAV_GROUPS.find(g => g.k === 'team').items.push('agency');
-APP_CATS.find(c => c[0] === 'Business')[1].push(['agency', 'Agency View', 'globe'], ['bizprofile', 'Business Profile', 'home'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield']);
+Object.assign(NAV_PARENT,{setup:'settings',platform:'settings',companies:'settings',agency:'settings'});
+for(const key of ['setup','platform','companies','agency']){
+  const page=ROUTES[key];
+  ROUTES[key]=(...args)=>setWrap(key,page(...args));
+}
+APP_CATS.find(c => c[0] === 'Business')[1].push(['bizprofile', 'Business Profile', 'home'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield']);
 // Tarjetas técnicas de Settings (llaves, HighLevel) solo en Agency View.
 { const _sa = ROUTES['settings:after']; ROUTES['settings:after'] = (...a) => {
   const r = _sa ? _sa(...a) : undefined;
