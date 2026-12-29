@@ -555,6 +555,7 @@ function render() {
   const fn = !routeAllowed(route || 'home') ? () => head('Not available', '') + `<div class="card"><div class="empty">This page isn’t available for your role (${esc(ROLE_LABEL[cloud.role] || cloud.role)}). Ask an admin if you need access.</div></div>` : (ROUTES[route] || ROUTES.dashboard);
   $('#view').innerHTML = fn(id) || '';
   billingBanner();
+  if(route==='customer'||route==='deal')scanReplies();
   nexisLinks($('#view'));
   if (route==='home' && cloud.on && cloud.sb && !['tech','sub'].includes(myRole())) refreshProposalViews();
   const after = ROUTES[route + ':after']; routeAllowed(route) && after && after(id);
@@ -6214,14 +6215,53 @@ function conversationRows(c,l,personal=false){
   }
   return rows.sort((a,b)=>Date.parse(b.ts)-Date.parse(a.ts));
 }
+function gmailRefs(c,d){
+  const items=d?d.history||[]:[...(c.log||[]),...db.leads.filter(l=>l.customerId===c.id&&!l.archived).flatMap(l=>l.history||[])];
+  const seen=new Set();
+  return items.filter(h=>h.gmailUser===cloud.user?.id&&h.gmailRef?.customer===c.id&&(!d||h.gmailRef.deal===d.id)).sort((a,b)=>Date.parse(b.ts)-Date.parse(a.ts)).flatMap(h=>{
+    const x=h.gmailRef;
+    if(seen.has(x.thread))return [];
+    seen.add(x.thread);return [x];
+  });
+}
+function gmailPanel(c,d){
+  if(!cloud.on||!c.id||!c.email)return '';
+  return `<div class="card card-b mb" data-incoming="${esc(c.id)}" data-deal="${esc(d?.id||'')}"><div class="row" style="justify-content:space-between"><b>Gmail replies</b><button type="button" class="btn sm" data-act="refreshReplies">Refresh</button></div><div class="small muted" data-reply-list>Open to check for replies</div></div>`;
+}
+async function loadReplies(box){
+  if(!box||!box.isConnected||box.dataset.loading||document.hidden)return;
+  const panel=box.querySelector('[data-reply-list]'),c=cust(box.dataset.incoming),d=box.dataset.deal?dealOf(box.dataset.deal):null;
+  if(!c.id||box.dataset.deal&&!d||isSales()&&(!d||!myWorkRows().includes(d)))return;
+  const identity=driveAccount();
+  const refs=gmailRefs(c,d);
+  box.dataset.loading='yes';
+  try{
+    if(!refs.length){panel.textContent='Replies will appear here for new emails sent through Tasquill Gmail.';return}
+    const r=await connCall('gmail_replies',{refs:refs.slice(0,8)});
+    if(!box.isConnected||identity!==driveAccount())return;
+    if(!r.enabled){panel.innerHTML='<a href="#/integrations">Enable Gmail replies in Settings</a>';return}
+    const messages=[...new Map(r.messages.map(m=>[m.id,m])).values()].sort((a,b)=>b.at-a.at);
+    panel.innerHTML=(r.failed?'<p>Some threads could not be checked. Review your Google connection.</p>':'')+
+      '<p>Latest '+Math.min(8,refs.length)+' threads · Only visible to you</p>'+
+      (messages.map(m=>`<details style="overflow-wrap:anywhere;padding:8px 0"><summary style="cursor:pointer"><b>${esc(m.subject||'Reply')}</b> · ${esc(fDT(m.at))}</summary><p style="white-space:pre-wrap;color:var(--text)">${esc(m.text)}</p><a target="_blank" rel="noopener" href="https://mail.google.com/mail/u/?authuser=${encodeURIComponent(cloud.user.email)}#all/${encodeURIComponent(m.thread)}">View full thread in Gmail</a></details>`).join('')||(!r.failed?'No replies yet.':''));
+  }catch{if(box.isConnected)panel.textContent='Could not check Gmail. Retry or review Settings.'}
+  finally{delete box.dataset.loading}
+}
+function scanReplies(){
+  if(!cloud.on||document.hidden)return;
+  for(const el of document.querySelectorAll('[data-incoming]'))if(!el.closest('details:not([open])'))loadReplies(el);
+}
+document.addEventListener('toggle',ev=>{if(ev.target.open)loadReplies(ev.target.querySelector('[data-incoming]'))},true);
+setInterval(scanReplies,120000);
 function conversationPanel(c,l,personal=false){
   const rows=conversationRows(c,l,personal),labels={call:'Call',sms:'SMS',email:'Email'};
   const phone=String(c.phone||'').replace(/[^+0-9]/g,'');
   const links={call:phone&&'tel:'+phone,sms:phone&&'sms:'+phone,email:c.email&&'mailto:'+encodeURIComponent(c.email).replace('%40','@')};
   return `<section class="card card-b commPanel">
-    <div class="commActions">${Object.entries(labels).map(([k,label])=>links[k]&&!ctDnd(c,k)?`<a class="btn sm" href="${esc(links[k])}">${label}</a>`:`<span class="small muted">${label} · ${ctDnd(c,k)?'Opted out':'Missing'}</span>`).join('')}
+    <div class="commActions">${Object.entries(labels).map(([k,label])=>links[k]&&!ctDnd(c,k)?k==='email'&&cloud.on?`<button class="btn sm" data-act="ctEmail" data-id="${esc(c.id)}" data-deal="${esc(l?.id||'')}">Email</button>`:`<a class="btn sm" href="${esc(links[k])}">${label}</a>`:`<span class="small muted">${label} · ${ctDnd(c,k)?'Opted out':'Missing'}</span>`).join('')}
     ${personal?`<button class="btn sm primary" data-act="repUpdate" data-id="${esc(l.id)}">Log update</button>`:l?'<button class="btn sm primary" data-act="dealCompose" data-k="call">Log activity</button>':'<button class="btn sm primary" data-act="tab" data-t="cust" data-v="timeline">Log in Timeline</button>'}</div>
-    <p class="small muted">Opens your device apps. Log the outcome separately. ${personal?'Only your updates on this deal.':l?'Showing this deal only.':'Contact and linked deals.'}</p>
+    <p class="small muted">Calls and texts open your device apps. ${personal?'Only your updates on this deal.':l?'Showing this deal only.':'Contact and linked deals.'}</p>
+    ${gmailPanel(c,l)}
     <div class="commActions"><input class="inp" type="search" aria-label="Search communications" placeholder="Search communications"><select class="inp" aria-label="Channel"><option value="">All channels</option><option value="call">Calls</option><option value="sms">SMS</option><option value="email">Email</option></select></div>
     <p class="small muted" role="status">${rows.length} logged</p>
     <div class="commRows">${rows.map(x=>`<article data-channel="${x.kind}"><b>${labels[x.kind]}</b> · ${esc(x.by||'Team')} <time>${esc(x.ts?fDT(x.ts):'')}</time>${!l&&x.deal?`<div class="small muted">${esc(x.deal)}</div>`:''}<p>${esc(x.text||'')}</p></article>`).join('')}</div></section>`;
@@ -10371,7 +10411,7 @@ function integCard(x) {
     <div class="in-top"><span class="in-logo" style="background:${x.color}">${ico(x.ic)}</span><div style="flex:1;min-width:0"><div class="b in-name">${esc(x.name)}</div><div class="small muted">${x.scope === 'me' ? 'Your account' : 'Company account'}</div></div>${pill}</div>
     <p class="small in-what">${x.what}</p>
     ${on && s.account ? `<div class="small in-acct">${ico('check')} ${esc(s.account)}</div>` : ''}${s && s.error ? `<div class="auth-msg bad small">${esc(s.error)}</div>` : ''}
-    <div class="in-acts">${acts}</div>${on&&x.k==='gdrive'&&driveOwner()?`<p class="small">Archive linked documents and photos when you save changes on this device.</p><button class="btn sm" data-act="archiveToggle">Auto-archive · ${archiveEnabled()?'On':'Off'}</button>`:''}</div></div>`;
+    <div class="in-acts">${acts}</div>${on&&x.k==='gmail'?(s.readReplies?'<p>Gmail replies enabled</p>':'<p>Optional · Google grants mailbox-wide read access. Tasquill only checks new threads sent from Contacts and Deals. Replies are shown privately.</p><button class="btn sm" data-act="integOn" data-k="gmail" data-replies="yes">Enable Gmail replies</button>'):''}${on&&x.k==='gdrive'&&driveOwner()?`<p class="small">Archive linked documents and photos when you save changes on this device.</p><button class="btn sm" data-act="archiveToggle">Auto-archive · ${archiveEnabled()?'On':'Off'}</button>`:''}</div></div>`;
 }
 ROUTES.integrations = () => {
   const list = integFor(), me_ = list.filter(x => x.scope === 'me'), co = list.filter(x => x.scope === 'co');
@@ -10395,7 +10435,7 @@ async function integLoad() {
     ['gdrive', 'gmail', 'outlook'].forEach(k => {
       if (!P) { set(k, { error: (connState && connState.err) || 'Not available yet' }); return; }
       const p = P[k], google = k !== 'outlook';
-      set(k, { configured: p.configured, connected: p.connected, account: p.email ? `Connected as ${p.email}` : '', setup: google ? `Platform admin: save GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in Supabase secrets and add ${s.redirectUri} as a redirect URI in the Google OAuth client.` : `Platform admin: register an app in Microsoft Entra (redirect URI ${s.redirectUri}, delegated Mail.Send + User.Read + offline_access) and save MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET in Supabase secrets.`,
+      set(k, { readReplies:p.readReplies, configured: p.configured, connected: p.connected, account: p.email ? `Connected as ${p.email}` : '', setup: google ? `Platform admin: save GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in Supabase secrets and add ${s.redirectUri} as a redirect URI in the Google OAuth client.` : `Platform admin: register an app in Microsoft Entra (redirect URI ${s.redirectUri}, delegated Mail.Send + User.Read + offline_access) and save MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET in Supabase secrets.`,
         extra: k === 'gdrive' && p.folderUrl ? `<a class="btn" href="${esc(p.folderUrl)}" target="_blank" rel="noopener">${ico('folder')} Open folder</a>` : '' });
     });
   }));
@@ -10426,7 +10466,7 @@ ACT.integOn = async el => {
   if (k === 'qbo') return ACT.qboConnect(el);
   if (MANUAL_GO[k]) { location.hash = MANUAL_GO[k]; toast(k === 'stripe' ? 'Paste your Stripe keys in “Integrations & keys”' : 'Set it up in Settings'); return; }
   el.disabled = true; const t = el.innerHTML; el.textContent = 'Opening sign-in…';
-  try { const r = await connCall('connect', { provider: k, ret: 'integrations' }); location.href = r.url; }
+  try { const r = await connCall('connect', { provider: k, ret: 'integrations',replies:el.dataset.replies==='yes' }); location.href = r.url; }
   catch (e) { toast(e.message); el.disabled = false; el.innerHTML = t; }
 };
 ACT.integOff = el => {
@@ -10447,8 +10487,12 @@ const MAIL_QUICK = [
   ['Your proposal', 'Hi {first},\n\nI wanted to make sure you received your proposal. I’m happy to walk you through it whenever works for you.\n\nThanks,\n{me}\n{company}'],
   ['Scheduling', 'Hi {first},\n\nWe’re ready to schedule your project. What days work best for you this week or next?\n\nThanks,\n{me}\n{company}'],
 ];
+ACT.refreshReplies=el=>loadReplies(el.closest('[data-incoming]'));
 ACT.ctEmail = async el => {
-  const c = byId('customers', el.dataset.id); if(isSales()&&!pickerCustomers().includes(c))return; if (!c || !c.email) return;
+  const did=el.dataset.deal||(location.hash.startsWith('#/deal/')?location.hash.split('/')[2].split('?')[0]:'');
+  const deal=did?dealOf(did):null;
+  const c = byId('customers', el.dataset.id); if(isSales()&&!pickerCustomers().includes(c))return; if (!c || !c.email || ctDnd(c,'email'))return toast('Email unavailable for this contact.');
+  if(did&&(!deal||deal.customerId!==c.id||isSales()&&!myWorkRows().includes(deal)))return;
   if (cloud.on) await connStatus();
   const via = mailOn(), fill = t => t.replace(/\{first\}/g, (c.name || '').split(' ')[0]).replace(/\{me\}/g, (repName() || '').split(' ')[0] || 'The team').replace(/\{company\}/g, db.settings.company || '');
   modal({ title: `Email ${esc(c.name)}`, body: `<div class="small muted mb">To ${esc(c.email)} · ${via ? `from your ${via === 'gmail' ? 'Gmail' : 'Outlook'}` : `opens your email app${cloud.on ? ' — <a href="#/integrations" data-dismiss>connect Gmail or Outlook</a> to send from here' : ''}`}</div>
@@ -10459,7 +10503,10 @@ ACT.ctEmail = async el => {
       bg.addEventListener('click', e => { const b = e.target.closest('[data-m]'); if (b) { const [t, m] = MAIL_QUICK[+b.dataset.m]; $('#emSub', bg).value = `${t} — ${db.settings.company || ''}`.replace(/ — $/, ''); $('#emMsg', bg).value = fill(m); } });
       $('#emSend', bg).onclick = async () => {
         const sub = $('#emSub', bg).value.trim(), msg = $('#emMsg', bg).value.trim(); if (!sub || !msg) { toast('Write a subject and a message'); return; }
-        if (via) { const b = $('#emSend', bg); b.disabled = true; b.textContent = 'Sending…'; try { await connCall('send_email', { to: c.email, subject: sub, text: msg, via, customerId: c.id }); commLog(c, 'email', `${sub}\n\n${msg}`, via); save(); close(); render(); toast('Email sent ✓'); } catch (e) { b.disabled = false; b.innerHTML = `${ico('mail')} Send email`; toast(e.message); } return; }
+        if (via) { const b = $('#emSend', bg); b.disabled = true; b.textContent = 'Sending…'; try { const result=await connCall('send_email',{to:c.email,subject:sub,text:msg,via,customerId:c.id,dealId:did});
+          const ts=iso(new Date()),by=me(),text=sub+'\n\n'+msg,tracking=result.ref?{gmailRef:result.ref,gmailUser:cloud.user.id}:{};
+          if(deal)deal.history=[{ts,by,text:'Email · '+text,...tracking,...(isSales()?{repId:cloud.techId}:{})},...(deal.history||[])].slice(0,120);
+          if(!deal||!isSales())c.log=[{ts,by,kind:'email',text,...tracking},...(c.log||[])].slice(0,500); save(); close(); render(); toast('Email sent ✓'); } catch (e) { b.disabled = false; b.innerHTML = `${ico('mail')} Send email`; toast(e.message); } return; }
         commLog(c, 'email', `${sub}\n\n${msg}`, 'mailto'); save(); close(); render(); location.href = `mailto:${encodeURIComponent(c.email)}?subject=${encodeURIComponent(sub)}&body=${encodeURIComponent(msg)}`;
       };
     } });
@@ -13929,7 +13976,7 @@ function googleSteps(){
   return `<details class="card card-b mb setupGoogle"><summary>Google Calendar & Gmail · Setup guide</summary>
   <ol><li>Choose Connect Google Calendar below. Sign in with your work account and approve access.</li>
   <li>Choose Sync now and check an assigned visit in <a href="https://calendar.google.com/" target="_blank" rel="noopener">Google Calendar</a>. Busy times appear on the dispatch board.</li>
-  ${!compactRole()||isSales()?'<li>Connect Gmail separately. Send a test email to yourself from a contact and check <a href="https://mail.google.com/" target="_blank" rel="noopener">Sent</a>. Gmail sends email only. Incoming replies stay in Gmail.</li>':''}</ol>
+  ${!compactRole()||isSales()?'<li>Connect Gmail separately. Send a test email to yourself from a contact and check <a href="https://mail.google.com/" target="_blank" rel="noopener">Sent</a>. Enable Gmail replies to see customer replies in Communications. Incoming messages stay in Gmail.</li>':''}</ol>
   ${cloud.platform||cloud.superadmin?`<details><summary>Platform setup · only if Connect is missing</summary><ol>
   <li>Use the existing Tasquill project or <a href="https://console.cloud.google.com/projectcreate">create a project</a>. Enable <a href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com">Calendar</a>, <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com">Gmail</a> and optionally <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com">Drive</a>.</li>
   <li>Set <a href="https://console.cloud.google.com/auth/overview">Google Auth</a> branding to Tasquill, tasquill.com and your support email. Choose <a href="https://console.cloud.google.com/auth/audience">External</a>, add test users and complete verification before public use if requested.</li>
@@ -14295,7 +14342,7 @@ function myWorkCard(r,detail=false){
 
     <div class="workActions">
     ${phone?`<a class="btn" href="tel:${phone}">${ico('phone')}Call</a><a class="btn" href="sms:${phone}">${ico('sms')}Text</a>`:''}
-    ${c.email?`<button class="btn" data-act="ctEmail" data-id="${esc(c.id)}">${ico('mail')}Email</button>`:''}
+    ${c.email?`<button class="btn" data-act="ctEmail" data-id="${esc(c.id)}" data-deal="${esc(r.id)}">${ico('mail')}Email</button>`:''}
     <label class="btn" tabindex="0" role="button">${ico('upload')}Photo<input hidden type="file" capture="environment" accept="image/*" data-doc-upload="lead" data-id="${id}"></label></div>
     <div class="repQuick"><button class="btn sm" data-act="repUpdate" data-id="${id}">${flags.open?'Note / follow-up':'Add note'}</button>
     ${!detail&&compactAllowed('deal')?`<a class="btn sm" href="#/deal/${id}">Open deal →</a>`:''}</div>
