@@ -1936,13 +1936,47 @@ function fcLine(x){
     ${metric('After overhead',overhead.after,x.loss)}<div><span>Forecast margin</span><b>${F.revenue>0?pct2(overhead.after/F.revenue):'—'}</b></div></div>
     <div class="row mt" style="flex-wrap:wrap"><button class="btn primary sm" data-act="tdFin" data-id="${esc(j.id)}">Project financials →</button><button class="btn sm" data-act="addCost" data-id="${esc(j.id)}">＋ Paid cost</button></div></div></div></details>`;
 }
+function schedulePrep(j){
+  if(!j?.id||!canScheduleDeal()||!j.leadId||!Array.isArray(db.tasks))return;
+  const key='prep:'+j.id;
+  const t=db.tasks.find(x=>x.dedupe===key);
+  if(!j.start||j.status!=='scheduled'||j.archived){
+    if(t&&!t.done){t.done=true;t.prepCancelled=true;}
+    return;
+  }
+  const stamp=JSON.stringify([j.start,j.duration,[...(j.techIds||[])].sort(),j.customerId,serviceBucket(j)]);
+  if(t?.prepStamp===stamp&&!t.prepCancelled)return;
+  const task=t||{id:uid(),dedupe:key,createdAt:iso(new Date()),assignee:'',link:{kind:'job',id:j.id},wf:'Project scheduled'};
+  Object.assign(task,{title:'Confirm crew, materials and access · '+j.number+' · '+(projectServices[serviceBucket(j)]||j.division),due:ymd(new Date(j.start)),customerId:j.customerId,done:false,prepStamp:stamp,prepCancelled:false});
+  delete task.doneAt;
+  if(!t)db.tasks.unshift(task);
+}
+function serviceCompare(rows){
+  const groups=new Map();
+  for(const r of rows){
+    const k=serviceBucket(r.j),g=groups.get(k)||{n:0,rev:0,cash:0,due:0,after:0};
+    g.n++;
+    g.rev+=r.F.revenue;g.cash+=r.cash;g.due+=r.payable;g.after+=r.overhead.after;
+    groups.set(k,g);
+  }
+  if(!groups.size)return '';
+  const cell=v=>'<td class="right '+(v<-.005?'down':'')+'">'+money2(v)+'</td>';
+  return '<details class="card mb"><summary class="card-b" style="cursor:pointer"><b>Compare services</b> · '+rows.length+' projects across this division</summary><div class="table-wrap"><table><thead><tr><th>Service</th><th>Jobs</th><th>Contract</th><th>Cash after payments</th><th>To pay</th><th>Forecast after overhead</th><th>Margin</th></tr></thead><tbody>'+
+  [...groups].sort((a,b)=>b[1].after-a[1].after).map(([k,g])=>'<tr><td>'+esc(projectServices[k]||k||'Other')+'</td><td>'+g.n+'</td>'+[g.rev,g.cash,g.due,g.after].map(cell).join('')+'<td class="right">'+(g.rev>0?(100*g.after/g.rev).toFixed(1)+'%':'—')+'</td></tr>').join('')+'</tbody></table></div><p class="card-b small muted">All services before filters. Forecast includes configured overhead. Cash is collected less recorded payments.</p></details>';
+}
+function agencySummary(list){
+  const live=list.filter(c=>!c.deletedAt);
+  const total=k=>live.reduce((n,c)=>n+num(c[k]),0);
+  return '<div class="card card-b mb" style="display:flex;gap:24px;flex-wrap:wrap">'+[['Companies',live.length],['Memberships',total('users')],['Records',total('records')],['Without users',live.filter(c=>c.users!=null&&!num(c.users)).length]].map(([k,v])=>'<div><div class="small muted">'+k+'</div><strong>'+v.toLocaleString()+'</strong></div>').join('')+'</div>';
+}
+
 function fcDesk(projects){
   const service=state.filters.fcService||'all',key=state.filters.fcKey||'';
-  const rows=projects.filter(({j})=>service==='all'||serviceBucket(j)===service).map(fcEntry);
+  const allEntries=projects.map(fcEntry),rows=allEntries.filter(({j})=>service==='all'||serviceBucket(j)===service);
   const sum=f=>sumBy(rows,r=>Math.round(f(r)*100))/100;
   const shown=rows.filter(x=>!key||x[key]).sort((a,b)=>Number(b.check)-Number(a.check)||Number(b.overdue)-Number(a.overdue)||a.overhead.after-b.overhead.after);
   const stat=(name,value)=>`<div><span>${name}</span><b class="${value<0?'down':''}">${money2(value)}</b></div>`;
-  return `<section class="fcDesk"><div class="fcTools"><select class="inp" aria-label="Project service" data-act-input="fcService">${Object.entries({all:'All services',...projectServices}).map(([k,label])=>`<option value="${k}" ${service===k?'selected':''}>${label}</option>`).join('')}</select>
+  return serviceCompare(allEntries)+`<section class="fcDesk"><div class="fcTools"><select class="inp" aria-label="Project service" data-act-input="fcService">${Object.entries({all:'All services',...projectServices}).map(([k,label])=>`<option value="${k}" ${service===k?'selected':''}>${label}</option>`).join('')}</select>
     <span class="small muted">${rows.length} projects · All dates · Excludes cancelled projects</span></div>
     <div class="card fcTotals">${stat('Collected',sum(x=>x.F.collected))}${stat('Paid out',sum(x=>x.paid.total))}${stat('To pay',sum(x=>x.payable))}${stat('Invoice balance',sum(x=>x.F.ar))}${stat('Forecast after overhead',sum(x=>x.overhead.after))}</div>
     <p class="small muted">Totals cover this service. Cash uses invoice payments less costs marked paid, including stock and warranty allocations. It is not a bank balance. Timesheets count as costs, not confirmed payouts. To pay includes unpaid bills, direct costs and approved commissions. Open purchase orders are commitments only.</p>
@@ -2225,8 +2259,9 @@ function jobModal(j, preset = {}) {
         }
         nj.number = nextNum('job');
         setVisitTemplate(nj);
-        db.jobs.unshift(nj); log(`Job ${nj.number} created: ${nj.title}`); toast('Job created'); emit('job.created', 'job', nj); setTimeout(() => location.hash = '#/job/' + nj.id);
+        db.jobs.unshift(nj); if(preset.deal)schedulePrep(nj); log(`Job ${nj.number} created: ${nj.title}`); toast('Job created'); emit('job.created', 'job', nj); setTimeout(() => location.hash = '#/job/' + nj.id);
       } else { if (j.start && start && j.start !== start) { projInit(j); hist(j, `Rescheduled from ${fDay(j.start)} ${fTime(j.start)} to ${fDay(start)} ${fTime(start)}`); j.reschedules = (j.reschedules || 0) + 1; } Object.assign(j, data); if (!start) j.status = 'unscheduled'; else if (j.status === 'unscheduled') j.status = 'scheduled'; }
+      if(!isNew&&j.leadId)schedulePrep(j);
       if(preset.deal){
         const linked=dealOf(preset.deal);
         const scheduled=preset.stage||(!CLOSED.includes(linked.stage)&&PIPELINES[leadPipe(linked)]?.stages.find(([,name])=>/^(installation|project|job|install) scheduled$/i.test(name.trim()))?.[0]);
@@ -12964,9 +12999,10 @@ async function permSave(role) {
 document.addEventListener('change', e => { const t = e.target; if (t.dataset && (t.dataset.pm || t.dataset.pg) && (canAdmin() || isAgency())) permSave(t.dataset.pm || t.dataset.pg); });
 
 // ── Agency View: todo lo técnico, solo para el equipo de Tasquill ──
-function agencyDirectory(list,query=''){
+function agencyDirectory(list,query='',sort='name'){
   const matches=list.filter(c=>!c.deletedAt && String(c.name).toLowerCase().includes(query.trim().toLowerCase()));
-  return matches.map(c=>`<div class="list-item" style="flex-wrap:wrap"><div style="flex:1;min-width:170px"><b>${esc(c.name)}</b><div class="small muted">${num(c.users)} users · ${esc(c.status||'')}</div></div>
+  matches.sort((a,b)=>(['users','records'].includes(sort)?num(b[sort])-num(a[sort]):0)||String(a.name).localeCompare(String(b.name)));
+  return matches.map(c=>`<div class="list-item" style="flex-wrap:wrap"><div style="flex:1;min-width:170px"><b>${esc(c.name)}</b><div class="small muted">${num(c.users)} users · ${num(c.records).toLocaleString()} records · ${esc(c.status||'')}</div></div>
     <button class="btn sm" data-act="agProfile" data-id="${esc(c.id)}">Profile</button>
     <button class="btn sm" data-act="agTeam" data-id="${esc(c.id)}">Team access</button>
     <button class="btn primary sm" data-act="pfOpen" data-id="${esc(c.id)}">Open company</button></div>`).join('')||'<p class="muted">No companies found.</p>';
@@ -13009,8 +13045,8 @@ async function agencyPanel(box,q){
     const companies=await pfRpc('platform_companies')||[];
     if(!box.isConnected)return;
     cloud.pfList=companies;
-    box.innerHTML=`<div class="card"><div class="card-h"><h3>Companies</h3><input class="inp" id="agSearch" type="search" placeholder="Search companies" aria-label="Search companies"></div><div class="card-b" id="agRows">${agencyDirectory(companies)}</div></div>`;
-    $('#agSearch').oninput=e=>{$('#agRows').innerHTML=agencyDirectory(companies,e.target.value);};
+    box.innerHTML=agencySummary(companies)+`<div class="card"><div class="card-h" style="flex-wrap:wrap"><h3>Companies</h3><select id="agSort" class="inp" aria-label="Sort companies"><option value="name">Name A–Z</option><option value="records">Most records</option><option value="users">Most users</option></select><input class="inp" id="agSearch" type="search" placeholder="Search companies" aria-label="Search companies"></div><div class="card-b" id="agRows">${agencyDirectory(companies)}</div></div>`;
+    $('#agSearch').oninput=$('#agSort').onchange=()=>{$('#agRows').innerHTML=agencyDirectory(companies,$('#agSearch').value,$('#agSort').value);};
   }catch(e){box.textContent=/PGRST202|could not find the function/i.test(e.message)?'Agency access setup is pending.':e.message;}
 }
 async function agencyChange(action,email,id){
@@ -14133,10 +14169,11 @@ function workFlags(r){
   const today=ymd(new Date());
   if(isSales()){
     const status=leadCat(r), open=!['won','lost'].includes(status);
-    const next=repWhen(r);return {all:true,open,due:!!(open&&next&&next<=today),late:!!(open&&next&&next<today),today:open&&next===today,missing:open&&!next,won:status==='won',lost:status==='lost'};
+    const next=repWhen(r);return {all:true,focus:open&&(!next||next<=today),open,due:!!(open&&next&&next<=today),late:!!(open&&next&&next<today),today:open&&next===today,missing:open&&!next,won:status==='won',lost:status==='lost'};
   }
   const active=crewActive(r);
-  return {all:true,review:active&&r.crewReview?.state==="sent",finished:r.status==="completed"||!!r.ops?.closed,today:!!(active&&r.start&&ymd(new Date(r.start))===today),active,
+  const returned=active&&r.crewReview?.state==="returned";
+  return {all:true,focus:!!(returned||(active&&r.start&&ymd(new Date(r.start))===today)),returned,review:active&&r.crewReview?.state==="sent",finished:r.status==="completed"||!!r.ops?.closed,today:!!(active&&r.start&&ymd(new Date(r.start))===today),active,
     photos:!!(active&&compactAllowed('photos')&&((p)=>p.missing||p.pending)(crewPhotos(r)))};
 }
 function filterWork(){
@@ -14399,15 +14436,17 @@ function compactPage(route,id){
   const key=JSON.stringify([cloud.company?.id,cloud.user?.id,cloud.techId,cloud.role]);
   if(key!==workFilter.key)workFilter={key,tab:'all',q:''};
   const filters=sales?[['all','All'],['late','Overdue'],['today','Today'],['missing','No date'],['open','Open'],['won','Won'],['lost','Lost']]:[['all','All'],['today','Today'],['active','Active'],...(compactAllowed('photos')?[['photos','Photos']]:[]),['review','Review'],['finished','Done']];
+  filters.splice(1,0,['focus',sales?'Due or no date':'Today or returned']);
+  if(!sales)filters.splice(2,0,['returned','Returned']);
   if(!filters.some(([k])=>k===workFilter.tab))workFilter.tab='all';
   const flags=list.map(workFlags);
   if(sales)list.sort((a,b)=>Number(workFlags(b).due)-Number(workFlags(a).due)||Number(workFlags(b).open)-Number(workFlags(a).open)||String(repWhen(a)||'z').localeCompare(String(repWhen(b)||'z')));
-  else list.sort((a,b)=>Number(workFlags(b).today)-Number(workFlags(a).today)||Number(workFlags(b).active)-Number(workFlags(a).active)||String(a.start||'z').localeCompare(String(b.start||'z')));
+  else list.sort((a,b)=>Number(workFlags(b).returned)-Number(workFlags(a).returned)||Number(workFlags(b).today)-Number(workFlags(a).today)||Number(workFlags(b).active)-Number(workFlags(a).active)||String(a.start||'z').localeCompare(String(b.start||'z')));
   return '<section class="workHub '+(sales?'repHub':'crewHub')+'">'+head(sales?(detail?'Deal details':'My leads'):(detail?'Work details':'My projects'),new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}),detail?'<a class="btn" href="#/home">Back to list</a>':sales?repPortalLink()+'<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>':'')+
     (sales&&!detail?'<a class="btn sm mb" href="#/salesRank">Sales ranking →</a>'+repStart(rows):'')+
     (!detail&&list.length?`<div class="workTools"><label>${ico('search')}<input class="inp" id="assignedSearch" type="search" value="${esc(workFilter.q)}" placeholder="${sales?'Name, phone, city or service':'Customer, project or service'}" aria-label="Search my assignments"></label>
     <div class="workFilters">${filters.map(([k,label])=>`<button data-act="workFilter" data-filter="${k}" aria-pressed="${k===workFilter.tab}">${label} <b>${flags.filter(f=>f[k]).length}</b></button>`).join('')}</div></div>
-    <div class="workLine workMeta"><span id="assignedCount" aria-live="polite"></span><span>${sales?'Due first':'Today first'}</span></div>
+    <div class="workLine workMeta"><span id="assignedCount" aria-live="polite"></span><span>${sales?'Due first':'Returned first'}</span></div>
     <div class="empty" hidden id="workEmpty">No matches <button class="btn" data-act="workFilter" data-filter="all" data-reset="1">Reset filters</button></div>`:'')+
     '<div class="grid g3 compactCards">'+(list.map(r=>myWorkCard(r,detail)).join('')||'<div class="card card-b">No assignments yet. New work will appear here.</div>')+'</div></section>';
 }
