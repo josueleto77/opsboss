@@ -79,7 +79,7 @@ async function sign(s: string) {
 }
 async function tokenCall(p: string, body: Record<string, string>) {
   const ms = PROVIDERS[p].kind === 'microsoft';
-  const r = await fetch(ms ? MS_TOKEN : GOOGLE_TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: ms ? M_ID : G_ID, client_secret: ms ? M_SECRET : G_SECRET, ...(ms ? { scope: PROVIDERS[p].scopes.join(' ') } : {}), ...body }) });
+  const r = await fetch(ms ? MS_TOKEN : GOOGLE_TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: ms ? M_ID : G_ID, client_secret: ms ? M_SECRET : G_SECRET, ...(ms ? { scope: PROVIDERS[p].scopes.join(' ')+(p==='gmail'&&body.replies===true?' https://www.googleapis.com/auth/gmail.readonly':'') } : {}), ...body }) });
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`${ms ? 'Microsoft' : 'Google'} token: ${d.error_description || d.error || r.status}`);
   return d;
@@ -117,7 +117,7 @@ Deno.serve(async (req) => {
       const [mem] = mr.ok ? await mr.json() : [];
       if (!mem) return back('invalid_state');
       const prev = (await cfgGet(mem.company_id, p, uid)) || {};
-      await cfgSet(mem.company_id, p, uid, { ...prev, broken: undefined, refresh: t.refresh_token || prev.refresh, access: t.access_token, accessExp: Date.now() + t.expires_in * 1000, email: String(info.email || info.preferred_username || '').toLowerCase(), connectedAt: new Date().toISOString() });
+      await cfgSet(mem.company_id, p, uid, { ...prev, readReplies:p==='gmail'&&String(t.scope||'').split(' ').includes('https://www.googleapis.com/auth/gmail.readonly'), broken: undefined, refresh: t.refresh_token || prev.refresh, access: t.access_token, accessExp: Date.now() + t.expires_in * 1000, email: String(info.email || info.preferred_username || '').toLowerCase(), connectedAt: new Date().toISOString() });
       return back('connected');
     }
 
@@ -130,12 +130,52 @@ Deno.serve(async (req) => {
       const out: Rec = {};
       for (const p of Object.keys(PROVIDERS)) {
         const c = await cfgGet(co, p, who.id);
-        out[p] = { configured: configured(p), connected: !!(c?.refresh && !c.broken), email: c?.email || '', connectedAt: c?.connectedAt || '', ...(p === 'gdrive' && c?.folderId ? { folderUrl: `https://drive.google.com/drive/folders/${c.folderId}` } : {}), ...(c?.lastError ? { lastError: c.lastError } : {}) };
+        out[p] = { readReplies:!!c?.readReplies, configured: configured(p), connected: !!(c?.refresh && !c.broken), email: c?.email || '', connectedAt: c?.connectedAt || '', ...(p === 'gdrive' && c?.folderId ? { folderUrl: `https://drive.google.com/drive/folders/${c.folderId}` } : {}), ...(c?.lastError ? { lastError: c.lastError } : {}) };
       }
       return json({ providers: out, redirectUri: REDIRECT });
     }
 
     const p = String(body.provider || (action === 'drive_upload' ? 'gdrive' : ''));
+    const proof = (x: Rec,mail: string)=>sign(JSON.stringify(['gmail-reply-v1',co,who.id,mail,x.customer,x.deal,x.to,x.thread,x.sent]));
+    if (action==='gmail_replies') {
+      const c=await cfgGet(co,'gmail',who.id);
+      if (!c?.readReplies || !c.refresh || c.broken) return json({enabled:false});
+      const refs=body.refs;
+      if (!Array.isArray(refs)||refs.length>8) return json({error:'invalid_batch'},400);
+      const tok=await access(co,'gmail',who.id,c);
+      const messages: Rec[]=[];
+      let failed=0;
+      for(const x of refs){
+        if(!x||!x.customer||!/^[a-zA-Z0-9_-]+$/.test(x.thread)||await proof(x,c.email)!==x.proof)continue;
+        const record=async(k:string,id:string)=>{
+          const r=await fetch(SB_URL+'/rest/v1/opsboss_records?company_id=eq.'+co+'&coll=eq.'+k+'&id=eq.'+encodeURIComponent(id)+'&select=data',{headers:{apikey:SB_ANON,Authorization:who.auth}});
+          return r.ok?(await r.json())[0]?.data:null;
+        };
+        const person=await record('customers',x.customer);
+        if(!person||String(person.email||'').trim().toLowerCase()!==x.to)continue;
+        if(x.deal){
+          const d=await record('leads',x.deal);
+          if(!d||d.customerId!==x.customer||d.archived)continue;
+        }else if(who.role==='sales')continue;
+        const r=await fetch('https://gmail.googleapis.com/gmail/v1/users/me/threads/'+x.thread+'?format=full&fields=messages(id,internalDate,labelIds,snippet,payload)',{headers:{Authorization:'Bearer '+tok}});
+        if(!r.ok){failed++;continue}
+        const list=(await r.json()).messages||[];
+        const i=list.findIndex((m:Rec)=>m.id===x.sent);
+        if(i<0)continue;
+        const plain=(p:Rec):string=>!p||p.filename?'':p.mimeType==='text/plain'?p.body?.data||'':(p.parts||[]).map(plain).find(Boolean)||'';
+        for(const m of list.slice(i+1)){
+          if(m.labelIds?.some((l:string)=>['SENT','DRAFT','TRASH','SPAM'].includes(l)))continue;
+          const header=(key:string)=>String(m.payload?.headers?.find((h:Rec)=>h.name.toLowerCase()===key)?.value||'');
+          const from=header('from').trim().toLowerCase();
+          if((from.match(/<([^<>]+)>$/)?.[1]||from)!==x.to)continue;
+          const raw=plain(m.payload);
+          let text=m.snippet||'';
+          if(raw)try{text=new TextDecoder().decode(Uint8Array.from(atob(raw.replaceAll('-','+').replaceAll('_','/')),v=>v.charCodeAt(0)))}catch{}
+          messages.push({id:m.id,thread:x.thread,subject:header('subject').slice(0,240),at:Number(m.internalDate),text:text.slice(0,4000)});
+        }
+      }
+      return json({enabled:true,messages,failed});
+    }
     if (action === 'send_email') {
       // Elige el buzón conectado: el que pidieron, o Gmail, o Outlook.
       const order = [String(body.via || ''), 'gmail', 'outlook'].filter((x) => x === 'gmail' || x === 'outlook');
@@ -160,7 +200,15 @@ Deno.serve(async (req) => {
       const run: Rec = { id: 'em-' + crypto.randomUUID().slice(0, 12), kind: 'email.send', system: via === 'gmail' ? 'Gmail' : 'Outlook', ts: new Date().toISOString(), by: who.email, status: r.ok ? 'ok' : 'error', attempts: 1, detail: `To ${to.replace(/^(.).*@/, '$1…@')} · ${subject.slice(0, 60)}` };
       if (!r.ok) { const e = await r.json().catch(() => ({})); run.detail += ` · ${r.status} ${e?.error?.message || ''}`.slice(0, 200); await logRun(co, run); return json({ error: 'send_failed', message: `${run.system} didn’t send it (${r.status}). Try reconnecting in Integrations.` }, 502); }
       await logRun(co, run);
-      return json({ ok: true, via, from: c.email || '' });
+      let ref;
+      if(via==='gmail'&&body.customerId&&c.email){
+        const msg=await r.json().catch(()=>({}));
+        if(msg.threadId&&msg.id){
+          const x={customer:String(body.customerId),deal:String(body.dealId||''),to:to.toLowerCase(),thread:msg.threadId,sent:msg.id};
+          ref={...x,proof:await proof(x,c.email)};
+        }
+      }
+      return json({ ok:true,via,from:c.email||'',ref });
     }
 
     if (!PROVIDERS[p]) return json({ error: 'unknown_provider' }, 400);
