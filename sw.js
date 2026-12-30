@@ -1,20 +1,32 @@
-/* Tasquill service worker: permite instalar la app y abrirla sin conexión.
-   Estrategia "network first": siempre intenta la versión nueva; usa la copia guardada solo sin internet.
-   Nunca guarda llamadas a Supabase ni a otros dominios. */
-const CACHE = 'opsboss-shell-v30';
-const BASE = new URL('./', self.location).pathname; // '/opsboss/' en github.io, '/' en tasquill.com
-const SHELL = ['./', './index.html', './styles.css', './app.js', './config.js', './manifest.webmanifest', './icons/icon-192.png'];
-self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).catch(() => {})); self.skipWaiting(); });
-self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
-self.addEventListener('fetch', e => {
-  const req = e.request, url = new URL(req.url);
-  if (req.method !== 'GET' || url.origin !== self.location.origin || !url.pathname.startsWith(BASE)) return;
-  e.respondWith(fetch(req).then(res => {
-    if (res.ok && res.type === 'basic') { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); }
-    return res;
-  }).catch(() => caches.match(req, { ignoreSearch: true }).then(r => r || caches.match('./index.html'))));
+const CACHE='opsboss-shell-v31';
+const BASE=new URL('./',self.location).pathname;
+const SDK='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js';
+const assets=['styles.css?v=20261230-start','app.js?v=20261230-start','config.js?v=20261223-leads','proposal-view.js?v=20261223-leads','cwo-view.js?v=20261223-leads','manifest.webmanifest','icons/icon-192.png'];
+const keys=new Set(assets.map(x=>new URL(x,self.location).href));
+self.addEventListener('install',e=>e.waitUntil((async()=>{
+ const c=await caches.open(CACHE);
+ await c.addAll(['./index.html',...assets.slice(0,5)].map(x=>new Request(new URL(x,self.location),{cache:'reload'})));
+ try{const r=await fetch(SDK,{mode:'cors',credentials:'omit',signal:AbortSignal.timeout(5000)});if(r.ok)await c.put(SDK,r)}catch{}
+ await self.skipWaiting();
+})()));
+self.addEventListener('activate',e=>e.waitUntil((async()=>{
+ await self.clients.claim();
+ const keys=await caches.keys();
+ await Promise.all(keys.filter(k=>k.startsWith('opsboss-shell-')&&k!==CACHE).map(k=>caches.delete(k)));
+})()));
+self.addEventListener('fetch',e=>{
+ const req=e.request,u=new URL(req.url);
+ if(req.method!=='GET')return;
+ const page=req.mode==='navigate'&&u.origin===self.location.origin&&[BASE,BASE+'index.html'].includes(u.pathname);
+ if(!page&&!keys.has(u.href)&&!(u.href===SDK&&req.mode==='cors'))return;
+ e.respondWith((async()=>{
+  const cached=await caches.match(page?'./index.html':req,{cacheName:CACHE}).catch(()=>null);
+  if(cached&&u.href===SDK)return cached;
+  const network=fetch(req,{cache:'no-cache'}).then(r=>!r.ok&&cached?cached:r).catch(()=>cached||Response.error());
+  if(!cached)return network;
+  return Promise.race([network,new Promise(resolve=>setTimeout(()=>resolve(cached),3500))]);
+ })());
 });
-
 self.addEventListener('push',event=>{
   event.waitUntil(self.registration.showNotification('Tasquill',{
     body:'You have a work reminder. Open Tasquill to review it.',
