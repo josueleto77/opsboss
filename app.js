@@ -370,19 +370,46 @@ async function rejectedRows(list) {
   }
   remoteRender();
 }
-async function cloudLoad() {
-  const page = from => cloud.sb.from(TABLE).select('coll,id,data', from ? undefined : { count: 'exact' }).order('coll').order('id').range(from, from + 999);
-  const first = await page(0); if (first.error) throw first.error;
-  const rows = [...first.data];
-  if (first.data.length === 1000) {
-    if (first.count > 1000) {
-      // Se conoce el total: el resto de las páginas se piden a la vez (de 6 en 6).
-      const froms = []; for (let f = 1000; f < first.count; f += 1000) froms.push(f);
-      for (let i = 0; i < froms.length; i += 6) { const res = await Promise.all(froms.slice(i, i + 6).map(page)); for (const r of res) { if (r.error) throw r.error; rows.push(...r.data); } }
-    }
-    // Por si entraron registros mientras se cargaba (o no vino el total): se sigue hasta una página incompleta.
-    for (let from = Math.max(1000, Math.ceil((first.count || 0) / 1000) * 1000); ; from += 1000) { const r = await page(from); if (r.error) throw r.error; rows.push(...r.data); if (r.data.length < 1000) break; }
+function startupTimeout(e){return e?.code==='57014'||/statement timeout/i.test(e?.message||'')}
+async function startupRead(run){
+  for(let i=0;;i++){
+    const result=await run();
+    if(!startupTimeout(result.error)||i>=2)return result;
+    await new Promise(resolve=>setTimeout(resolve,400*(i+1)));
   }
+}
+async function cloudLoad() {
+  const rows=[],company=cloud.acting?.id||cloud.company?.id;
+  const names=[...new Set(['settings',...COLLS])];
+  async function read(group){
+    let cursor=null,size=250;
+    for(;;){
+      let q=cloud.sb.from(TABLE).select('coll,id,data');
+      if(company)q=q.eq('company_id',company);
+      if(group.length===1){
+        q=q.eq('coll',group[0]);
+        if(cursor!==null)q=q.gt('id',cursor);
+      }else q=q.in('coll',group);
+      const {data,error}=await q.order('coll').order('id').limit(size);
+      if(group.length>1&&(startupTimeout(error)||(!error&&data.length===size))){
+        const mid=Math.ceil(group.length/2);
+        await read(group.slice(0,mid));await read(group.slice(mid));return;
+      }
+      if(error){
+        if(startupTimeout(error)&&size>25){size=Math.max(25,Math.floor(size/4));continue}
+        throw error;
+      }
+      rows.push(...data);
+      if(data.length<size)return;
+      const last=data[data.length-1].id;
+      if(last==null||last===cursor)throw Error('Could not continue loading records.');
+      cursor=last;
+    }
+  }
+  const groups=[];
+  for(let i=0;i<names.length;i+=5)groups.push(names.slice(i,i+5));
+  const worker=async()=>{while(groups.length)await read(groups.shift())};
+  await Promise.all([worker(),worker()]);
   { const seen = new Set(); for (let i = rows.length - 1; i >= 0; i--) { const k = rows[i].coll + SEP + rows[i].id; if (seen.has(k)) rows.splice(i, 1); else seen.add(k); } }
   const d = { settings: null }; COLLS.forEach(c => d[c] = []);
   let priv = null;
@@ -3271,7 +3298,7 @@ function authScreen(mode = 'login', msg = '', kind = 'bad') {
   const note = msg ? `<div class="auth-msg ${kind}">${msg}</div>` : '';
   if (mode === 'loading') { el.innerHTML = `<div class="auth-card">${logo}<h1>Tasquill</h1><p>Loading your data…</p></div>`; return; }
   if (mode === 'noaccess' || mode === 'setup') {
-    el.innerHTML = `<div class="auth-card">${logo}<h1>${mode === 'setup' ? 'Database setup needed' : 'No access yet'}</h1>${note}<p>${mode === 'setup' ? 'Run <code>opsboss/supabase/schema.sql</code> in the Supabase SQL Editor and reload this page.' : `Your account <b>${esc(cloud.user && cloud.user.email)}</b> hasn’t been invited to Tasquill yet. Ask your admin to send you an invite link (Settings → Team & access → 🔗 Invite link) and open it.`}</p><div class="row"><button class="btn" id="aRetry">Retry</button><button class="btn" id="aOut">Sign out</button><button class="btn ghost" id="aDemo">View demo</button></div></div>`;
+    el.innerHTML = `<div class="auth-card">${logo}<h1>${mode === 'setup' ? 'Could not open workspace' : 'No access yet'}</h1>${note}<p>${mode === 'setup' ? 'Tap Retry to reconnect. If the error continues, share this message with your administrator.' : `Your account <b>${esc(cloud.user && cloud.user.email)}</b> hasn’t been invited to Tasquill yet. Ask your admin to send you an invite link (Settings → Team & access → 🔗 Invite link) and open it.`}</p><div class="row"><button class="btn" id="aRetry">Retry</button><button class="btn" id="aOut">Sign out</button><button class="btn ghost" id="aDemo">View demo</button></div></div>`;
     $('#aRetry').onclick = () => location.reload();
     $('#aOut').onclick = async () => { await pushLogout(); await cloud.sb.auth.signOut(); location.reload(); };
     $('#aDemo').onclick = enterDemo;
@@ -3331,11 +3358,11 @@ async function enter(user) {
   if (cloud.entering || cloud.on) return; cloud.entering = true;
   cloud.user = user; authScreen('loading');
   try {
-    const { data: role, error } = await cloud.sb.rpc('opsboss_claim');
+    const { data: role, error } = await startupRead(()=>cloud.sb.rpc('opsboss_claim'));
     if (error) { authScreen('setup', esc(error.message)); return; }
     if (!role) { authScreen('noaccess'); return; }
     cloud.role = role;
-    try { const { data: acc } = await cloud.sb.rpc('opsboss_my_access'); cloud.perms = (acc && acc.perms) || null; cloud.techId = (acc && acc.techId) || ''; cloud.company = (acc && acc.company) || null; cloud.billing = (acc && acc.billing) || null; cloud.superadmin = !!(acc && acc.superadmin); cloud.platform = !!(acc && (acc.platform || acc.superadmin)); cloud.acting = (acc && acc.acting) || null; } catch (e) { cloud.perms = null; }
+    try { const { data: acc,error:accessError } = await startupRead(()=>cloud.sb.rpc('opsboss_my_access')); if(accessError)throw accessError; cloud.perms = (acc && acc.perms) || null; cloud.techId = (acc && acc.techId) || ''; cloud.company = (acc && acc.company) || null; cloud.billing = (acc && acc.billing) || null; cloud.superadmin = !!(acc && acc.superadmin); cloud.platform = !!(acc && (acc.platform || acc.superadmin)); cloud.acting = (acc && acc.acting) || null; } catch (e) { cloud.perms = null; if(startupTimeout(e))throw e; }
     await ghlLoadConfig();
     const { d, count } = await cloudLoad();
     db = d; migrateComp(db);
