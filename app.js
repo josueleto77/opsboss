@@ -52,10 +52,10 @@ const SERVICE_PIPES = JSON.parse(JSON.stringify(SERVICE_PIPES_DEFAULT));
 const STAGES = [['new', 'New lead'], ['contacted', 'Contacting'], ['qualified', 'Qualified'], ['visit', 'Visit / inspection scheduled'], ['design', 'Design'], ['measured', 'Measured / scoped'], ['proposal', 'Proposal sent'], ['financing', 'Financing approval'], ['rebate', 'Rebate / HEAT Loan'], ['insurance', 'Insurance claim'], ['negotiation', 'Negotiation'], ['won', 'Contract signed'], ['nurture', 'Long-term follow-up'], ['lost', 'Lost']];
 const STAGES_DEFAULT = STAGES.map(x => [...x]);
 // Pipeline de marketing (leads que entran desde HighLevel). Las claves de etapa son únicas entre pipelines.
-const MKT_STAGES_DEFAULT = [['warm', 'Warm Leads'], ['mcontacted', 'Contacted'], ['mappt', 'Appointment Set'], ['qualified', 'Qualified'], ['mwon', 'Closed Won', 'won'], ['notint', 'Not Interested']];
+const MKT_STAGES_DEFAULT = [['warm', 'Warm Leads'], ['mcontacted', 'Contacted'], ['mappt', 'Appointment Set'], ['qualified', 'Qualified'], ['notint', 'Not Interested']];
 const MKT_STAGES = MKT_STAGES_DEFAULT.map(x => [...x]);
 const PIPELINES = { solar: { name: 'Solar Pipeline', stages: SERVICE_PIPES.solar, entry: 'new', division: 'solar' }, hvac: { name: 'HVAC Pipeline', stages: SERVICE_PIPES.hvac, entry: 'new', division: 'hvac' }, roofing: { name: 'Roofing Pipeline', stages: SERVICE_PIPES.roofing, entry: 'new', division: 'roofing' }, marketing: { name: 'Marketing Leads', stages: MKT_STAGES, entry: 'warm', marketing: true } }; // reconstruido por applyPipelines()
-const CLOSED = ['won', 'lost', 'notint', 'mwon'];
+const CLOSED = ['won', 'lost', 'notint'];
 // Marketing si está en una etapa de marketing; si no, el pipeline de su servicio.
 const pipeOf = (stage, division) => MKT_STAGES.some(x => x[0] === stage) ? 'marketing' : (SERVICE_PIPES[division] ? division : 'solar');
 const leadPipe = l => (l.pipeline && PIPELINES[l.pipeline] && !MKT_STAGES.some(x => x[0] === l.stage)) ? l.pipeline : pipeOf(l.stage, l.division);
@@ -161,6 +161,8 @@ function seed() {
     const cl = CHECKLISTS[division].map(t => ({ id: uid(), t, done: status === 'completed' }));
     return { id: uid(), number: 'J-' + (++d.settings.counters.job), customerId: C[ci].id, division, title, techIds, start, duration: dur, status, items, checklist: cl, notes: '', photos: [], estimateId: null, createdAt: iso(addDays(now, -5)) };
   });
+  const acVisit = d.jobs.find(j => j.title === 'Annual AC maintenance');
+  if (acVisit) { acVisit.jobTypes = ['AC maintenance / tune-up']; setVisitTemplate(acVisit); }
   void todayIdx; void ws;
   // vincular trabajos con estimados aprobados
   const appr = d.estimates.filter(e => e.status === 'approved');
@@ -315,6 +317,7 @@ async function sync() {
   try {
     const cur = snapshot(), ups = [], dels = {}, rejected = [];
     for (const [k, v] of cur) if (cloud.shadow.get(k) !== v) { const [coll, id] = k.split(SEP); ups.push({ coll, id, data: JSON.parse(v), _k: k, _v: v }); }
+    const freshDriveJobs=ups.filter(u=>u.coll==='jobs'&&!cloud.shadow.has(u._k));
     for (const k of cloud.shadow.keys()) if (!cur.has(k)) { const [coll, id] = k.split(SEP); (dels[coll] = dels[coll] || []).push(id); }
     for (let i = 0; i < ups.length; i += 200) {
       const chunk = ups.slice(i, i + 200);
@@ -337,6 +340,8 @@ async function sync() {
     }
     setSync('ok');
     if (rejected.length) rejectedRows(rejected);
+    for(const u of freshDriveJobs)if(!rejected.includes(u))void projectDrive(u.id);
+    archiveChanges(ups.filter(u=>!rejected.includes(u)&&['jobs','invoices','leads','estimates','permits'].includes(u.coll)));
   } catch (e) {
     console.error('Tasquill sync', e);
     setSync(navigator.onLine === false ? 'offline' : 'error', e.message || String(e));
@@ -365,19 +370,46 @@ async function rejectedRows(list) {
   }
   remoteRender();
 }
-async function cloudLoad() {
-  const page = from => cloud.sb.from(TABLE).select('coll,id,data', from ? undefined : { count: 'exact' }).order('coll').order('id').range(from, from + 999);
-  const first = await page(0); if (first.error) throw first.error;
-  const rows = [...first.data];
-  if (first.data.length === 1000) {
-    if (first.count > 1000) {
-      // Se conoce el total: el resto de las páginas se piden a la vez (de 6 en 6).
-      const froms = []; for (let f = 1000; f < first.count; f += 1000) froms.push(f);
-      for (let i = 0; i < froms.length; i += 6) { const res = await Promise.all(froms.slice(i, i + 6).map(page)); for (const r of res) { if (r.error) throw r.error; rows.push(...r.data); } }
-    }
-    // Por si entraron registros mientras se cargaba (o no vino el total): se sigue hasta una página incompleta.
-    for (let from = Math.max(1000, Math.ceil((first.count || 0) / 1000) * 1000); ; from += 1000) { const r = await page(from); if (r.error) throw r.error; rows.push(...r.data); if (r.data.length < 1000) break; }
+function startupTimeout(e){return e?.code==='57014'||/statement timeout/i.test(e?.message||'')}
+async function startupRead(run){
+  for(let i=0;;i++){
+    const result=await run();
+    if(!startupTimeout(result.error)||i>=2)return result;
+    await new Promise(resolve=>setTimeout(resolve,400*(i+1)));
   }
+}
+async function cloudLoad() {
+  const rows=[],company=cloud.acting?.id||cloud.company?.id;
+  const names=[...new Set(['settings',...COLLS])];
+  async function read(group){
+    let cursor=null,size=250;
+    for(;;){
+      let q=cloud.sb.from(TABLE).select('coll,id,data');
+      if(company)q=q.eq('company_id',company);
+      if(group.length===1){
+        q=q.eq('coll',group[0]);
+        if(cursor!==null)q=q.gt('id',cursor);
+      }else q=q.in('coll',group);
+      const {data,error}=await q.order('coll').order('id').limit(size);
+      if(group.length>1&&(startupTimeout(error)||(!error&&data.length===size))){
+        const mid=Math.ceil(group.length/2);
+        await read(group.slice(0,mid));await read(group.slice(mid));return;
+      }
+      if(error){
+        if(startupTimeout(error)&&size>25){size=Math.max(25,Math.floor(size/4));continue}
+        throw error;
+      }
+      rows.push(...data);
+      if(data.length<size)return;
+      const last=data[data.length-1].id;
+      if(last==null||last===cursor)throw Error('Could not continue loading records.');
+      cursor=last;
+    }
+  }
+  const groups=[];
+  for(let i=0;i<names.length;i+=5)groups.push(names.slice(i,i+5));
+  const worker=async()=>{while(groups.length)await read(groups.shift())};
+  await Promise.all([worker(),worker()]);
   { const seen = new Set(); for (let i = rows.length - 1; i >= 0; i--) { const k = rows[i].coll + SEP + rows[i].id; if (seen.has(k)) rows.splice(i, 1); else seen.add(k); } }
   const d = { settings: null }; COLLS.forEach(c => d[c] = []);
   let priv = null;
@@ -452,7 +484,7 @@ const divOK = x => state.div === 'all' || x.division === state.div;
 const custLTV = id => db.invoices.filter(i => i.customerId === id && i.status !== 'void').reduce((s, i) => s + invPaid(i), 0);
 const custBal = id => db.invoices.filter(i => i.customerId === id && !['void', 'draft'].includes(i.status)).reduce((s, i) => s + invBal(i), 0);
 const allPayments = () => db.invoices.flatMap(i => (i.payments || []).map(p => ({ ...p, division: i.division, inv: i })));
-const nextNum = k => { const p = (k === 'inv' && db.settings.pay && /^[A-Za-z][A-Za-z -]{0,9}$/.test(db.settings.pay.invPrefix || '') ? db.settings.pay.invPrefix : null) || { est: 'E-', job: 'J-', inv: 'INV-' }[k], coll = { est: 'estimates', job: 'jobs', inv: 'invoices' }[k]; const max = Math.max(db.settings.counters[k] || 0, ...db[coll].map(x => parseInt(String(x.number || '').replace(/\D/g, ''), 10) || 0)); db.settings.counters[k] = max + 1; return p + (max + 1); };
+const nextNum = k => { const p = { est: 'E-', job: 'J-', inv: 'INV-' }[k], coll = { est: 'estimates', job: 'jobs', inv: 'invoices' }[k]; const max = Math.max(db.settings.counters[k] || 0, ...db[coll].map(x => parseInt(String(x.number || '').replace(/\D/g, ''), 10) || 0)); db.settings.counters[k] = max + 1; return p + (max + 1); };
 
 /* ───────────── Estado UI ───────────── */
 const state = { div: 'all', week: weekStart(new Date()), tabs: {}, filters: {} };
@@ -499,7 +531,7 @@ function form({ title, fields, onSave, saveLabel = 'Save', cancelLabel = 'Cancel
     },
   });
 }
-const custOptions = () => [...db.customers].sort((a, b) => a.name.localeCompare(b.name)).map(c => [c.id, c.name]);
+const custOptions = () => [...pickerCustomers()].sort((a, b) => a.name.localeCompare(b.name)).map(c => [c.id, c.name]);
 const divOptions = () => Object.entries(DIV).map(([k, v]) => [k, v.name]);
 const techOptions = () => [['', '— Unassigned —'], ...db.techs.map(t => [t.id, t.name])];
 const confirmDlg = (msg, yes) => { return modal({ title: 'Confirm', body: `<p>${msg}</p>`, foot: `<button class="btn" data-dismiss>Cancel</button><button class="btn primary" id="cfYes">Confirm</button>`, onMount(bg, close) { $('#cfYes', bg).onclick = () => { close(); yes(); save(); render(); }; } }); };
@@ -509,7 +541,7 @@ const NAV = [
   ['sec', 'Operations'], ['mywork', '★', 'My Work'], ['alerts', '🔔', 'Alerts'], ['dashboard', '◧', 'Dashboard'], ['boards', '▥', 'Team dashboards'], ['tasks', '☑', 'Tasks'], ['field', '📱', 'Field work orders'], ['schedule', '▦', 'Schedule & Dispatch'], ['pipeline', '⇶', 'Pipelines'], ['customers', '☺', 'Customers'],
   ['sec', 'Sales & Jobs'], ['quote', '✦', 'Proposal builder'], ['estimates', '✎', 'Estimates'], ['jobs', '⚒', 'Projects'], ['mycomm', '$', 'My commissions'], ['invoices', '$', 'Invoices & Payments'], ['plans', '↻', 'Memberships'], ['service', '🛠', 'Service & warranties'],
   ['sec', 'Projects'], ['permits', '⚑', 'Permits & Inspections'], ['rebates', '🏷', 'Rebates & incentives'], ['tools', '∑', 'Calculators'],
-  ['sec', 'Business'], ['finance', '◔', 'Finance'], ['accounting', '⚖', 'Accounting (QuickBooks)'], ['exceptions', '⚠', 'Exceptions'], ['purchasing', '⛟', 'Purchasing & Bills'], ['commissions', '%', 'Commissions'], ['workflows', '⚡', 'Workflows'], ['companies', '🏢', 'Companies'], ['runs', '⟳', 'Automation log'], ['audit', '🛡', 'Audit log'], ['reports', '▤', 'Reports'], ['pricebook', '☰', 'Price Book'], ['team', '◎', 'Team'], ['setup', '✓', 'Setup'], ['settings', '⚙', 'Settings'],
+  ['sec', 'Business'], ['finance', '◔', 'Finance'], ['accounting', '⚖', 'Accounting (QuickBooks)'], ['exceptions', '⚠', 'Exceptions'], ['purchasing', '⛟', 'Purchasing & Bills'], ['commissions', '%', 'Commissions'], ['workflows', '⚡', 'Automations'], ['companies', '🏢', 'Companies'], ['runs', '⟳', 'Automation log'], ['audit', '🛡', 'Audit log'], ['reports', '▤', 'Reports'], ['pricebook', '☰', 'Price Book'], ['team', '◎', 'Team'], ['setup', '✓', 'Setup'], ['settings', '⚙', 'Settings'],
 ];
 const ROUTES = {};
 // Páginas por rol (el servidor aplica los mismos límites a los datos).
@@ -525,15 +557,36 @@ const ROLE_DENY = {
   ops: ['accounting', 'commissions', 'audit'], purchasing: ['accounting', 'commissions', 'audit'],
   ops_manager: ['accounting', 'commissions', 'audit'],
 };
-const routeAllowed = r => { if (PROP_ROUTES.includes(r) && !propsOn()) return false; if (r === 'companies' || r === 'platform') return cloud.on && (cloud.platform || cloud.superadmin); if (r === 'mydocs') return !cloud.on || ['tech', 'sub'].includes(cloud.role); if (r === 'compdocs') return !cloud.on || ['owner', 'admin', 'ops', 'ops_manager', 'office', 'finance'].includes(cloud.role); if (r === 'setup') return !cloud.on || ['owner', 'admin'].includes(cloud.role); if (r === 'mycomm') return cloud.on ? cloud.role === 'sales' || (!!cloud.techId && !['tech', 'sub'].includes(cloud.role)) : false; if (!cloud.on || !cloud.role) return true; const a = roleAllowList(); if (a) return a.includes(r); return !(ROLE_DENY[cloud.role] || []).includes(r); };
+const routeAllowed = r => {
+  if(['subs','salesReps'].includes(r))return routeAllowed('team');
+  if(['salesRank','salesTotal'].includes(r))return !cloud.on||cloud.role==='sales'&&r==='salesRank'||['owner','admin','sales_manager','ops','ops_manager','finance'].includes(cloud.role)&&routeAllowed('reports');
+   if(r==='reminders')return true; if(compactRole())return compactAllowed(r); if(["coverage","photoSetup"].includes(r))return canAdmin(); if (PROP_ROUTES.includes(r) && !propsOn()) return false; if (r === 'companies' || r === 'platform' || r === 'agency') return cloud.on && (cloud.platform || cloud.superadmin); if (r === 'mydocs') return !cloud.on || ['tech', 'sub'].includes(cloud.role); if (r === 'compdocs') return !cloud.on || ['owner', 'admin', 'ops', 'ops_manager', 'office', 'finance'].includes(cloud.role); if (r === 'setup') return !cloud.on || ['owner', 'admin'].includes(cloud.role); if (r === 'mycomm') return cloud.on ? cloud.role === 'sales' || (!!cloud.techId && !['tech', 'sub'].includes(cloud.role)) : false; if (!cloud.on || !cloud.role) return true; const a = roleAllowList(); if (a) return a.includes(r); return !(ROLE_DENY[cloud.role] || []).includes(r); };
 function render() {
   leadTaskIdx = null;
   const [route, id] = (location.hash.slice(2).split('?')[0] || 'home').split('/');
-  applyPipelines(); renderNav(); renderBell();
+  applyPipelines();
+  document.body.classList.toggle('compactRole',!!compactRole());
+  if(compactRole()){
+    state.div='all';compactNav();renderBell();
+    $('#view').innerHTML=compactPage(route,id);
+    if($('#assignedSearch'))filterWork();
+    if(compactAllowed(route)){
+      if(route==='salesRank')loadSales(true);
+      if(route==='mycomm')ROUTES['mycomm:after']();
+      if(route==='integrations')integLoad();
+      if(route==='schedule'||route==='calendar')personalGoogle();
+    }
+    return;
+  }
+  renderNav(); renderBell();
   const fn = !routeAllowed(route || 'home') ? () => head('Not available', '') + `<div class="card"><div class="empty">This page isn’t available for your role (${esc(ROLE_LABEL[cloud.role] || cloud.role)}). Ask an admin if you need access.</div></div>` : (ROUTES[route] || ROUTES.dashboard);
   $('#view').innerHTML = fn(id) || '';
   billingBanner();
-  const after = ROUTES[route + ':after']; after && after(id);
+  if(route==='customer'||route==='deal')scanReplies();
+  nexisLinks($('#view'));
+  if (route==='home' && cloud.on && cloud.sb && !['tech','sub'].includes(myRole())) refreshProposalViews();
+  const after = ROUTES[route + ':after']; routeAllowed(route) && after && after(id);
+  if(routeAllowed(route)&&['schedule','calendar','calappts'].includes(route))personalGoogle();
 }
 window.addEventListener('hashchange', () => { $('#sidebar').classList.remove('open'); render(); window.scrollTo(0, 0); });
 
@@ -679,9 +732,13 @@ ROUTES.pipeline = () => {
   }).join('');
   const open = leads.filter(l => !CLOSED.includes(l.stage));
   const tabs = `<div class="tabs">${Object.entries(PIPELINES).map(([k, v]) => `<button data-act="filt" data-f="pipe" data-v="${k}" class="${pk === k ? 'on' : ''}">${v.division ? `<span class="div-dot d-${v.division}"></span> ` : ''}${v.name} <span class="muted">${db.leads.filter(l => k === 'marketing' || !v.division ? divOK(l) : true).filter(l => leadPipe(l) === k && !CLOSED.includes(l.stage)).length}</span></button>`).join('')}</div>`;
-  return head(P.name, pk === 'marketing' ? `${open.length} open marketing leads · new HighLevel leads land in Warm Leads` : `${open.length} open opportunities · ${money(open.reduce((s, l) => s + num(l.value), 0))} in play`, `${canEditSettings() ? '<a class="btn" href="#/pipelinesEdit">⚙ Edit pipelines</a>' : ''}<button class="btn primary" data-act="newLead" data-pipe="${pk}">＋ New deal</button>`) + tabs + `<div class="kanban fit${colsDef.length > 13 ? ' two' : ''}" style="--n:${colsDef.length > 13 ? Math.ceil(colsDef.length / 2) : colsDef.length}">${cols}</div>`;
+  return head(P.name, pk === 'marketing' ? `${open.length} open marketing leads · new HighLevel leads land in Warm Leads` : `${open.length} open opportunities · ${money(open.reduce((s, l) => s + num(l.value), 0))} in play`, `${canEditSettings() ? '<a class="btn" href="#/pipelinesEdit">⚙ Edit pipelines</a>' : ''}<button class="btn primary" data-act="newLead" data-pipe="${pk}">＋ Create New Opportunity</button>`) + tabs + `<div class="kanban fit${colsDef.length > 13 ? ' two' : ''}" style="--n:${colsDef.length > 13 ? Math.ceil(colsDef.length / 2) : colsDef.length}">${cols}</div>`;
 };
 ROUTES['pipeline:after'] = () => {
+  if((PV().q||PV().focus)&&!PV().open){
+    const board=$('#hsBoard'),col=board?.querySelector('.kcol:has([data-lead])');
+    if(col)board.scrollLeft=col.getBoundingClientRect().left-board.getBoundingClientRect().left;
+  }
   $$('[data-lead]').forEach(el => {
     el.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', el.dataset.lead));
     el.addEventListener('click', () => leadModal(db.leads.find(l => l.id === el.dataset.lead)));
@@ -692,12 +749,68 @@ ROUTES['pipeline:after'] = () => {
     col.addEventListener('drop', e => { e.preventDefault(); col.classList.remove('over'); const l = db.leads.find(x => x.id === e.dataTransfer.getData('text/plain')); if (!l || l.stage === col.dataset.stage || col.dataset.stage === '__other') return; if (col.dataset.stage === 'lost') { const r = prompt('Why was this lead lost? (required)'); if (!r || !r.trim()) return; l.lostReason = r.trim(); } l.stage = col.dataset.stage; l.stageAt = iso(new Date()); log(`Lead "${l.title}" → ${leadStageName(l)}`); emit('lead.stage', 'lead', l, { to: l.stage }); save(); render(); });
   });
 };
-function leadModal(l, pipe) {
+function proposalContactMatch(v) {
+  const norm=x=>String(x||'').trim().toLowerCase();
+  const phone=x=>String(x||'').replace(/\D/g,'').replace(/^1(?=\d{10}$)/,'');
+  const email=norm(v.email), tel=phone(v.phone);
+  const found=db.customers.filter(c=>(email && norm(c.email)===email) || (tel.length>=10 && phone(c.phone)===tel));
+  const c=found[0];
+  if (!c) return null;
+  if (found.length!==1 || c.archived || norm(c.name)!==norm(v.name) ||
+      (email && c.email && norm(c.email)!==email) || (tel && c.phone && phone(c.phone)!==tel)) return false;
+  return c;
+}
+function proposalDeal(e) {
+  return db.leads.find(l=>l.customerId===e.customerId && l.estimateId===e.id) ||
+    db.leads.find(l=>l.customerId===e.customerId && l.id && l.id===e.proposal?.input?.leadId && !l.estimateId);
+}
+function proposalDealDraft(e,prior) {
+  const pub=e.agreement?.pub || e.proposal?.pub;
+  const valid=k=>PIPELINES[k] && !PIPELINES[k].marketing && PIPELINES[k].division===e.division;
+  const pipeline=[prior?.pipeline,e.division,...Object.keys(PIPELINES)].find(valid);
+  if (!pipeline || !pub || !db.customers.some(c=>c.id===e.customerId)) return null;
+  const stages=PIPELINES[pipeline].stages;
+  const stage=e.status==='approved' ? (stages.find(x=>x[0]==='won'||x[2]==='won')?.[0] || 'won') :
+    (stages.find(x=>x[0]==='proposal')?.[0] || stages[0][0]);
+  const details=(pub.services||[]).map(s=>[s.title,s.headline].filter(Boolean).join(' · '));
+  return {id:'proposal-'+e.id,estimateId:e.id,customerId:e.customerId,owner:prior?.owner||e.salesRepId||'',
+    title:e.title,division:e.division,pipeline,stage,value:num(pub.total),source:cust(e.customerId).source||'Proposal',
+    createdAt:iso(new Date()),history:[],notes:[e.number,...details,e.notes].filter(Boolean).join('\n')};
+}
+function ensureApprovedDeal(e,j) {
+  if (e.status!=='approved') return;
+  const existing=proposalDeal(e), draft=e.proposal?.pub ? proposalDealDraft(e,existing) : null;
+  if (!draft && !existing) return;
+  if (!draft && existing) { existing.jobId=j.id; j.leadId=existing.id; if (existing.stage!=='won') { existing.stage='won';nxRoute(existing,true); existing.stageAt=iso(new Date()); emit('lead.stage','lead',existing,{to:'won'}); } return existing; }
+  const l=existing||draft, before=existing?.stage;
+  if (!existing && db.leads.some(x=>x.id===l.id)) return;
+  Object.assign(l,{pipeline:draft.pipeline,division:e.division,value:draft.value,owner:draft.owner});
+  l.estimateId=e.id; l.jobId=j.id; j.leadId=l.id; l.stage=draft?.stage||'won';nxRoute(l,true);
+  if (e.proposal?.input) e.proposal.input.leadId=l.id;
+  if (before===l.stage) return l;
+  l.stageAt=e.approvedAt||iso(new Date());
+  (l.history ||= []).unshift({ts:l.stageAt,by:me(),text:'Approved '+e.number+' · '+money2(l.value)});
+  if (!existing) { db.leads.unshift(l); emit('lead.created','lead',l); }
+  emit('lead.stage','lead',l,{to:l.stage});
+  return l;
+}
+function proposalAction(e) {
+  if (!e.proposal?.pub || !propsOn() || !routeAllowed('deal') || e.archived) return '';
+  const l=proposalDeal(e);
+  if (isSales() && (!cloud.techId || (e.salesRepId||l?.owner)!==cloud.techId)) return '';
+  if (l) return `<a class="btn sm" href="#/deal/${encodeURIComponent(l.id)}">View Deal</a>`;
+  return e.status==='declined'?'':`<button class="btn sm primary" data-act="proposalDeal" data-id="${esc(e.id)}">Create Deal</button>`;
+}
+function leadModal(l, pipe, origin) {
+  if(nxIntake()&&!l&&!origin)pipe='marketing';
   const isNew = !l;
   l = l || { owner: isSales() ? cloud.techId : '', id: uid(), pipeline: PIPELINES[pipe] && !PIPELINES[pipe].marketing ? pipe : '', stage: (PIPELINES[pipe] || PIPELINES.solar).entry, createdAt: iso(new Date()), division: PIPELINES[pipe] && PIPELINES[pipe].division ? PIPELINES[pipe].division : (state.div !== 'all' ? state.div : 'solar'), value: 0, source: 'Google', next: ymd(addDays(new Date(), 1)) };
+  if (origin) Object.assign(l,proposalDealDraft(origin));
+  if(isNew)nxRoute(l,origin?.status==='approved');
+  const originStatus=origin?.status;
   let dealGet = null;
   const m = form({
-    title: isNew ? 'New Deal' : 'Deal: ' + esc(l.title),
+    title: isNew ? 'Create New Opportunity' : 'Deal: ' + esc(l.title),
     fields: [
       { k: 'customerId', label: 'Customer', type: 'select', options: [['__new', '＋ New customer…'], ...custOptions()], value: l.customerId || '__new' },
       { k: 'newName', label: 'Name (if new)', value: '' }, { k: 'newPhone', label: 'Phone (if new)', type: 'tel', value: '' },
@@ -706,19 +819,28 @@ function leadModal(l, pipe) {
       { k: 'title', label: 'Opportunity', value: l.title, required: true, ph: 'Filled in from the type — change it if you like' },
       { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: l.division },
       { k: 'value', label: 'Estimated value ($)', type: 'number', value: l.value },
-      { k: 'pipeKey', label: 'Pipeline', type: 'select', options: Object.entries(PIPELINES).map(([k, v]) => [k, v.name]), value: leadPipe(l) },
+      { k: 'pipeKey', label: 'Pipeline', type: 'select', options: Object.entries(PIPELINES).filter(([k])=>!nxMarketing(l)||k==='marketing').map(([k, v]) => [k, v.name]), value: leadPipe(l) },
       { k: 'stage', label: 'Stage', type: 'select', options: stageOptionsForPipe(leadPipe(l)), value: l.stage },
-      { k: 'source', label: 'Lead source', type: 'select', options: SOURCES, value: srcEN(l.source) },
+      { k: 'source', label: 'Lead source', type: 'select', options: [...new Set([...SOURCES,srcEN(l.source)].filter(Boolean))], value: srcEN(l.source) },
       { k: 'next', label: 'Next follow-up', type: 'date', value: l.next },
       { k: 'notes', label: 'Notes', type: 'textarea', full: true, value: l.notes },
     ],
-    extraFoot: isNew ? '' : `<button class="btn danger" id="ldDel" style="margin-right:auto">Delete</button>${leadPipe(l) === 'marketing' ? `<button class="btn" id="ldToSales">→ Move to ${DIV[l.division] ? DIV[l.division].name : 'Sales'} Pipeline</button>` : ''}<button class="btn" id="ldEst">→ Create proposal</button>`,
+    extraFoot: isNew ? '' : `<button class="btn danger" id="ldDel" style="margin-right:auto">Delete</button>${leadPipe(l) === 'marketing' ? `<button class="btn" id="ldToSales">${nxMarketing(l)?'Close won': '→ Move to'} ${DIV[l.division] ? DIV[l.division].name : 'Sales'} Pipeline</button>` : ''}<button class="btn" id="ldEst">→ Create proposal</button>`,
     onSave(v, bg) {
+      if(isSales()&&(!cloud.techId||(v.customerId!=='__new'&&!pickerCustomers().some(c=>c.id===v.customerId))))return false;
+      if (origin && (origin.status!==originStatus || !proposalAction(origin) || db.leads.some(x=>x.id===l.id) || !db.estimates.includes(origin) || proposalDeal(origin) || v.customerId!==origin.customerId ||
+          v.division!==origin.division || (!nxMarketing(l)&&PIPELINES[v.pipeKey]?.division!==origin.division) || origin.status==='declined' || !propsOn() || !routeAllowed('deal'))) {
+        toast('Review the linked proposal, customer and service before creating this deal.'); return false;
+      }
       if (v.customerId === '__new') { if (!v.newName) { toast('Enter the new customer\'s name'); return false; } const c = newCustomer({ name: v.newName, phone: v.newPhone, email: v.newEmail, ...splitAddr(v.newAddress), source: v.source }); v.customerId = c.id; }
       delete v.newName; delete v.newPhone; delete v.newEmail; delete v.newAddress; if (!v.category) delete v.category;
       const pk2 = v.pipeKey; delete v.pipeKey; v.pipeline = PIPELINES[pk2] && !PIPELINES[pk2].marketing ? pk2 : (l.pipeline || '');
       const prevStage = l.stage; const needNow = v.stage !== prevStage ? stageNeeds({ ...l, ...v }, v.stage) : []; if (needNow.length) { toast(`“${esc(stageOptionsForPipe(pk2).find(x => x[0] === v.stage)?.[1] || v.stage)}” needs: ${needNow.map(k => STAGE_FIELDS[k][0]).join(', ')}. Move it from the board or the deal panel to fill them in.`); return false; } if (v.stage === 'lost' && prevStage !== 'lost') { const r = prompt('Why was this lead lost? (required)'); if (!r || !r.trim()) { toast('A lost reason is required'); return false; } l.lostReason = r.trim(); } Object.assign(l, v); if (dealGet) { l.deal = dealGet(); const k = dealCalc(leadDiv(l), l.deal, dealOwnerId(l), l.value); if (k.solar && k.price) l.value = k.net; }
-      if (isNew) { l.stageAt = l.createdAt; db.leads.unshift(l); log(`New deal: ${cust(l.customerId).name} (${DIV[l.division].name})`); toast('Deal created'); emit('lead.created', 'lead', l);
+      if (origin) {
+        (origin.proposal.input ||= {}).leadId=l.id;
+        if (origin.status==='approved') Object.assign(l,{value:num(origin.proposal.pub.total),stage:proposalDealDraft(origin).stage,jobId:origin.jobId});
+      }
+      if (isNew) { nxRoute(l,origin?.status==='approved');l.stageAt = l.createdAt; db.leads.unshift(l); log(`New deal: ${cust(l.customerId).name} (${DIV[l.division].name})`); toast('Deal created'); emit('lead.created', 'lead', l);
         const pend = bg && $$('[data-ld-cat]', bg).flatMap(i => [...i.files].map(f => [i.dataset.ldCat, f]));
         if (pend && pend.length) setTimeout(async () => { for (const cat of [...new Set(pend.map(x => x[0]))]) await docUploadFiles('lead', l, pend.filter(x => x[0] === cat).map(x => x[1]), cat); }, 0); }
       else if (prevStage !== l.stage) { l.stageAt = iso(new Date()); emit('lead.stage', 'lead', l, { to: l.stage }); }
@@ -739,14 +861,14 @@ function leadModal(l, pipe) {
     docBox.addEventListener('change', e => { const i = e.target.closest('[data-ld-cat]'); if (!i) return; const f = i.closest('.ld-doc').querySelector('.ld-doc-f'); f.textContent = [...i.files].map(x => x.name).join(', ') || 'No file'; f.classList.toggle('muted', !i.files.length); i.closest('.ld-doc').classList.toggle('ok', !!i.files.length); });
   }
   const fillStages = () => { const cur = sSel.value, opts = stageOptionsForPipe(pSel.value); sSel.innerHTML = opts.map(([k, v]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${esc(v)}</option>`).join(''); if (!opts.some(o => o[0] === cur)) sSel.value = opts[0][0]; };
-  dealGet = dealPriceBox(m, l);
+  if(!isSales())dealGet = dealPriceBox(m, l);
   if (pSel && sSel) pSel.onchange = () => { const P = PIPELINES[pSel.value]; if (P && P.division && dSel) dSel.value = P.division; fillStages(); drawDocBox(); };
   if (dSel && pSel) dSel.onchange = () => { const cur = PIPELINES[pSel.value]; if (cur && cur.division && cur.division !== dSel.value && PIPELINES[dSel.value]) { pSel.value = dSel.value; fillStages(); } drawDocBox(); };
   if (!isNew) {
     $('#ldDel', m.el).onclick = () => { m.close(); confirmDlg('Delete this lead?', () => { db.leads = db.leads.filter(x => x.id !== l.id); }); };
     const toSales = $('#ldToSales', m.el);
-    if (toSales) toSales.onclick = () => { m.close(); l.stage = 'new'; l.pipeline = l.pipeline && PIPELINES[l.pipeline] && !PIPELINES[l.pipeline].marketing ? l.pipeline : ''; l.stageAt = iso(new Date()); const pn = PIPELINES[leadPipe(l)].name; log(`Lead "${l.title}" moved to ${pn}`); emit('lead.stage', 'lead', l, { to: 'new' }); save(); state.filters.pipe = leadPipe(l); render(); toast('Moved to ' + pn); };
-    { const b = $('#ldEst', m.el); if (b) { if (!propsOn()) b.remove(); else b.onclick = () => { m.close(); QB = null; location.hash = '#/quote?lead=' + l.id; }; } }
+    if (toSales) toSales.onclick = () => { m.close();if(nxMarketing(l))return nxClose(l); l.stage = 'new'; l.pipeline = l.pipeline && PIPELINES[l.pipeline] && !PIPELINES[l.pipeline].marketing ? l.pipeline : ''; l.stageAt = iso(new Date()); const pn = PIPELINES[leadPipe(l)].name; log(`Lead "${l.title}" moved to ${pn}`); emit('lead.stage', 'lead', l, { to: 'new' }); save(); state.filters.pipe = leadPipe(l); render(); toast('Moved to ' + pn); };
+    { const b = $('#ldEst', m.el); if (b) { if (nexisProposals()) b.onclick=openNexisProposal; else if (!propsOn()) b.remove(); else b.onclick = () => { m.close(); QB = null; location.hash = '#/quote?lead=' + l.id; }; } }
   }
 }
 
@@ -789,6 +911,27 @@ ROUTES.customers = () => {
 };
 ROUTES['customers:after'] = () => { const i = $('#cq'); if (!i) return; i.oninput = () => { state.filters.cq = i.value; const pos = i.selectionStart; render(); const n = $('#cq'); n.focus(); n.setSelectionRange(pos, pos); }; };
 
+function customerFocus(c,leads,jobs) {
+  const open=leads.filter(l=>!l.archived && !CLOSED.includes(l.stage) && salesOwnerVisible(l.owner) && divOK(l));
+  const next=open.map(l=>({l,n:leadNext(l)})).filter(x=>x.n)
+    .sort((a,b)=>(a.n.due||'9999').localeCompare(b.n.due||'9999'))[0];
+  const active=jobs.filter(j=>divOK(j) && !j.archived && !j.ops?.closed && !['completed','cancelled'].includes(j.status)
+    && (!ownCalOnly() || (cloud.techId && j.techIds?.includes(cloud.techId))));
+  const visits=(db.appts||[]).filter(a=>{
+    const l=leads.find(x=>x.id===a.leadId);
+    return (a.customerId ? a.customerId===c.id : !!l) && a.status==='booked' && Date.parse(a.start)>=Date.now()
+      && (state.div==='all' || (l && divOK(l)))
+      && (!ownCalOnly() || (cloud.techId && (a.techId || (cloud.role==='sales' && l?.owner))===cloud.techId));
+  }).sort((a,b)=>Date.parse(a.start)-Date.parse(b.start));
+  const links=[];
+  function tile(route,label,value,sub,late=false){
+    if(navOK(route.split('/')[0])) links.push(`<a href="#/${route}"><small>${label}</small><strong class="${late?'down':''}">${esc(value)}</strong><span>${esc(sub)}</span></a>`);
+  }
+  if(next) tile('deal/'+encodeURIComponent(next.l.id),'Next follow-up',next.n.text,next.n.due?(next.n.late?'Overdue · ':'')+shortDay(next.n.due):'No date set',next.n.late);
+  if(visits.length) tile('schedule','Next visit',fDay(visits[0].start)+' · '+fTime(visits[0].start),visits[0].title||'Appointment');
+  if(active.length) tile('job/'+encodeURIComponent(active[0].id),'Active projects · '+active.length,active[0].title||active[0].number,'Open '+active[0].number);
+  return links.length?`<section class="customer-focus mb" aria-label="Customer activity">${links.join('')}</section>`:'';
+}
 ROUTES.customer = id => {
   const c = db.customers.find(x => x.id === id); if (!c) return '<div class="empty">Customer not found</div>';
   const tab = state.tabs.cust || 'overview';
@@ -816,18 +959,72 @@ ROUTES.customer = id => {
   if (tab === 'conv') body = `<div class="card"><div class="card-b" id="ghlConv"><span class="muted small">Loading conversation from HighLevel…</span></div></div>`;
   if (tab === 'notes') body = `<div class="card"><div class="card-b"><label class="f">Internal notes<textarea id="custNotes" style="min-height:200px">${esc(c.notes)}</textarea></label><div class="row mt"><button class="btn primary" data-act="saveNotes" data-id="${c.id}">Save notes</button></div></div></div>`;
   return `<div class="small muted mb"><a href="#/customers">Customers</a> / ${esc(c.name)}</div>` + head(esc(c.name), `${esc(c.address)}, ${esc(c.city)} ${esc(c.zip)} · Customer since ${fDate(c.createdAt)} · ${esc(srcEN(c.source))}`,
-    `<a class="btn" href="tel:${esc(c.phone)}">✆ Call</a><a class="btn" href="sms:${esc(c.phone)}">✉ SMS</a><a class="btn" href="mailto:${esc(c.email)}">@ Email</a><a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${addr}">⌖ Map</a><button class="btn" data-act="editCustomer" data-id="${c.id}">Edit</button><button class="btn primary" data-act="newEstimate" data-cust="${c.id}">＋ Estimate</button>`) + `
-  <div class="grid g4 mb">${kpi('Lifetime value', money(custLTV(id)))}${kpi('Balance due', money(custBal(id)))}${kpi('Jobs', jobs.length, jobs.filter(j => j.status === 'completed').length + ' completed')}${kpi('Contact', `<span style="font-size:15px">${esc(c.phone)}</span>`, esc(c.email))}</div>
+    `<a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${addr}">⌖ Map</a><button class="btn" data-act="editCustomer" data-id="${c.id}">Edit</button><button class="btn primary" data-act="newEstimate" data-cust="${c.id}">＋ Estimate</button>`) + `
+  ${contactBar(c)}${customerFocus(c,leads,jobs)}
+  <div class="grid g4 mb customer-metrics">${kpi('Lifetime value', money(custLTV(id)))}${kpi('Balance due', money(custBal(id)))}${kpi('Jobs', jobs.length, jobs.filter(j => j.status === 'completed').length + ' completed')}${kpi('Contact', `<span style="font-size:15px">${esc(c.phone)}</span>`, esc(c.email))}</div>
   <div class="tabs">${[['overview', 'Overview'], ['conv', '💬 Conversation'], ['property', 'Property & equipment'], ['notes', 'Notes']].map(([k, v]) => `<button data-act="tab" data-t="cust" data-v="${k}" class="${tab === k ? 'on' : ''}">${v}</button>`).join('')}</div>${body}`;
 };
 
 /* ───────────── ESTIMADOS ───────────── */
 function createEstimate({ customerId, division, title, items }) {
-  const e = { id: uid(), number: nextNum('est'), customerId, division: division || 'solar', title: title || 'New estimate', status: 'draft', createdAt: iso(new Date()), validUntil: ymd(addDays(new Date(), 30)), options: [{ id: uid(), name: 'Good', items: items || [] }], selected: null, notes: '', deposit: division === 'roofing' ? 30 : division === 'solar' ? 10 : 0 };
+  const e = { id: uid(), salesRepId:cloud.on ? cloud.techId || '' : '', number: nextNum('est'), customerId, division: division || 'solar', title: title || 'New estimate', status: 'draft', createdAt: iso(new Date()), validUntil: ymd(addDays(new Date(), 30)), options: [{ id: uid(), name: 'Good', items: items || [] }], selected: null, notes: '', deposit: division === 'roofing' ? 30 : division === 'solar' ? 10 : 0 };
   db.estimates.unshift(e); log(`Estimate ${e.number} created for ${cust(customerId).name}`); return e;
 }
 function newEstimateModal(customerId) {
   form({ title: 'New estimate', fields: [{ k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: customerId }, { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: state.div !== 'all' ? state.div : 'solar' }, { k: 'title', label: 'Title', full: true, required: true, ph: 'e.g. 28-square roof replacement' }], saveLabel: 'Create', onSave(v) { const e = createEstimate(v); setTimeout(() => location.hash = '#/estimate/' + e.id); } });
+}
+function salesMonth(rows, month, team, today=ymd(new Date())) {
+  const reps=new Map(), pending=[];
+  let undated=0;
+  const links=new Map(db.leads.filter(l=>l.estimateId).map(l=>[l.estimateId,l]));
+  const leads=new Map(db.leads.map(l=>[l.id,l]));
+  const localDay=t=>!t?'':/^\d{4}-\d\d-\d\d$/.test(t)?t:Number.isFinite(Date.parse(t))?ymd(new Date(t)):'';
+  for (const e of rows) {
+    if (e.archived || !['approved','declined','sent'].includes(e.status)) continue;
+    const lead=leads.get(e.proposal?.input?.leadId || e.leadId) || links.get(e.id);
+    const id=e.salesRepId || (lead?.customerId===e.customerId && lead?.owner);
+    if (!team && (!cloud.techId || cloud.techId!==id)) continue;
+    const name=id ? tech(id)?.name || e.proposal?.by || 'Former rep' : e.proposal?.by ? e.proposal.by+' (author)' : 'Unassigned';
+    const key=id || 'legacy:'+name;
+    const sent=e.status==='sent', won=e.status==='approved';
+    const day=localDay(won ? e.approvedAt || e.signedAt : e.declinedAt);
+    if (!sent && !day) { undated++; continue; }
+    if (!sent && !day.startsWith(month+'-')) continue;
+    if (!reps.has(key)) reps.set(key,{name,won:0,lost:0,value:0,profit:0,commission:0,missingCost:0,missingComm:0,open:0});
+    const r=reps.get(key);
+    if (sent) {
+      r.open++;
+      pending.push({e,name,date:localDay(e.emails?.slice(-1)[0]?.at || e.sentAt),expired:!!e.validUntil && e.validUntil<today});
+    } else if (!won) r.lost++;
+    else {
+      const items=e.options[e.selected ?? 0]?.items || [];
+      const value=subtotal(items), info=e.proposal?.internal;
+      r.won++; r.value+=value;
+      if (Number.isFinite(info?.cost)) r.profit+=value-info.cost;
+      else r.missingCost++;
+      if (Number.isFinite(info?.comm)) r.commission+=info.comm;
+      else r.missingComm++;
+    }
+  }
+  return {undated, ranking:[...reps.values()].sort((a,b)=>b.value-a.value || b.won-a.won || a.name.localeCompare(b.name)),
+    pending:pending.sort((a,b)=>Number(b.expired)-Number(a.expired) || a.date.localeCompare(b.date))};
+}
+function salesPanel(rows) {
+  const team=canApprove();
+  if (!team && (!cloud.on || cloud.role!=='sales' || !cloud.techId)) return '';
+  const month=ymd(new Date()).slice(0,7), key=month+'/'+state.div;
+  const {ranking,pending,undated}=salesMonth(rows,month,team);
+  const total=sumBy(ranking,r=>r.value), goal=team && db.settings.salesTargets?.[key];
+  return `<details class="card mb no-print"><summary class="card-h" style="cursor:pointer"><b>▸ ${team?'Team':'My'} sales · ${month}</b><span>${money2(total)} approved · ${pending.length} awaiting decision</span></summary>
+    <div class="card-b">
+      ${team?`<div class="row mb">${goal>0?`<progress max="${num(goal)}" value="${Math.max(0,Math.min(goal,total))}"></progress> ${pct2(total/goal)} of ${money2(goal)}`:'No team target for this month and division'}
+      ${canAdmin()?'<button class="btn sm" data-act="salesTarget">Set monthly target</button>':''}</div>`:''}
+      <div class="table-wrap"><table><thead><tr><th>Sales rep</th><th>Won</th><th>Lost</th><th>Close rate</th><th>Approved sales</th>${team?'<th>Est. gross profit</th><th>Margin</th>':''}<th>Est. commission</th><th>Open now</th></tr></thead><tbody>
+      ${ranking.map((r,i)=>`<tr><td>${i+1}. ${esc(r.name)}</td><td>${r.won}</td><td>${r.lost}</td><td>${r.won+r.lost?pct2(r.won/(r.won+r.lost)):'—'}</td><td>${money2(r.value)}</td>${team?`<td>${r.missingCost?'—':money2(r.profit)}</td><td>${r.missingCost||!r.value?'—':pct2(r.profit/r.value)}</td>`:''}<td>${r.missingComm?'—':money2(r.commission)}</td><td>${r.open}</td></tr>`).join('')}</tbody></table></div>
+      <p class="small muted">Approved sales before tax, by decision date. Close rate uses wins and losses only. Missing cost or commission data appears as —. Solar costs use the pricing floor. ${undated} undated decisions excluded.</p>
+      <h3>Awaiting decision · all dates</h3>
+      ${pending.map(({e,name,date,expired})=>`<a class="list-item" href="#/estimate/${encodeURIComponent(e.id)}"><b>${esc(e.number)} · ${esc(cust(e.customerId).name)}</b> · ${esc(name)} · ${expired?'Expired · review pricing':date?'Last recorded send '+date:'Check send date'}</a>`).join('') || 'No pending proposals.'}
+    </div></details>`;
 }
 ROUTES.estimates = () => {
   const f = state.filters.est || 'all';
@@ -836,15 +1033,16 @@ ROUTES.estimates = () => {
   const sum = s => all.filter(e => e.status === s).reduce((a, e) => a + (s === 'approved' ? estTotal(e) : estMax(e)), 0);
   return head('Estimates', 'Good / Better / Best proposals with financing', `<button class="btn primary" data-act="newEstimate">＋ Estimate</button>`) + `
   <div class="grid g4 mb">${kpi('Drafts', all.filter(e => e.status === 'draft').length, money(sum('draft')))}${kpi('Sent', all.filter(e => e.status === 'sent').length, money(sum('sent')) + ' pending')}${kpi('Approved', all.filter(e => e.status === 'approved').length, money(sum('approved')))}${kpi('Declined', all.filter(e => e.status === 'declined').length, money(sum('declined')))}</div>
+  ${salesPanel(all)}
   <div class="card"><div class="toolbar">${[['all', 'All'], ...Object.entries(EST_ST).map(([k, v]) => [k, v[0]])].map(([k, v]) => `<button class="btn sm ${f === k ? 'primary' : ''}" data-act="filt" data-f="est" data-v="${k}">${v}</button>`).join('')}</div>
-  <div class="table-wrap"><table><thead><tr><th>#</th><th>Customer</th><th>Title</th><th>Division</th><th>Options</th><th>Date</th><th class="right">Amount</th><th>Status</th></tr></thead><tbody>
-  ${list.map(e => `<tr class="click" data-go="#/estimate/${e.id}"><td class="b">${e.number}</td><td>${custLink(e.customerId)}</td><td>${esc(e.title)}</td><td>${divPill(e.division)}</td><td>${e.options.length}</td><td>${fDate(e.createdAt)}</td><td class="right b">${e.options.length > 1 && e.status !== 'approved' ? money(Math.min(...e.options.map(o => totalOf(o.items)))) + '–' : ''}${money(e.status === 'approved' ? estTotal(e) : estMax(e))}</td><td>${pill(EST_ST, e.status)}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No estimates</td></tr>'}
+  <div class="table-wrap"><table><thead><tr><th>#</th><th>Customer</th><th>Title</th><th>Division</th><th>Options</th><th>Date</th><th class="right">Amount</th><th>Status</th><th>Deal</th></tr></thead><tbody>
+  ${list.map(e => `<tr class="click" data-go="#/estimate/${e.id}"><td class="b">${e.number}</td><td>${custLink(e.customerId)}</td><td>${esc(e.title)}</td><td>${divPill(e.division)}</td><td>${e.options.length}</td><td>${fDate(e.createdAt)}</td><td class="right b">${e.options.length > 1 && e.status !== 'approved' ? money(Math.min(...e.options.map(o => totalOf(o.items)))) + '–' : ''}${money(e.status === 'approved' ? estTotal(e) : estMax(e))}</td><td>${pill(EST_ST, e.status)}</td><td>${proposalAction(e)}</td></tr>`).join('') || '<tr><td colspan="9" class="empty">No estimates</td></tr>'}
   </tbody></table></div></div>`;
 };
 ROUTES.estimate = id => {
   const e = db.estimates.find(x => x.id === id); if (!e) return '<div class="empty">Estimate not found</div>';
   const k = Math.min(state.tabs['opt' + id] ?? (e.selected ?? 0), e.options.length - 1), opt = e.options[k];
-  const tot = totalOf(opt.items), mo = monthly(tot, num(db.settings.apr), num(db.settings.term));
+  const tot = totalOf(opt.items);
   const editable = e.status !== 'approved';
   const c = cust(e.customerId);
   return `<div class="small muted mb"><a href="#/estimates">Estimates</a> / ${e.number}</div>` + head(`${e.number} · ${esc(e.title)}`, `${custLink(e.customerId)} · ${divPill(e.division)} · Created ${fDate(e.createdAt)} · Valid until ${fDate(parseLocal(e.validUntil))}`,
@@ -854,7 +1052,6 @@ ROUTES.estimate = id => {
   <div class="grid g-2-1">
     <div class="card"><div class="card-h"><h3>${editable ? `<input class="inp" style="width:220px;padding:6px 9px" data-act-input="optName" data-id="${e.id}" data-k="${k}" value="${esc(opt.name)}">` : esc(opt.name)}</h3>${editable && e.options.length > 1 ? `<button class="btn sm danger" data-act="delOpt" data-id="${e.id}" data-k="${k}">Delete option</button>` : ''}</div><div class="card-b">${itemsTable(opt.items, editable, `est:${e.id}:${k}`)}</div></div>
     <div>
-      <div class="card"><div class="card-h"><h3>Financing</h3></div><div class="card-b"><div class="kpi" style="padding:0"><div class="l">Estimated monthly payment</div><div class="v">${money(mo)}<span class="small muted">/mo</span></div><div class="s">${db.settings.term} months · ${db.settings.apr}% APR · on ${money(tot)}</div></div><p class="small muted">Set rate and term in Settings. Subject to credit approval.</p></div></div>
       <div class="card mt"><div class="card-h"><h3>Terms</h3></div><div class="card-b form" style="grid-template-columns:1fr">
         <label class="f">Deposit on approval (%)<input type="number" class="inp" data-act-input="estDeposit" data-id="${e.id}" value="${e.deposit || 0}" ${editable ? '' : 'disabled'}></label>
         <label class="f">Valid until<input type="date" class="inp" data-act-input="estValid" data-id="${e.id}" value="${e.validUntil}" ${editable ? '' : 'disabled'}></label>
@@ -866,26 +1063,60 @@ ROUTES.estimate = id => {
   </div>`;
 };
 function docHTML({ kind, number, date, extraMeta = '', customerId, items, notes, footer = '', bodyHTML }) {
-  const s = db.settings, c = cust(customerId), P = s.pay || {}, I = P.issuer || {}, isn = { company: I.name || s.company, address: I.address || s.address, phone: I.phone || s.phone, email: I.email || s.email };
-  return `<div class="doc"><div style="display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap"><div><div style="display:flex;align-items:center;gap:10px"><div class="logo">${esc(String(s.company || 'N').trim().charAt(0).toUpperCase())}</div><div><div style="font-weight:800;font-size:20px">${esc(isn.company)}</div><div style="color:#64748b;font-size:12px">${esc(s.license)}${P.taxId ? ' · Tax ID ' + esc(P.taxId) : ''}</div></div></div><div style="color:#64748b;font-size:12.5px;margin-top:8px">${esc(isn.address)}<br>${esc(isn.phone)} · ${esc(isn.email)}</div></div>
+  const s = db.settings, c = cust(customerId);
+  return `<div class="doc"><div style="display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap"><div><div style="display:flex;align-items:center;gap:10px"><div class="logo">${esc(String(s.company || 'N').trim().charAt(0).toUpperCase())}</div><div><div style="font-weight:800;font-size:20px">${esc(s.company)}</div><div style="color:#64748b;font-size:12px">${esc(s.license)}</div></div></div><div style="color:#64748b;font-size:12.5px;margin-top:8px">${esc(s.address)}<br>${esc(s.phone)} · ${esc(s.email)}</div></div>
   <div style="text-align:right"><div style="font-size:22px;font-weight:800;letter-spacing:.02em">${kind}</div><div style="color:#64748b">${number}</div><div style="font-size:12.5px;margin-top:6px">${date}${extraMeta}</div></div></div>
   <div style="margin:22px 0;padding:14px;background:#f8fafc;border-radius:10px"><div style="font-size:11px;text-transform:uppercase;color:#64748b;letter-spacing:.06em">Prepared for</div><div style="font-weight:700">${esc(c.name)}</div><div style="font-size:12.5px;color:#475569">${esc(c.address)}, ${esc(c.city)} ${esc(c.zip)}<br>${esc(c.phone)} · ${esc(c.email)}</div></div>
-  ${bodyHTML ?? itemsTable(items, false)}${notes ? `<div style="margin-top:16px;font-size:12.5px;color:#475569;white-space:pre-wrap"><b>Notes:</b> ${esc(notes)}</div>` : ''}${footer}<div style="margin-top:24px;font-size:11.5px;color:#94a3b8">${esc(s.terms)}</div>${P.footer ? `<div style="margin-top:8px;font-size:11.5px;color:#94a3b8;text-align:center">${esc(P.footer)}</div>` : ''}</div>`;
+  ${bodyHTML ?? itemsTable(items, false)}${notes ? `<div style="margin-top:16px;font-size:12.5px;color:#475569;white-space:pre-wrap"><b>Notes:</b> ${esc(notes)}</div>` : ''}${footer}<div style="margin-top:24px;font-size:11.5px;color:#94a3b8">${esc(s.terms)}</div></div>`;
 }
 function previewEstimate(e) {
-  const blocks = e.options.map((o, i) => `<h3 style="margin:20px 0 8px">Option ${i + 1}: ${esc(o.name)} — ${money2(totalOf(o.items))} <span style="font-weight:400;color:#64748b;font-size:13px">· or ${money(monthly(totalOf(o.items), num(db.settings.apr), num(db.settings.term)))}/mo financed</span></h3>${itemsTable(o.items, false)}`).join('');
+  const blocks = e.options.map((o, i) => `<h3 style="margin:20px 0 8px">Option ${i + 1}: ${esc(o.name)} — ${money2(totalOf(o.items))}</h3>${itemsTable(o.items, false)}`).join('');
   const html = docHTML({ kind: 'ESTIMATE', number: e.number, date: 'Date: ' + fDate(e.createdAt), extraMeta: `<br>Valid until: ${fDate(parseLocal(e.validUntil))}`, customerId: e.customerId, items: [], notes: e.notes, bodyHTML: `<h2 style="margin:0">${esc(e.title)}</h2>${blocks}` });
   modal({ title: 'Customer view', wide: true, body: html + `<div style="margin-top:20px;display:flex;gap:40px;flex-wrap:wrap"><div style="flex:1;min-width:200px;border-top:1px solid #cbd5e1;padding-top:6px;font-size:12px;color:#64748b">Customer signature</div><div style="width:160px;border-top:1px solid #cbd5e1;padding-top:6px;font-size:12px;color:#64748b">Date</div></div>`, foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" onclick="window.print()">⎙ Print / PDF</button>` });
 }
 
+function linkedEstimateJob(e) {
+  return db.jobs.find(j=>j.customerId===e.customerId && (j.estimateId===e.id || (e.jobId && j.id===e.jobId && !j.estimateId)));
+}
 function jobFromEstimate(e) {
+  const deal=proposalDeal(e);
+  const linked=deal && leadJob(deal);
+  if(linked && linked.estimateId && linked.estimateId!==e.id) return null;
+  const existing=linkedEstimateJob(e);
+  if(linked && existing && existing.id!==linked.id)return null;
+  if(!existing && linked){
+    if(e.status!=='approved'||(e.jobId&&e.jobId!==linked.id)||linked.status==='cancelled')return null;
+    linked.estimateId=e.id;
+    e.jobId=linked.id;
+    ensureApprovedDeal(e,linked);
+    hist(projInit(linked),'Approved proposal linked · verify existing project budget against signed scope');
+    return linked;
+  }
+  if(!existing && deal?.jobId)return null;
+  if (existing) { e.jobId=existing.id; ensureApprovedDeal(e,existing); return existing; }
+  if (e.jobId || e.status!=='approved' || !e.options?.[e.selected??0]?.items?.length) return null;
   const k = e.selected ?? 0, items = e.options[k].items.map(x => ({ ...x, id: uid() }));
   const j = { id: uid(), number: nextNum('job'), customerId: e.customerId, division: e.division, title: e.title, techIds: [], start: null, duration: e.division === 'hvac' ? 6 : 8, status: 'unscheduled', items, checklist: CHECKLISTS[e.division].map(t => ({ id: uid(), t, done: false })), photos: [], notes: e.notes, estimateId: e.id, createdAt: iso(new Date()) };
+  j.projectService=serviceBucket(j);
   projInit(j); j.fin.budget = { price: subtotal(items), cost: costOf(items), byCat: { Materials: costOf(items) }, lockedAt: iso(new Date()), by: me(), fromEstimate: e.number };
   j.financing.mode = e.financing || 'cash'; hist(j, `Project created from ${e.number} (${e.options[k].name}) — original budget ${money2(subtotal(items))} price / ${money2(costOf(items))} cost`);
+  const pub=e.proposal?.pub;
+  if (pub) {
+    const tasks=j.ops.tasks[j.ops.stage] || j.checklist;
+    const review=t=>tasks.push({id:uid(),t,done:false,owner:''});
+    for (const service of pub.services||[]) review('Confirm scope and equipment · '+service.title+' · '+service.headline);
+    if (pub.credit || pub.rebate) {
+      j.rebates=j.rebates||[];
+      if (!j.rebates.some(r=>r.program==='ms_hp')) j.rebates.push({id:uid(),program:'ms_hp',payee:pub.credit?'nexis':'customer',
+        status:'todo',amount:num(pub.credit||pub.rebate),createdAt:iso(new Date()),sourceEstimate:e.id,
+        notes:(pub.rebateName||'Mass Save')+' · verify eligibility and payee before applying.'});
+    }
+    if (pub.credit || pub.rebate) review((pub.rebateName || 'Mass Save')+' · '+money2(pub.credit||pub.rebate)+(pub.credit?' already deducted — verify reimbursement, do not deduct again':' customer claim — verify eligibility'));
+    if (pub.payments?.some(x=>x.title?.includes('HEAT Loan'))) review('Confirm cash or HEAT Loan and verify authorization before scheduling');
+    hist(j,'Approved proposal '+e.number+' · '+money2(pub.total)+(e.approvedVia==='portal'?' · signed online':' · approved internally'));
+  }
   db.jobs.unshift(j); e.jobId = j.id;
-  const lead = db.leads.find(l => l.estimateId === e.id || (l.customerId === e.customerId && l.division === e.division && !CLOSED.includes(l.stage)));
-  if (lead && lead.stage !== 'won') { lead.stage = 'won'; lead.stageAt = iso(new Date()); emit('lead.stage', 'lead', lead, { to: 'won' }); }
+  ensureApprovedDeal(e,j);
   return j;
 }
 
@@ -898,12 +1129,21 @@ async function processPortal() {
   if (!cloud.on || cloud.portalBusy) return; cloud.portalBusy = true;
   let changed = false;
   try {
-    for (const e of db.estimates) {
+    for (let e of db.estimates) {
       if (e.status === 'approved' && e.approvedVia === 'portal' && !e.jobId && !portalSeen.has('a' + e.id)) {
-        portalSeen.add('a' + e.id);
-        const { data: mine } = await cloud.sb.rpc('opsboss_lock', { p_key: 'est-approved:' + e.id });
-        if (!mine) continue;
+        const existing=linkedEstimateJob(e);
+        if (existing) { e.jobId=existing.id; ensureApprovedDeal(e,existing); changed=true; continue; }
+        if (!e.options?.[e.selected??0]?.items?.length) continue;
+        const { data: mine, error } = await cloud.sb.rpc('opsboss_lock', { p_key: 'est-approved:' + e.id });
+        if (error || !mine) continue;
+        e=db.estimates.find(row=>row.id===e.id && row.customerId===e.customerId);
+        if (!e || e.approvedVia!=="portal" || e.status!=='approved' || e.jobId) continue;
+        const linked=linkedEstimateJob(e);
+        if (linked) { e.jobId=linked.id; ensureApprovedDeal(e,linked); changed=true; continue; }
         const j = jobFromEstimate(e);
+        if (!j) continue;
+        changed=true;
+        portalSeen.add('a' + e.id);
         log(`✍ ${cust(e.customerId).name} signed and approved estimate ${e.number} online — ${money(estTotal(e))}`);
         emit('estimate.approved', 'estimate', e); emit('job.created', 'job', j);
         toast(`✍ ${cust(e.customerId).name} approved ${e.number} online. Job ${j.number} created.`); changed = true;
@@ -1058,14 +1298,14 @@ const PHOTO_DEFAULTS = {
   roofing: [],
 };
 const pslug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
-function photoReqs(division) {
-  const lines = (db.settings.photoReqs && db.settings.photoReqs[division]) || PHOTO_DEFAULTS[division] || [];
+function photoReqs(division, job) {
+  const lines = job && serviceVisit(job) && division === job.division && !db.settings.photoReqs?.[division] ? ['? Equipment condition', '? Service completed'] : (db.settings.photoReqs && db.settings.photoReqs[division]) || PHOTO_DEFAULTS[division] || [];
   const seen = new Set();
   return lines.map(l => { const t = String(l).trim(), opt = t.startsWith('?'), label = t.replace(/^\?\s*/, ''); return { id: pslug(label), label, required: !opt }; })
     .filter(r => r.label && !seen.has(r.id) && seen.add(r.id));
 }
 function photoStatus(j, pack) {
-  const pk = pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), reqs = photoReqs(pk), shots = (j.reqPhotos || []).filter(s => shotPack(j, s) === pk);
+  const pk = pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), reqs = photoReqs(pk, j), shots = (j.reqPhotos || []).filter(s => shotPack(j, s) === pk);
   const has = r => shots.some(s => s.reqId === r.id);
   return { reqs, shots, done: reqs.filter(has).length, total: reqs.length, required: reqs.filter(r => r.required).length, requiredDone: reqs.filter(r => r.required && has(r)).length, missing: reqs.filter(r => r.required && !has(r)) };
 }
@@ -1094,8 +1334,12 @@ function stampPhoto(file, lines, max = 1600) {
 }
 const blobToDataUrl = b => new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
 async function savePhoto(j, req, file, pack) {
+  const assigned=compactRole(),actor=cloud.techId;
+  const valid=()=>!assigned||(actor===cloud.techId&&crewJob(j.id,'photos')===j&&crewActive(j));
+  if(!valid())throw Error('Assignment changed');
   const c = cust(j.customerId), when = new Date();
   const blob = await stampPhoto(file, [`${j.number} · ${PHOTO_PACKS[pack || j.division] || ''} · ${req.label}`, `${[c.address, c.city].filter(Boolean).join(', ')} · ${when.toLocaleString('en-US')}`], cloud.on ? 1600 : 1000);
+  if(!valid())throw Error('Assignment changed');
   pack = pack || (PHOTO_PACKS[j.division] ? j.division : 'solar');
   const shot = { id: uid(), pack, reqId: req.id, label: req.label, takenAt: iso(when), by: cloud.user ? cloud.user.email : 'local' };
   if (cloud.on) {
@@ -1106,6 +1350,7 @@ async function savePhoto(j, req, file, pack) {
     else { try { const { error } = await cloud.sb.storage.from('opsboss-photos').upload(path, blob, { contentType: 'image/jpeg', upsert: false }); err = error; } catch (e) { err = e; } }
     if (err) { shot.pending = true; await uqPut({ id: shot.id, jobId: j.id, path, blob, label: req.label, error: navigator.onLine === false ? '' : (err.message || String(err)), ts: iso(when) }); uqRefresh(); toast('📶 Saved on this phone — it will upload when the connection is back'); }
   } else shot.data = await blobToDataUrl(blob);
+  if(!valid())throw Error('Assignment changed');
   (j.reqPhotos = j.reqPhotos || []).push(shot);
   log(`📷 ${req.label} — ${j.number}`);
   save();
@@ -1213,13 +1458,20 @@ async function photoPdf(j, pack) {
 }
 
 /* ───────────── PROJECT FILE: service workflows, statuses, financials ───────────── */
-const COST_CATS = ['Materials', 'Equipment', 'Own labor', 'Subcontract', 'Design & engineering', 'Permits', 'Electrical', 'Rentals', 'Disposal', 'Commissions', 'Financing fees', 'Warranty', 'Other'];
+const COST_CATS = ['Materials', 'Equipment', 'Own labor', 'Subcontract', 'Design & engineering', 'Permits', 'Inspections', 'Electrical', 'Rentals', 'Disposal', 'Commissions', 'Financing fees', 'Warranty', 'Other'];
 const FIN_MODES = [['cash', 'Cash'], ['loan', 'Loan'], ['lease', 'Lease'], ['ppa', 'PPA']];
 const SERVICE_FLOW = {
   solar: [['visit', 'Site visit', ['Site survey and roof photos', 'Utility bill / usage collected']], ['design', 'Design', ['System design and layout', 'Design approved by customer']], ['permits', 'Permits & interconnection', ['Building / electrical permit approved', 'Interconnection application approved']], ['procurement', 'Procurement', ['Equipment ordered', 'Equipment delivered']], ['install', 'Installation', ['Racking and modules installed', 'Inverters / batteries and conduit']], ['inspection', 'Inspection', ['City inspection passed']], ['pto', 'PTO', ['Utility PTO received']], ['handoff', 'Handoff', ['Monitoring activated', 'Customer handoff and warranty documents']]],
   hvac: [['assessment', 'Assessment', ['Existing system documented', 'Load calculation (Manual J/S when applicable)']], ['design', 'Design', ['Equipment selected (AHRI match)']], ['program', 'Program validation', ['Rebate / HEAT Loan eligibility confirmed']], ['permits', 'Permits & procurement', ['Permit pulled', 'Equipment ordered']], ['install', 'Installation', ['Indoor and outdoor units installed', 'Electrical scope complete']], ['commissioning', 'Commissioning', ['Startup tests recorded']], ['docs', 'Documentation & handoff', ['Rebate / program paperwork submitted', 'Customer handoff']]],
   roofing: [['inspection', 'Inspection', ['Roof inspection photos']], ['measure', 'Measurement & scope', ['Measurement report', 'Scope and extras agreed']], ['schedule', 'Scheduling & materials', ['Materials ordered', 'Dumpster scheduled']], ['tearoff', 'Tear-off', ['Tear-off complete']], ['decking', 'Decking review', ['Decking inspected / replaced']], ['install', 'Installation', ['Underlayment and flashing', 'Shingles / metal installed']], ['cleanup', 'Cleanup & inspection', ['Magnet sweep and cleanup', 'Final inspection']], ['handoff', 'Handoff', ['Warranty registered']]],
 };
+// Keep solar stage keys for existing jobs. Roof milestones precede array installation.
+SERVICE_FLOW.combined = [
+  ...SERVICE_FLOW.solar.slice(0,4),
+  ...SERVICE_FLOW.roofing.map(([key,label,tasks])=>['roof_'+key,'Roof · '+label,
+    key==='schedule'?['Verify roof permit requirements and approval',...tasks]:tasks]),
+  ...SERVICE_FLOW.solar.slice(4)
+];
 const SPEC_FIELDS = {
   solar: [['utility', 'Utility'], ['usageKwh', 'Annual usage (kWh)', 'number'], ['dcKw', 'System size DC (kW)', 'number'], ['acKw', 'System size AC (kW)', 'number'], ['productionKwh', 'Est. production (kWh/yr)', 'number'], ['designRev', 'Design / revision'], ['modules', 'Modules (model × qty)'], ['inverters', 'Inverters'], ['batteries', 'Batteries'], ['icApp', 'Interconnection application #'], ['permitApp', 'Permit application #']],
   hvac: [['existingHeat', 'Existing heating system'], ['zones', 'Zones', 'number'], ['manualJ', 'Manual J/S'], ['indoorModel', 'Indoor model'], ['outdoorModel', 'Outdoor model'], ['ahri', 'AHRI #'], ['capacity', 'Capacity (BTU / tons)'], ['electricalScope', 'Electrical scope'], ['commissioning', 'Commissioning tests'], ['heatLoan', 'HEAT Loan #'], ['rebate', 'Rebate program / amount'], ['rebatePayee', 'Rebate beneficiary']],
@@ -1231,7 +1483,47 @@ const canRates = () => !cloud.on || ['owner', 'admin', 'finance'].includes(cloud
 const canApprove = () => !cloud.on || ['owner', 'admin', 'finance'].includes(cloud.role);
 const me = () => (cloud.user && cloud.user.email) || 'local';
 const sumBy = (arr, f) => (arr || []).reduce((s, x) => s + num(f(x)), 0);
-const flowOf = j => SERVICE_FLOW[j.division] || [];
+// Assign a stable template only at creation. Never reinterpret existing project history.
+const maintenanceTypes = new Set(['AC maintenance / tune-up', 'Heating maintenance / tune-up', 'Heat pump maintenance']);
+const maintenanceFlow = [
+  ['visit', 'Service visit', ['Confirm equipment and service scope']],
+  ['maintenance', 'Maintenance', ['Complete service checklist and record findings']],
+  ['handoff', 'Handoff', ['Review findings and next visit with customer']]
+];
+const repairFlow = [
+  ['diagnosis', 'Diagnosis', ['Document symptoms and findings']],
+  ['authorization', 'Authorization', ['Confirm approved scope and cost']],
+  ['repair', 'Service', ['Record work performed and testing']],
+  ['handoff', 'Handoff', ['Review results and next steps']]
+];
+const repairTypes = {
+  hvac: ['AC repair', 'Heating repair', 'No heat / no cool (emergency)'],
+  roofing: ['Roof repair / leak repair', 'Storm / insurance damage repair', 'Flashing repair', 'Chimney flashing / repair'],
+  solar: ['Monitoring setup / repair', 'Production issue / troubleshooting']
+};
+const serviceVisit = j => maintenanceVisit(j) || j.workflowTemplate === 'service-repair' || j.workflowTemplate === 'plan-visit';
+const visitSerials = j => {
+  const req = db.settings.serialReqs?.[j.division] || [];
+  return serviceVisit(j) && JSON.stringify(req) === JSON.stringify(SERIAL_DEFAULTS[j.division]) ? [] : req;
+};
+function setVisitTemplate(job) {
+  if (job.ticketId || (job.jobTypes?.length && job.jobTypes.every(t => repairTypes[job.division]?.includes(t)))) {
+    job.workflowTemplate = 'service-repair';
+    job.checklist = ['Document issue', 'Confirm authorization', 'Record work performed', 'Test and review with customer'].map(t => ({ id: uid(), t, done: false }));
+    return;
+  }
+  if (job.planId && !job.jobTypes?.length) {
+    job.workflowTemplate = 'plan-visit';
+    job.checklist = ['Review plan coverage', 'Complete scheduled service', 'Record findings', 'Review next visit'].map(t => ({ id: uid(), t, done: false }));
+    return;
+  }
+  if (job.division !== 'hvac' || !job.jobTypes?.length || !job.jobTypes.every(t => maintenanceTypes.has(t))) return;
+  job.workflowTemplate = 'hvac-maintenance';
+  job.checklist = ['Inspect equipment', 'Check filters and drainage', 'Verify operation', 'Document findings'].map(t => ({ id: uid(), t, done: false }));
+}
+const maintenanceVisit = j => j.division === 'hvac' && j.workflowTemplate === 'hvac-maintenance';
+const flowOf = j => hsPending(j) ? [] : j.workflowTemplate === 'service-repair' ? repairFlow :
+  serviceVisit(j) ? maintenanceFlow : j.projectService==='combined' ? SERVICE_FLOW.combined : SERVICE_FLOW[j.division] || [];
 
 function projInit(j) {
   if (!j.ops) { const f = flowOf(j); j.ops = { stage: f.length ? f[0][0] : '', tasks: {}, exceptions: [] }; }
@@ -1243,7 +1535,7 @@ function projInit(j) {
 }
 function hist(j, text) { (j.history = j.history || []).unshift({ ts: iso(new Date()), by: me(), text }); j.history = j.history.slice(0, 300); }
 const stageIdx = j => flowOf(j).findIndex(s => s[0] === (j.ops && j.ops.stage));
-const stageLabel = (j, k = j.ops && j.ops.stage) => (flowOf(j).find(s => s[0] === k) || [k, j.ops && j.ops.closed ? 'Closed' : '—'])[1];
+const stageLabel = (j, k = j.ops && j.ops.stage) => hsPending(j)?j.hsProject.stageLabel:(flowOf(j).find(s => s[0] === k) || [k, j.ops && j.ops.closed ? 'Closed' : '—'])[1];
 function blockersOf(j) {
   projInit(j);
   const open = j.blockers.filter(b => !b.resolvedAt).map(b => ({ ...b, kind: 'blocker' }));
@@ -1251,7 +1543,10 @@ function blockersOf(j) {
   return [...open, ...deps];
 }
 // Finanzas del proyecto (montos antes de impuestos; los impuestos se muestran aparte)
-const projInvoices = j => db.invoices.filter(i => i.status !== 'void' && (i.jobId === j.id || (j.estimateId && i.estimateId === j.estimateId && !i.jobId)));
+const projInvoices = j => {
+  const unique=j.estimateId&&!db.jobs.some(p=>p.id!==j.id&&p.estimateId===j.estimateId);
+  return db.invoices.filter(i=>i.status!=='void'&&(i.jobId===j.id||(unique&&!i.jobId&&i.estimateId===j.estimateId)));
+};
 const billLines = j => (db.bills || []).flatMap(b => (b.lines || []).filter(l => l.projectId === j.id).map(l => ({ ...l, bill: b })));
 const poBilled = po => sumBy((db.bills || []).flatMap(b => b.lines || []).filter(l => l.poId === po.id), l => l.amount);
 // Tarifas por entrada de mano de obra y comisiones viven en "comp" (solo owner/admin/finance las leen).
@@ -1273,7 +1568,7 @@ function finOf(j) {
   const revenue = base + coPrice;
   const lines = billLines(j), labor = laborCostOf(j);
   const actual = sumBy(lines, l => l.amount) + sumBy(f.costs, c => c.amount) + labor;
-  const paidOut = sumBy(lines.filter(l => l.bill.paidAt), l => l.amount) + sumBy(f.costs.filter(c => c.paid), c => c.amount) + labor;
+  const paidOut = sumBy(lines.filter(l => l.bill.paidAt), l => l.amount) + sumBy(f.costs.filter(c => c.paid), c => c.amount);
   const pos = (db.pos || []).filter(p => p.projectId === j.id && p.status === 'approved');
   const committed = sumBy(pos, p => Math.max(0, num(p.amount) - poBilled(p)));
   const comms = commsOf(j).filter(c => c.status !== 'void'), commPaid = canRates() ? sumBy(comms.filter(c => c.status === 'paid'), c => c.amount) : num(f.commPaid), commOpen = canRates() ? sumBy(comms.filter(c => c.status === 'approved'), c => c.amount) : num(f.commOpen);
@@ -1281,14 +1576,14 @@ function finOf(j) {
   const projected = actual + commPaid + committed + commOpen + remaining;
   const gross = revenue - projected, pct = revenue ? gross / revenue : 0;
   const invs = projInvoices(j), sent = invs.filter(i => i.status !== 'draft');
-  const billed = sumBy(sent, i => subtotal(i.items)), tax = sumBy(sent, i => taxOf(i.items)), collected = sumBy(invs, i => invPaid(i)), ar = sumBy(sent, i => invBal(i));
+  const billed = sumBy(sent, i => subtotal(i.items)), tax = sumBy(sent, i => taxOf(i.items)), collected = sumBy(sent, i => invPaid(i)), ar = sumBy(sent, i => invBal(i));
   const byCat = {}; for (const c of COST_CATS) byCat[c] = 0;
   lines.forEach(l => byCat[l.category || 'Other'] = num(byCat[l.category || 'Other']) + num(l.amount));
   f.costs.forEach(c => byCat[c.category || 'Other'] = num(byCat[c.category || 'Other']) + num(c.amount));
   byCat['Own labor'] += labor;
   pos.forEach(p => { byCat['__c_' + (p.category || 'Other')] = num(byCat['__c_' + (p.category || 'Other')]) + Math.max(0, num(p.amount) - poBilled(p)); });
   byCat.Commissions += commPaid; if (commOpen) byCat.__c_Commissions = num(byCat.__c_Commissions) + commOpen;
-  return { base, baseCost, coPrice, coCost, revenue, revisedCost: baseCost + coCost, actual: actual + commPaid, paidOut: paidOut + commPaid, committed: committed + commOpen, remaining, remainingAuto: !f.remainingSet, projected, gross, pct, billed, tax, collected, ar, unbilled: Math.max(0, revenue - billed), byCat, invs };
+  return { commPaid, commOpen, base, baseCost, coPrice, coCost, revenue, revisedCost: baseCost + coCost, actual: actual + commPaid, paidOut: paidOut + commPaid, committed: committed + commOpen, remaining, remainingAuto: !f.remainingSet, projected, gross, pct, billed, tax, collected, ar, unbilled: Math.max(0, revenue - billed), byCat, invs };
 }
 function finStatus(j) {
   const F = finOf(j), invs = F.invs;
@@ -1327,11 +1622,62 @@ function projSummary(j) {
 const PROJ_TABS = [['overview', 'Overview'], ['scope', 'Scope & materials'], ['workflow', 'Workflow'], ['specs', 'Specs & financing'], ['docs', 'Documents'], ['rebates', 'Rebates'], ['financials', 'Financials'], ['billing', 'Billing'], ['history', 'History']];
 function projTabs(j, tab) { return `<div class="tabs">${PROJ_TABS.filter(([k]) => canMoney() || !['financials', 'billing'].includes(k)).map(([k, v]) => `<button data-act="tab" data-t="proj" data-v="${k}" class="${tab === k ? 'on' : ''}">${v}</button>`).join('')}</div>`; }
 
+const stagePacks = {
+  solar:['Verify signed system layout','Check utility approval record','File commissioning and PTO records if applicable'],
+  hvac:['Verify AHRI match document','Check rebate paperwork if applicable','File startup report and warranty'],
+  roofing:['Verify measurement report','Check decking change orders if applicable','File completion photos and warranty'],
+  electrical:['Verify electrical scope and equipment list','Check permit and inspection records if applicable','File panel schedule and completion photos']
+};
+const canPlanStage = j => !j.ops.closed && !['completed','cancelled'].includes(j.status) &&
+  (!cloud.on || ['owner','admin','ops','ops_manager','scheduler'].includes(cloud.role));
+function stageStatus(j,k) {
+  const plan=j.ops.plans?.[k] || {}, tasks=j.ops.tasks[k] || [];
+  const left=tasks.filter(t=>!t.done), done=tasks.length-left.length;
+  const active=!j.ops.closed && !['completed','cancelled'].includes(j.status) && flowOf(j).findIndex(s=>s[0]===k)>=stageIdx(j);
+  const due=plan.due || '';
+  return {owner:plan.owner || '',due,done,total:tasks.length,left,late:!!(active && due && due<ymd(new Date()) && (left.length || !tasks.length))};
+}
+function stagePlanLine(j,k) {
+  const s=stageStatus(j,k);
+  return `<div class="row mb" style="flex-wrap:wrap"><span class="small">${esc(techName(s.owner)||'No stage owner')}</span>
+    <span class="pill ${s.late?'bad':''}">${s.late?'Overdue · ':''}${s.due?esc(s.due):'No deadline'}</span>
+    ${canPlanStage(j)?`<button class="btn sm" data-act="stagePlan" data-id="${esc(j.id)}" data-s="${esc(k)}">Plan stage</button>`:''}</div>`;
+}
+function stageOverview(j) {
+  const k=j.ops.stage;
+  if (!flowOf(j).some(x=>x[0]===k) || j.ops.closed || ['completed','cancelled'].includes(j.status)) return '';
+  const s=stageStatus(j,k), blockers=blockersOf(j), missing=projMissing(j);
+  const finance=canMoney()?finOf(j):null;
+  return `<section class="card mb stage-focus"><div class="card-h"><h3>${esc(stageLabel(j))} · ${s.done}/${s.total} tasks</h3>
+    <button class="btn sm" data-act="tab" data-t="proj" data-v="workflow">Workflow</button></div><div class="card-b">
+    ${stagePlanLine(j,k)}
+    ${s.total?`<progress style="width:100%" aria-label="Stage tasks" max="${s.total}" value="${s.done}"></progress>`:''}
+    ${blockers.map(b=>`<div class="down stage-block">Blocked · ${esc(b.reason)}</div>`).join('')}
+    ${s.left.length?`<p>Next checklist item · ${esc(s.left[0].t)}</p>`:''}
+    ${missing.length?`<p class="small muted">To review · ${esc(missing.join(' · '))}</p>`:''}
+    ${s.left.some(t=>t.pack)?`<details class="mb"><summary>Pending document checks (${s.left.filter(t=>t.pack).length})</summary><ul>${s.left.filter(t=>t.pack).map(t=>`<li>${esc(t.t)}</li>`).join('')}</ul></details>`:''}
+    <div class="row" style="flex-wrap:wrap"><button class="btn sm" data-act="tab" data-t="proj" data-v="docs">Documents (${(j.docs||[]).length})</button>
+    ${finance && finance.revenue>0?`<span class="small">Projected gross profit · ${money2(finance.gross)} · ${pct2(finance.pct)}</span>`:''}</div>
+    </div></section>`;
+}
+function setStagePlan(j,k,v) {
+  if (!canPlanStage(j) || !flowOf(j).some(x=>x[0]===k) || (v.owner && !tech(v.owner))) return false;
+  const tasks=j.ops.tasks[k], pack=v.pack;
+  if (pack && (!Object.hasOwn(stagePacks,pack) || ![j.division,'electrical'].includes(pack))) return false;
+  (j.ops.plans ||= {})[k]={owner:v.owner||'',due:v.due||''};
+  if (pack) for (const t of stagePacks[pack]) {
+    if (!tasks.some(x=>x.t===t)) tasks.push({id:uid(),t,done:false,owner:'',pack});
+  }
+  hist(j,`${stageLabel(j,k)} · ${techName(v.owner)||'Unassigned'} · ${v.due||'No deadline'}${pack?' · '+pack+' checklist':''}`);
+  return true;
+}
+
 function projWorkflow(j) {
   const f = flowOf(j), cur = stageIdx(j);
   if (!f.length) return '<div class="card"><div class="empty">No workflow template for this service.</div></div>';
   return `<div class="card mb"><div class="card-b"><div class="steps">${f.map(([k, l], i) => `<div class="${i <= cur || j.ops.closed ? 'on' : ''}">${l}</div>`).join('')}</div></div></div>
   <div class="grid g2">${f.map(([k, l], i) => { const ts = j.ops.tasks[k] || [], done = ts.filter(t => t.done).length; return `<div class="card" style="${i === cur ? 'outline:2px solid var(--brand)' : i < cur ? 'opacity:.75' : ''}"><div class="card-h"><h3>${i + 1}. ${l}</h3><span class="small ${done === ts.length ? 'up' : 'muted'}">${done}/${ts.length}</span></div><div class="card-b">
+    ${i>=cur?stagePlanLine(j,k):''}
     ${ts.map(t => `<label class="check"><input type="checkbox" data-act-input="opsTask" data-id="${j.id}" data-s="${k}" data-t="${t.id}" ${t.done ? 'checked' : ''}><span style="flex:1;${t.done ? 'text-decoration:line-through;color:var(--muted)' : ''}">${esc(t.t)}</span><span class="small muted">${esc(t.owner || '')}</span></label>`).join('')}
     <div class="row mt"><button class="btn sm ghost" data-act="opsAddTask" data-id="${j.id}" data-s="${k}">＋ Task</button>${i === cur ? `<button class="btn sm primary" data-act="stageAdvance" data-id="${j.id}">${i === f.length - 1 ? '✓ Close project' : 'Advance to ' + esc(f[i + 1][1]) + ' →'}</button>` : ''}</div>
   </div></div>`; }).join('')}</div>
@@ -1349,13 +1695,95 @@ function projSpecs(j) {
     <label class="f">Project owner<input class="inp" list="ownerList" data-act-input="projField" data-id="${j.id}" data-k="owner" value="${esc(j.owner || '')}"><datalist id="ownerList">${db.techs.map(t => `<option value="${esc(t.name)}">`).join('')}</datalist></label>
   </div></div></div>`;
 }
+const companyIncentive=r=>r.payee==='nexis' && r.program!=='heat_loan' && !r.archived;
+const rebateBalance=r=>companyIncentive(r) && ['applied','approved'].includes(r.status) ? Math.max(0,num(r.amount)-Math.max(0,num(r.received))) : 0;
+function projectExposure(j,F) {
+  const records=(j.rebates||[]).filter(companyIncentive);
+  const waiting=sumBy(records,rebateBalance);
+  const approved=sumBy(records.filter(r=>r.status==='approved'),rebateBalance);
+  const received=sumBy(records,r=>Math.max(0,num(r.received)));
+  const unfiled=sumBy(records.filter(r=>r.status==='todo'),r=>Math.max(0,num(r.amount)-num(r.received)));
+  const short=sumBy(records.filter(r=>['denied','paid'].includes(r.status)),r=>Math.max(0,num(r.amount)-num(r.received)));
+  const cash=F.collected-F.paidOut;
+  const outstanding=Math.max(0,F.actual-F.paidOut)+F.committed;
+  return {waiting,approved,received,unfiled,short,cash,outstanding,gap:Math.max(0,outstanding-cash),over:Math.max(0,F.projected-F.revisedCost)};
+}
+function cashWindows(events,opening,reserve,today=sod(new Date())) {
+  const daily=new Map();
+  for (const e of events) {
+    const key=ymd(e.date<today?today:e.date);
+    const day=daily.get(key)||{in:0,out:0};
+    day[e.dir]+=e.amount;
+    daily.set(key,day);
+  }
+  const dates=[...daily.keys()].sort();
+  return [30,60,90].map(days=>{
+    const end=ymd(addDays(today,days));
+    let incoming=0,outgoing=0,low=opening,breach=opening<reserve?ymd(today):'';
+    for (const date of dates) {
+      if (date>=end) break;
+      const row=daily.get(date);
+      incoming+=row.in; outgoing+=row.out;
+      const balance=opening+incoming-outgoing;
+      low=Math.min(low,balance);
+      if (!breach && balance<reserve-0.005) breach=date;
+    }
+    return {days,incoming,outgoing,low,breach,balance:opening+incoming-outgoing};
+  });
+}
+function divisionResults(projects) {
+  const groups=new Map();
+  for (const {j,F} of projects) {
+    const key=j.division||'other';
+    const r=groups.get(key)||{key,count:0,revenue:0,cost:0,gross:0,losses:[]};
+    r.count++; r.revenue+=F.revenue; r.cost+=F.projected; r.gross+=F.gross;
+    if (F.gross< -0.005) r.losses.push({j,F});
+    groups.set(key,r);
+  }
+  return [...groups.values()].sort((a,b)=>a.gross-b.gross);
+}
+function executiveFinance(projects) {
+  if (!canRates()) return '';
+  const normal=[],stress=[],plan=cash13(false,normal);
+  cash13(true,stress);
+  const windows=events=>cashWindows(events,plan.opening,plan.reserve);
+  const downside=windows(stress), groups=divisionResults(projects);
+  const losses=groups.flatMap(g=>g.losses).sort((a,b)=>a.F.gross-b.F.gross);
+  const ready=cashPlan().opening!=null && cashPlan().opening!=='' && !!plan.asOf;
+  const amount=n=>`<td class="right ${n<0?'down':''}">${money2(n)}</td>`;
+  return `<div class="card mb"><div class="card-h"><h3>Company cash outlook</h3><button class="btn sm" data-act="ccOpening">Update bank balance</button></div>
+  <div class="card-b">${ready?`Opening balance <b>${money2(plan.opening)}</b> · ${esc(plan.asOf)} · Reserve ${money2(plan.reserve)}`:'Enter a dated bank balance to see projected cash.'}
+  ${ready && plan.stale?'<p class="down">Balance is over seven days old. Refresh before using these projections.</p>':''}</div>
+  <div class="table-wrap"><table><thead><tr><th>From today</th><th>Expected in</th><th>Expected out</th><th>Closing cash</th><th>Downside cash</th><th>First reserve alert</th></tr></thead><tbody>
+  ${windows(normal).map((w,i)=>`<tr><td><b>${w.days} days</b></td>${amount(w.incoming)}${amount(w.outgoing)}${ready?amount(w.balance)+amount(downside[i].balance):'<td>—</td><td>—</td>'}
+  <td>${!ready?'—':w.breach?`<span class="pill bad">${w.breach}</span> · low ${money2(w.low)}`:downside[i].breach?'Downside only · '+downside[i].breach:'Above or at reserve'}</td></tr>`).join('')}</tbody></table></div>
+  <div class="card-b small muted">Company-wide cumulative estimates, including today. Downside assumes financing arrives 14 days later and open materials and equipment cost 5% more. Uses the cash plan and excludes disputed invoices.</div></div>
+  <div class="card mb"><div class="card-h"><h3>Projected profitability by service</h3><span class="pill ${losses.length?'bad':'ok'}">${losses.length} projected losses</span></div>
+  <div class="table-wrap"><table><thead><tr><th>Primary service</th><th>Projects</th><th>Contracts</th><th>Projected cost</th><th>Gross profit</th><th>Margin</th></tr></thead><tbody>
+  ${groups.map(g=>`<tr><td>${esc(DIV[g.key]?.name||g.key)}</td><td>${g.count}</td>${amount(g.revenue)}${amount(g.cost)}${amount(g.gross)}<td class="right">${g.revenue>0?pct2(g.gross/g.revenue):'—'}</td></tr>`).join('')||'<tr><td colspan="6">No projects in this view.</td></tr>'}</tbody></table></div>
+  <div class="card-b"><p class="small muted">Current service filter. Bundled projects count once under their primary service. Company rebates are tracked separately.</p>
+  ${losses.map(({j,F})=>`<a class="list-item" href="#/job/${encodeURIComponent(j.id)}"><b>${esc(j.number)} · ${esc(j.title)}</b><span class="down">${money2(F.gross)}</span></a>`).join('')}</div></div>`;
+}
+function fundingPanel(projects) {
+  if (!canRates() || !projects.length) return '';
+  const rows=projects.map(({j,F})=>({j,F,...projectExposure(j,F)})).sort((a,b)=>b.gap-a.gap || b.short-a.short || b.waiting-a.waiting);
+  const total=k=>sumBy(rows,r=>r[k]);
+  const cell=(v,note='',risk=false)=>`<td class="right"><b class="${risk?'down':''}">${money2(v)}</b><div class="small muted">${note}</div></td>`;
+  return `<div class="card mb"><div class="card-h"><h3>Project funding</h3><a href="#/rebates">Review incentives →</a></div>
+  <div class="card-b"><div class="grid g4">${kpi('Funding gaps',money2(total('gap')),'Before future collections')}${kpi('Company rebates pending',money2(total('waiting')),money2(total('approved'))+' approved')}${kpi('Still to apply',money2(total('unfiled')),'Verify assignment')}${kpi('Rebate shortfalls',money2(total('short')),'Denied or closed below estimate')}</div></div>
+  <div class="table-wrap"><table><thead><tr><th>Project</th>${['Net cash','Unpaid + committed','Funding gap','Over budget','Commissions','Rebates pending','Rebates received'].map(t=>`<th class="right">${t}</th>`).join('')}</tr></thead>
+  <tbody>${rows.map(r=>`<tr><td><a href="#/job/${encodeURIComponent(r.j.id)}">${esc(r.j.number)}</a><div class="small muted">${esc(r.j.title)}</div></td>
+  ${cell(r.cash,'To date',r.cash<0)}${cell(r.outstanding)}${cell(r.gap,'',r.gap>0)}${cell(r.over,'Projected',r.over>0)}
+  ${cell(r.F.commOpen,money2(r.F.commPaid)+' paid')}${cell(r.waiting,money2(r.unfiled)+' to apply')}${cell(r.received,r.short?money2(r.short)+' short':'',r.short>0)}</tr>`).join('')}</tbody></table></div>
+  <div class="card-b small muted">Net cash uses invoice receipts less recorded payouts, excluding timesheets. Funding needs include recorded labor without payment confirmation. Gaps cover unpaid costs and commitments per project before future receipts. Approved commissions are already included. Rebates are tracked separately from cash and profit to avoid duplicate receipts. HEAT Loan funds and customer incentives are excluded from rebate totals.</div></div>`;
+}
 function projFinancials(j) {
   const F = finOf(j), f = j.fin, row = (l, v, cls = '', hint = '') => `<tr><td>${l}${hint ? `<div class="small muted">${hint}</div>` : ''}</td><td class="right b ${cls}">${v}</td></tr>`;
   const pos = (db.pos || []).filter(p => p.projectId === j.id), lines = billLines(j);
-  return `<div class="grid g-2-1"><div>
+  return `${dealForecast(j)}${fundingPanel([{j,F}])}<div class="grid g-2-1"><div>
     <div class="card"><div class="card-h"><h3>Profitability</h3>${f.budget ? `<span class="small muted">Original budget locked ${fDate(f.budget.lockedAt)}</span>` : `<button class="btn sm primary" data-act="lockBudget" data-id="${j.id}">🔒 Lock original budget</button>`}</div><div class="table-wrap"><table>
       ${row('Original contract', money2(F.base))}${row('+ Approved change orders', money2(F.coPrice))}${row('Approved contract value (expected revenue)', money2(F.revenue), '', `Taxes collected for remittance shown separately: ${money2(F.tax)}`)}
-      ${row('Actual cost', money2(F.actual), '', `Paid so far ${money2(F.paidOut)}`)}${row('+ Pending commitments', money2(F.committed), '', 'Approved POs / subcontracts not yet billed')}
+      ${row('Actual cost', money2(F.actual), '', `Recorded payments excluding timesheets ${money2(F.paidOut)}`)}${row('+ Pending commitments', money2(F.committed), '', 'Approved POs / subcontracts not yet billed')}
       <tr><td>+ Remaining cost estimate <div class="small muted">${F.remainingAuto ? 'Auto: revised budget cost − actual − committed. Type a number to override.' : 'Work left with no commitment yet'}</div></td><td class="right"><input class="inp" type="number" step="any" style="width:130px;text-align:right" data-act-input="finRemaining" data-id="${j.id}" value="${Math.round(F.remaining * 100) / 100}"></td></tr>
       ${row('Projected final cost', money2(F.projected))}${row('Projected gross profit', `${money2(F.gross)} · ${pct2(F.pct)}`, F.gross < 0 ? 'down' : 'up')}
       ${row('Revised budget cost', money2(F.revisedCost), '', 'Original budget + approved change-order costs')}
@@ -1408,12 +1836,44 @@ ROUTES.mywork = () => {
 
 /* ───────────── PURCHASING: POs & vendor bills ───────────── */
 const projOptions = () => db.jobs.filter(j => j.status !== 'cancelled').map(j => [j.id, `${j.number} · ${j.title} (${cust(j.customerId).name})`]);
+function materialDemand() {
+  const rows = [];
+  for (const job of db.jobs.filter(divOK)) {
+    if (job.status === 'cancelled' || isDone(job)) continue;
+    const buckets = new Map();
+    for (const [items, key] of [[job.items, 'planned'], [job.materials, 'used']]) {
+      for (const item of items || []) {
+        if (key === 'planned' && itemGroup(item) !== 'materials') continue;
+        const product = item.pbId && db.pricebook.find(p => p.id === item.pbId);
+        const name = String(product?.name || item.name || '').trim();
+        const unit = String(item.unit || product?.unit || '').trim();
+        const id = JSON.stringify([name.toLowerCase(), unit.toLowerCase()]);
+        if (!buckets.has(id)) buckets.set(id, { job, name, unit, planned: 0, used: 0 });
+        buckets.get(id)[key] += num(item.qty);
+      }
+    }
+    for (const row of buckets.values()) {
+      row.remaining = Math.round((row.planned - row.used) * 10000) / 10000;
+      if (row.remaining) rows.push(row);
+    }
+  }
+  return rows.sort((a,b) => (a.job.start || 'z').localeCompare(b.job.start || 'z'));
+}
+function materialDemandView() {
+  const rows = materialDemand();
+  return `<section class="card"><div class="card-h"><h3>Materials · active jobs</h3></div>
+    <div class="card-b small muted">Scope less field usage by job, name and unit. Check stock and open orders before purchasing.</div>
+    <div class="table-wrap"><table><thead><tr><th>Job</th><th>Material</th><th>Planned</th><th>Used</th><th>Difference</th></tr></thead>
+    <tbody>${rows.map(r => `<tr><td><a href="#/job/${esc(r.job.id)}">${esc(r.job.number)}</a></td><td>${esc(r.name)} · ${esc(r.unit)}</td>
+      <td>${r.planned}</td><td>${r.used}</td><td>${r.remaining > 0 ? r.remaining + ' remaining' : '<b class="down">' + Math.abs(r.remaining) + ' over plan</b>'}</td></tr>`).join('') ||
+      '<tr><td colspan="5">No open material differences in this view.</td></tr>'}</tbody></table></div></section>`;
+}
 ROUTES.purchasing = () => {
   const tab = state.tabs.purch || 'pos', pos = db.pos || [], bills = db.bills || [];
   const unassigned = bills.flatMap(b => (b.lines || []).filter(l => !l.projectId).map(l => ({ ...l, bill: b })));
   return head('Purchasing & Vendor Bills', 'Commitments (POs / subcontracts) and vendor bills split across projects', `<button class="btn" data-act="newPO">＋ PO</button><button class="btn primary" data-act="newBill">＋ Vendor bill</button>`) +
-  `<div class="tabs">${[['pos', `Purchase orders (${pos.length})`], ['bills', `Vendor bills (${bills.length})`], ['unassigned', `Costs without project (${unassigned.length})`]].map(([k, v]) => `<button data-act="tab" data-t="purch" data-v="${k}" class="${tab === k ? 'on' : ''}">${v}</button>`).join('')}</div>` +
-  (tab === 'pos' ? `<div class="card"><div class="table-wrap"><table><thead><tr><th>#</th><th>Vendor</th><th>Project</th><th>Category</th><th class="right">Amount</th><th class="right">Billed</th><th class="right">Open</th><th>Status</th><th></th></tr></thead><tbody>${pos.map(p => { const j = db.jobs.find(x => x.id === p.projectId); return `<tr><td class="b">${esc(p.number)}</td><td>${esc(p.vendor)}<div class="small muted">${esc(p.desc || '')}</div><div class="small">${p.receivedAt ? `<span class="up">✓ Received ${fDate(p.receivedAt)}</span>` : p.expected ? `<span class="${p.expected < ymd(new Date()) && p.status === 'approved' ? 'down b' : 'muted'}">Expected ${fDate(parseLocal(p.expected))}</span>` : ''}${!p.receivedAt && p.status === 'approved' ? ` <button class="btn sm ghost" data-act="poRecv" data-id="${p.id}">Mark received</button>` : ''}</div>${poMatchTag(p)}</td><td>${j ? `<a href="#/job/${j.id}">${j.number}</a>` : '—'}</td><td>${esc(p.category)}</td><td class="right">${money2(p.amount)}</td><td class="right">${money2(poBilled(p))}</td><td class="right b">${money2(Math.max(0, num(p.amount) - poBilled(p)))}</td><td><span class="pill ${p.status === 'approved' ? 'ok' : p.status === 'pending' ? 'warn' : ''}">${p.status}</span>${p.approvedBy ? `<div class="small muted">${esc(p.approvedBy)}</div>` : ''}</td><td class="right">${p.status === 'pending' && canApprove() ? `<button class="btn sm ok" data-act="poSet" data-id="${p.id}" data-s="approved">Approve</button>` : ''}${p.status !== 'cancelled' ? `<button class="btn sm ghost" data-act="poSet" data-id="${p.id}" data-s="cancelled">Cancel</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="9" class="empty">No purchase orders.</td></tr>'}</tbody></table></div></div>`
+  `<div class="tabs">${[['pos', `Purchase orders (${pos.length})`], ['bills', `Vendor bills (${bills.length})`], ['unassigned', `Costs without project (${unassigned.length})`], ['demand', 'Material needs']].map(([k, v]) => `<button data-act="tab" data-t="purch" data-v="${k}" class="${tab === k ? 'on' : ''}">${v}</button>`).join('')}</div>` +
+  (tab === 'demand' ? materialDemandView() : tab === 'pos' ? `<div class="card"><div class="table-wrap"><table><thead><tr><th>#</th><th>Vendor</th><th>Project</th><th>Category</th><th class="right">Amount</th><th class="right">Billed</th><th class="right">Open</th><th>Status</th><th></th></tr></thead><tbody>${pos.map(p => { const j = db.jobs.find(x => x.id === p.projectId); return `<tr><td class="b">${esc(p.number)}</td><td>${esc(p.vendor)}<div class="small muted">${esc(p.desc || '')}</div><div class="small">${p.receivedAt ? `<span class="up">✓ Received ${fDate(p.receivedAt)}</span>` : p.expected ? `<span class="${p.expected < ymd(new Date()) && p.status === 'approved' ? 'down b' : 'muted'}">Expected ${fDate(parseLocal(p.expected))}</span>` : ''}${!p.receivedAt && p.status === 'approved' ? ` <button class="btn sm ghost" data-act="poRecv" data-id="${p.id}">Mark received</button>` : ''}</div>${poMatchTag(p)}</td><td>${j ? `<a href="#/job/${j.id}">${j.number}</a>` : '—'}</td><td>${esc(p.category)}</td><td class="right">${money2(p.amount)}</td><td class="right">${money2(poBilled(p))}</td><td class="right b">${money2(Math.max(0, num(p.amount) - poBilled(p)))}</td><td><span class="pill ${p.status === 'approved' ? 'ok' : p.status === 'pending' ? 'warn' : ''}">${p.status}</span>${p.approvedBy ? `<div class="small muted">${esc(p.approvedBy)}</div>` : ''}</td><td class="right">${p.status === 'pending' && canApprove() ? `<button class="btn sm ok" data-act="poSet" data-id="${p.id}" data-s="approved">Approve</button>` : ''}${p.status !== 'cancelled' ? `<button class="btn sm ghost" data-act="poSet" data-id="${p.id}" data-s="cancelled">Cancel</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="9" class="empty">No purchase orders.</td></tr>'}</tbody></table></div></div>`
   : tab === 'bills' ? `<div class="card"><div class="table-wrap"><table><thead><tr><th>Vendor</th><th>Bill #</th><th>Date</th><th>Split</th><th class="right">Total</th><th>Paid</th><th></th></tr></thead><tbody>${bills.map(b => `<tr><td class="b">${esc(b.vendor)}</td><td>${esc(b.number || '')}${b.attachment ? `<div class="small"><a href="${esc(b.attachment)}" target="_blank" rel="noopener">receipt ↗</a></div>` : ''}</td><td>${fDate(parseLocal(b.date))}</td><td class="small">${(b.lines || []).map(l => { const j = db.jobs.find(x => x.id === l.projectId); return `${j ? j.number : '<span class="down">No project</span>'} · ${esc(l.category)} · ${money2(l.amount)}`; }).join('<br>')}</td><td class="right b">${money2(sumBy(b.lines, l => l.amount))}</td><td>${b.paidAt ? `<span class="pill ok">Paid ${fDate(b.paidAt)}</span>` : `<button class="btn sm" data-act="billPaid" data-id="${b.id}">Mark paid</button>`}</td><td><button class="btn ghost sm danger" data-act="delBill" data-id="${b.id}">✕</button></td></tr>`).join('') || '<tr><td colspan="7" class="empty">No vendor bills.</td></tr>'}</tbody></table></div></div>`
   : `<div class="card"><div class="card-b">${unassigned.map(l => `<div class="list-item"><span class="pill warn">Exception</span><div style="flex:1">${esc(l.bill.vendor)} ${esc(l.bill.number || '')} · ${esc(l.category)}</div><b>${money2(l.amount)}</b><button class="btn sm" data-act="editBill" data-id="${l.bill.id}">Assign</button></div>`).join('') || '<div class="empty">Every cost is assigned to a project ✓</div>'}</div></div>`);
 };
@@ -1457,21 +1917,126 @@ function billModal(bill) {
 }
 
 /* ───────────── FINANCE DASHBOARD ───────────── */
+function openInvoices(rows) {
+  return rows.filter(i => ['sent', 'partial', 'overdue'].includes(invStatus(i)));
+}
+function receivableSummary(rows, projects) {
+  // Count each invoice once, even when multiple jobs share an estimate.
+  const linked = new Set(projects.flatMap(x => x.F.invs));
+  let inside = 0, outside = 0;
+  for (const i of openInvoices(rows)) {
+    const cents = Math.round(invBal(i) * 100);
+    if (linked.has(i)) inside += cents;
+    else outside += cents;
+  }
+  return { total: (inside + outside) / 100, inside: inside / 100, outside: outside / 100 };
+}
+function fcEntry({j,F,fs}){
+  const paid=dealPayments(j),lines=billLines(j),overhead=overheadOf(j,F);
+  const due=[...lines.filter(l=>!l.bill.paidAt),...j.fin.costs.filter(x=>!x.paid)];
+  const costs=cat=>sumBy(due.filter(x=>x.category===cat),x=>num(x.amount));
+  const payable=sumBy(due,x=>num(x.amount))+F.commOpen;
+  const review=cwoOf(j).filter(w=>w.status==='paid'&&(!w.poId||Math.abs(sumBy(lines.filter(x=>x.poId===w.poId&&x.bill.paidAt),x=>x.amount)-num(w.paidAmount))>.005));
+  const overdue=F.invs.some(i=>invStatus(i)==='overdue');
+  const cash=F.collected-paid.total;
+  return {j,F,fs,paid,due,costs,payable,review,overdue,cash,overhead,loss:overhead.after<-.005,openCost:payable>.005,unbilled:F.unbilled>.005,check:review.length>0,negative:cash<-.005};
+}
+function fcLine(x){
+  const {j,F,fs,paid,costs,payable,review,cash,overhead}=x;
+  const metric=(label,n,alert=false)=>`<div><span>${label}</span><b class="${alert?'down':''}">${money2(n)}</b></div>`;
+  const row=(name,a,b)=>`<tr><td>${name}</td><td class="right">${money2(a)}</td><td class="right">${money2(b)}</td></tr>`;
+  const other=payable-F.commOpen-costs('Materials')-costs('Subcontract')-costs('Permits')-costs('Inspections');
+  return `<details class="fcRow card" data-fc-name="${esc([cust(j.customerId).name,j.title,j.number].join(' ').toLowerCase())}"><summary>
+    <div><strong>${esc(cust(j.customerId).name||j.title)}</strong><span>${esc(j.number)} · ${esc(projectServices[serviceBucket(j)]||j.division)} · ${esc(j.title)}</span>
+    <span class="pill ${fs[1]}">${esc(fs[0])}</span>${x.check?'<span class="pill warn">Check payment</span>':''}</div>
+    ${metric('Collected',F.collected)}${metric('Paid out',paid.total)}${metric('To pay',payable)}${metric('Invoice balance',F.ar,x.overdue)}${metric('Forecast after overhead',overhead.after,x.loss)}
+    <i aria-hidden="true">⌄</i></summary>
+    <div class="card-b fcDetail"><div><h3>Recorded payments</h3>
+    <div class="table-wrap"><table><thead><tr><th>Category</th><th class="right">Paid</th><th class="right">To pay</th></tr></thead><tbody>
+    ${row('Contractors',paid.contractor,costs('Subcontract'))}${row('Materials',paid.material,costs('Materials'))}${row('Commissions',paid.commission,F.commOpen)}
+    ${row('Permits & inspections',paid.permits+paid.inspections,costs('Permits')+costs('Inspections'))}${row('Other incl. equipment',paid.other,other)}
+    ${row('<b>Total</b>',paid.total,payable)}</tbody></table></div>
+    ${review.map(w=>`<p class="pill warn">${esc(w.number)} · ${money2(w.paidAmount)} marked paid. Verify against bills before adding costs.</p>`).join('')}
+    <div class="fcNumbers">${metric('Net recorded cash',cash,cash<0)}${metric('Unbilled contract',F.unbilled)}</div></div>
+    <div><h3>Profit forecast</h3><div class="fcNumbers">
+    ${metric('Contract + changes',F.revenue)}${metric('Costs incurred incl. labor',F.actual)}
+    ${metric('Committed incl. commissions',F.committed)}${metric('Remaining estimate',F.remaining)}
+    ${metric('Projected gross profit',F.gross,F.gross<0)}${metric('Allocated overhead',overhead.amount)}
+    ${metric('After overhead',overhead.after,x.loss)}<div><span>Forecast margin</span><b>${F.revenue>0?pct2(overhead.after/F.revenue):'—'}</b></div></div>
+    <div class="row mt" style="flex-wrap:wrap"><button class="btn primary sm" data-act="tdFin" data-id="${esc(j.id)}">Project financials →</button><button class="btn sm" data-act="addCost" data-id="${esc(j.id)}">＋ Paid cost</button></div></div></div></details>`;
+}
+function schedulePrep(j){
+  if(!j?.id||!canScheduleDeal()||!j.leadId||!Array.isArray(db.tasks))return;
+  const key='prep:'+j.id;
+  const t=db.tasks.find(x=>x.dedupe===key);
+  if(!j.start||j.status!=='scheduled'||j.archived){
+    if(t&&!t.done){t.done=true;t.prepCancelled=true;}
+    return;
+  }
+  const stamp=JSON.stringify([j.start,j.duration,[...(j.techIds||[])].sort(),j.customerId,serviceBucket(j)]);
+  if(t?.prepStamp===stamp&&!t.prepCancelled)return;
+  const task=t||{id:uid(),dedupe:key,createdAt:iso(new Date()),assignee:'',link:{kind:'job',id:j.id},wf:'Project scheduled'};
+  Object.assign(task,{title:'Confirm crew, materials and access · '+j.number+' · '+(projectServices[serviceBucket(j)]||j.division),due:ymd(new Date(j.start)),customerId:j.customerId,done:false,prepStamp:stamp,prepCancelled:false});
+  delete task.doneAt;
+  if(!t)db.tasks.unshift(task);
+}
+function serviceCompare(rows){
+  const groups=new Map();
+  for(const r of rows){
+    const k=serviceBucket(r.j),g=groups.get(k)||{n:0,rev:0,cash:0,due:0,after:0};
+    g.n++;
+    g.rev+=r.F.revenue;g.cash+=r.cash;g.due+=r.payable;g.after+=r.overhead.after;
+    groups.set(k,g);
+  }
+  if(!groups.size)return '';
+  const cell=v=>'<td class="right '+(v<-.005?'down':'')+'">'+money2(v)+'</td>';
+  return '<details class="card mb"><summary class="card-b" style="cursor:pointer"><b>Compare services</b> · '+rows.length+' projects across this division</summary><div class="table-wrap"><table><thead><tr><th>Service</th><th>Jobs</th><th>Contract</th><th>Cash after payments</th><th>To pay</th><th>Forecast after overhead</th><th>Margin</th></tr></thead><tbody>'+
+  [...groups].sort((a,b)=>b[1].after-a[1].after).map(([k,g])=>'<tr><td>'+esc(projectServices[k]||k||'Other')+'</td><td>'+g.n+'</td>'+[g.rev,g.cash,g.due,g.after].map(cell).join('')+'<td class="right">'+(g.rev>0?(100*g.after/g.rev).toFixed(1)+'%':'—')+'</td></tr>').join('')+'</tbody></table></div><p class="card-b small muted">All services before filters. Forecast includes configured overhead. Cash is collected less recorded payments.</p></details>';
+}
+function agencySummary(list){
+  const live=list.filter(c=>!c.deletedAt);
+  const total=k=>live.reduce((n,c)=>n+num(c[k]),0);
+  return '<div class="card card-b mb" style="display:flex;gap:24px;flex-wrap:wrap">'+[['Companies',live.length],['Memberships',total('users')],['Records',total('records')],['Without users',live.filter(c=>c.users!=null&&!num(c.users)).length]].map(([k,v])=>'<div><div class="small muted">'+k+'</div><strong>'+v.toLocaleString()+'</strong></div>').join('')+'</div>';
+}
+
+function fcDesk(projects){
+  const service=state.filters.fcService||'all',key=state.filters.fcKey||'';
+  const allEntries=projects.map(fcEntry),rows=allEntries.filter(({j})=>service==='all'||serviceBucket(j)===service);
+  const sum=f=>sumBy(rows,r=>Math.round(f(r)*100))/100;
+  const shown=rows.filter(x=>!key||x[key]).sort((a,b)=>Number(b.check)-Number(a.check)||Number(b.overdue)-Number(a.overdue)||a.overhead.after-b.overhead.after);
+  const stat=(name,value)=>`<div><span>${name}</span><b class="${value<0?'down':''}">${money2(value)}</b></div>`;
+  return serviceCompare(allEntries)+`<section class="fcDesk"><div class="fcTools"><select class="inp" aria-label="Project service" data-act-input="fcService">${Object.entries({all:'All services',...projectServices}).map(([k,label])=>`<option value="${k}" ${service===k?'selected':''}>${label}</option>`).join('')}</select>
+    <span class="small muted">${rows.length} projects · All dates · Excludes cancelled projects</span></div>
+    <div class="card fcTotals">${stat('Collected',sum(x=>x.F.collected))}${stat('Paid out',sum(x=>x.paid.total))}${stat('To pay',sum(x=>x.payable))}${stat('Invoice balance',sum(x=>x.F.ar))}${stat('Forecast after overhead',sum(x=>x.overhead.after))}</div>
+    <p class="small muted">Totals cover this service. Cash uses invoice payments less costs marked paid, including stock and warranty allocations. It is not a bank balance. Timesheets count as costs, not confirmed payouts. To pay includes unpaid bills, direct costs and approved commissions. Open purchase orders are commitments only.</p>
+    <div class="fcTools">${[['','All'],['overdue','Overdue invoices'],['openCost','To pay'],['negative','Negative cash'],['loss','Forecast loss'],['unbilled','Unbilled'],['check','Check payments']].map(([k,l])=>`<button class="btn sm ${key===k?'primary':''}" data-act="fcFilter" data-k="${k}" aria-pressed="${key===k}">${l} · ${k?rows.filter(x=>x[k]).length:rows.length}</button>`).join('')}</div>
+    <div class="fcTools"><input class="inp" id="fcSearch" type="search" placeholder="Search customer, project or job number" aria-label="Search projects"><span class="small muted" id="fcFound" aria-live="polite">${shown.length} projects</span></div>
+    ${shown.map(fcLine).join('')||'<div class="card empty">No matching projects. <button class="btn" data-act="fcFilter" data-k="">All projects</button></div>'}</section>`;
+}
 ROUTES.finance = () => {
+  if(!canMoney())return '<div class="empty">Finance access required.</div>';
+  const full=canRates(),view=full?(state.tabs.finance||'ledger'):'reports';
   const projects = db.jobs.filter(divOK).filter(j => j.status !== 'cancelled').map(j => ({ j, F: finOf(j), fs: finStatus(j) }));
+  const ar = receivableSummary(db.invoices.filter(divOK), projects);
   const tot = k => sumBy(projects, x => x.F[k]);
   const losses = projects.filter(x => x.F.gross < 0), doneUnbilled = projects.filter(x => (x.j.status === 'completed' || (x.j.ops && x.j.ops.closed)) && x.F.unbilled > 0.009);
   const pays = allPayments(), wk = d => { const s = weekStart(d); return ymd(s); };
   const weeks = {}; for (let i = -4; i <= 4; i++) weeks[ymd(addDays(weekStart(new Date()), i * 7))] = { in: 0, out: 0 };
-  pays.forEach(p => { const k = wk(p.date); if (weeks[k]) weeks[k].in += num(p.amount); });
+  pays.filter(p=>!["draft","void"].includes(p.inv.status)).forEach(p => { const k = wk(p.date); if (weeks[k]) weeks[k].in += num(p.amount); });
   (db.bills || []).filter(b => b.paidAt).forEach(b => { const k = wk(b.paidAt); if (weeks[k]) weeks[k].out += sumBy(b.lines, l => l.amount); });
-  db.invoices.filter(i => !['void', 'draft'].includes(i.status) && invBal(i) > 0).forEach(i => { const k = wk(parseLocal(i.due)); if (weeks[k] && parseLocal(i.due) >= sod(new Date())) weeks[k].expected = num(weeks[k].expected) + invBal(i); });
-  return head('Finance', 'Project profitability, receivables and cash. Open projects are provisional.') + `
-  <div class="grid g4 mb">${kpi('Contract value (open + closed)', kmoney(tot('revenue')))}${kpi('Projected gross profit', kmoney(tot('gross')), pct(tot('gross') / Math.max(1, tot('revenue'))))}${kpi('Balance due (A/R)', kmoney(tot('ar')))}${kpi('Pending commitments', kmoney(tot('committed')))}</div>
+  db.invoices.filter(i => i.due && !i.disputed && !['void', 'draft'].includes(i.status) && invBal(i) > 0).forEach(i => { const k = wk(parseLocal(i.due)); if (weeks[k] && parseLocal(i.due) >= sod(new Date())) weeks[k].expected = num(weeks[k].expected) + invBal(i); });
+  const top=head('Financial Center','Projects and collections · '+esc(state.div==='all'?'All divisions':DIV[state.div]?.name||state.div),'<button class="btn" data-act="sharedCost">Split a shared cost</button>')+
+    (full?'<div class="tabs dealNav">'+[['ledger','Project payments'],['reports','Reports & receivables'],['cash','Cash & funding']].map(([k,label])=>`<button class="${view===k?'on':''}" data-act="tab" data-t="finance" data-v="${k}">${label}</button>`).join('')+'</div>':'');
+  if(view==='ledger')return top+fcDesk(projects)+`<div class="card card-b mt">${kpi('Balance due (A/R)',money2(ar.total),'All services in this division · '+money2(ar.outside)+' outside listed projects, including unmatched invoices · <a href="#/invoices">Invoices →</a>')}</div>`;
+  if(view==='cash')return top+executiveFinance(projects)+fundingPanel(projects);
+  return top + `
+
+  <div class="grid g4 mb">${kpi('Contract value (open + closed)', kmoney(tot('revenue')))}${kpi('Projected gross profit', kmoney(tot('gross')), pct(tot('gross') / Math.max(1, tot('revenue'))))}${kpi('Balance due (A/R)', money2(ar.total), `Listed projects: ${money2(ar.inside)} · Outside this list: ${money2(ar.outside)} · <a href="#/invoices">Invoices</a>`)}${kpi('Pending commitments', kmoney(tot('committed')))}</div>
   <div class="grid g2 mb">
     <div class="card"><div class="card-h"><h3>Needs attention</h3></div><div class="card-b">${[...losses.map(x => `<div class="list-item click" data-go="#/job/${x.j.id}" style="cursor:pointer"><span class="pill bad">Loss</span><div style="flex:1">${x.j.number} · ${esc(x.j.title)}</div><b class="down">${money(x.F.gross)}</b></div>`), ...doneUnbilled.map(x => `<div class="list-item click" data-go="#/job/${x.j.id}" style="cursor:pointer"><span class="pill warn">Done, not invoiced</span><div style="flex:1">${x.j.number} · ${esc(x.j.title)}</div><b>${money(x.F.unbilled)}</b></div>`)].join('') || '<div class="muted small">Nothing urgent ✓</div>'}</div></div>
-    <div class="card"><div class="card-h"><h3>Cash by week</h3></div><div class="table-wrap"><table><thead><tr><th>Week of</th><th class="right">Collected</th><th class="right">Paid out</th><th class="right">Net</th><th class="right">Expected in</th></tr></thead><tbody>${Object.entries(weeks).map(([k, v]) => `<tr${k === ymd(weekStart(new Date())) ? ' style="font-weight:700"' : ''}><td>${fDate(parseLocal(k))}</td><td class="right">${money(v.in)}</td><td class="right">${money(v.out)}</td><td class="right ${v.in - v.out < 0 ? 'down' : ''}">${money(v.in - v.out)}</td><td class="right muted">${v.expected ? money(v.expected) : ''}</td></tr>`).join('')}</tbody></table></div></div>
+    <div class="card"><div class="card-h"><h3>Company receipts &amp; vendor bills</h3></div><div class="table-wrap"><table><thead><tr><th>Week of</th><th class="right">Collected</th><th class="right">Bills paid</th><th class="right">Receipts less bills</th><th class="right">Expected in</th></tr></thead><tbody>${Object.entries(weeks).map(([k, v]) => `<tr${k === ymd(weekStart(new Date())) ? ' style="font-weight:700"' : ''}><td>${fDate(parseLocal(k))}</td><td class="right">${money(v.in)}</td><td class="right">${money(v.out)}</td><td class="right ${v.in - v.out < 0 ? 'down' : ''}">${money(v.in - v.out)}</td><td class="right muted">${v.expected ? money(v.expected) : ''}</td></tr>`).join('')}</tbody></table></div></div>
   </div>
+
   <div class="card"><div class="card-h"><h3>Projects</h3></div><div class="table-wrap"><table><thead><tr><th>Project</th><th>Ops</th><th>Finance</th><th class="right">Contract</th><th class="right">Projected cost</th><th class="right">Gross</th><th class="right">Invoiced</th><th class="right">Collected</th><th class="right">Balance</th></tr></thead><tbody>
   ${projects.map(({ j, F, fs }) => `<tr class="click" data-go="#/job/${j.id}"><td><div class="b">${j.number} · ${esc(j.title)}</div><div class="small muted">${esc(cust(j.customerId).name)} · ${DIV[j.division] ? DIV[j.division].name : ''}</div></td><td class="small">${esc(stageLabel(j))}</td><td><span class="pill ${fs[1]}">${esc(fs[0])}</span></td><td class="right">${money(F.revenue)}</td><td class="right">${money(F.projected)}</td><td class="right b ${F.gross < 0 ? 'down' : 'up'}">${money(F.gross)}<div class="small">${pct2(F.pct)}</div></td><td class="right">${money(F.billed)}</td><td class="right">${money(F.collected)}</td><td class="right b">${money(F.ar)}</td></tr>`).join('')}
   </tbody></table></div></div>`;
@@ -1523,52 +2088,265 @@ const JOB_TYPES = {
 };
 const jobTypesOf = d => (db.settings.jobTypes && db.settings.jobTypes[d]) || JOB_TYPES[d] || [];
 const jtChips = (d, sel = []) => `<div class="jt-chips">${jobTypesOf(d).map(([n]) => `<button type="button" class="jt ${sel.includes(n) ? 'on' : ''}" data-jt="${esc(n)}">${sel.includes(n) ? '✓ ' : ''}${esc(n)}</button>`).join('')}</div>`;
+function savePlanVisit(job, preset) {
+  const plan = db.plans.find(p => p.id === preset.planId);
+  if (!plan || plan.status !== 'active' || plan.customerId !== job.customerId ||
+      plan.division !== job.division || plan.nextVisit !== preset.date || !job.start) return false;
+  const interval = Math.round(365 / Math.max(1, num(plan.visitsPerYear)));
+  job.planId = plan.id;
+  job.planDue = preset.date;
+  plan.nextVisit = ymd(addDays(parseLocal(preset.date), interval));
+  return true;
+}
+// Electrical projects have their own operations flow without adding an unsupported proposal calculator.
+Object.defineProperty(DIV,'electrical',{value:{name:'Electrical',icon:'⚡',color:'#2563eb'}});
+CHECKLISTS.electrical=['Confirm scope and load','Permit approval','Electrical work','Inspection and closeout'];
+SERVICE_FLOW.electrical=[['review','Review',['Confirm scope and load']],['permit','Permits',['Permit approval']],['install','Installation',['Electrical work']],['inspection','Inspection',['Inspection and closeout']]];
+JOB_TYPES.electrical=[['Service upgrade',8],['Panel replacement',6],['EV charger',4]];
+const projectServices={solar:'Solar & batteries',combined:'Solar + Roof',roofing:'Roof',hvac:'HVAC',electrical:'Electrical'};
+function serviceBucket(j) {
+  if(Object.hasOwn(projectServices,j.projectService))return j.projectService;
+  const e=j.estimateId && db.estimates.find(x=>x.id===j.estimateId && x.customerId===j.customerId);
+  const types=(e?.agreement?.pub?.services||e?.proposal?.pub?.services||[]).map(s=>s.div);
+  const text=[j.title,...(j.jobTypes||[]),...types].join(' ');
+  const solar=/\b(solar|pv|batter(?:y|ies)|powerwall|bess)\b/i.test(text);
+  const roof=/\b(roof|roofing|reroof|shingles?)\b/i.test(text);
+  if((solar && roof)||(/solar/i.test(j.division)&&roof)||(/roof/i.test(j.division)&&solar))return 'combined';
+  if(types.includes('hvac')&&!types.includes('solar')&&!types.includes('roofing'))return 'hvac';
+  if(solar)return 'solar';
+  if(roof)return 'roofing';
+  if(/\b(hvac|heat pumps?|mini[- ]?splits?|furnace|air conditioning)\b/i.test(text))return 'hvac';
+  if(/\b(electrical|electric|wiring|ev charger|panel upgrade|subpanel|service upgrade)\b/i.test(text))return 'electrical';
+  if(/batter/i.test(j.division))return 'solar';
+  return j.division==='electric'?'electrical':j.division;
+}
+function serviceTabs(rows){
+  return '<div class="row mb pjServices" style="flex-wrap:wrap">'+Object.entries({all:'All services',...projectServices}).map(([k,label])=>
+    `<button class="btn sm ${(state.filters.projectService||'all')===k?'primary':''}" data-act="serviceFilter" data-k="${k}">${label} · ${rows.filter(j=>k==='all'||serviceBucket(j)===k).length}</button>`).join('')+'</div>';
+}
+const canScheduleDeal=()=>routeAllowed('jobs')&&(!cloud.on||['owner','admin','ops','ops_manager','office'].includes(cloud.role));
+function dealPayments(j){
+  const rows=[...billLines(j).filter(x=>x.bill.paidAt),...j.fin.costs.filter(x=>x.paid)];
+  const paid=category=>sumBy(rows.filter(x=>x.category===category),x=>Math.round(num(x.amount)*100))/100;
+  const commissions=commsOf(j).filter(c=>c.status==='paid');
+  const commission=sumBy(commissions,c=>Math.round(num(c.amount)*100))/100;
+  const contractor=paid('Subcontract'),material=paid('Materials');
+  const permits=paid('Permits'), inspections=paid('Inspections');
+  const total=(sumBy(rows,x=>Math.round(num(x.amount)*100))+Math.round(commission*100))/100;
+  return {commission,contractor,material,permits,inspections,total,other:Math.round((total-commission-contractor-material-permits-inspections)*100)/100};
+}
+function dealForecast(j){
+  if(!canRates())return '';
+  const F=finOf(j), overhead=overheadOf(j,F);
+  const line=(label,value)=>'<div class="row" style="justify-content:space-between;flex-wrap:wrap"><span>'+label+'</span><b>'+money2(value)+'</b></div>';
+  return '<div class="mt"><h4>Project forecast</h4>'+line('Contract + approved changes',F.revenue)+line('Collected',F.collected)+line('Invoice balance',F.ar)+line('Not yet billed',F.unbilled)+line('Projected costs incl. commissions',F.projected)+line('Gross profit',F.gross)+line('Allocated overhead',overhead.amount)+line('After overhead',overhead.after)+'<small>Projected margin after overhead · '+(F.revenue>0?(100*overhead.after/F.revenue).toFixed(1)+'%':'—')+' · before income tax</small></div>';
+}
+function dealOperations(l,summary=false){
+  if(!l.customerId)return '';
+  const j=leadJob(l);
+  const schedule=canScheduleDeal()&&(!j||['scheduled','unscheduled'].includes(j.status))?`<button class="btn sm" data-act="scheduleDeal" data-id="${esc(l.id)}">${j?.start?'Reschedule project':'Schedule project'}</button>`:'';
+  if(!j)return schedule;
+  const link=routeAllowed('job')?`<a class="btn sm" href="#/job/${esc(j.id)}">${esc(j.number)} · Project ↗</a>`:'';
+  if(summary||!canRates())return schedule+link;
+  const p=dealPayments(projInit(j));
+  const pending=commsOf(j).filter(c=>c.status==='approved');
+  const button=(label,act,amount,cat='',id='')=>`<button class="btn sm" style="width:100%;justify-content:space-between;margin-top:6px;white-space:normal" data-act="${act}" data-paid-label="${esc(label)}" data-id="${esc(j.id)}" data-cat="${cat}" data-c="${esc(id)}"><span>${esc(label)}</span><b>${money2(amount)}</b></button>`;
+  return `<div class="mt mb"><div class="row">${link}${schedule}</div><h4>Payments recorded</h4>
+    <div class="row">Commission paid <b>${money2(p.commission)}</b></div>
+    ${pending.map(c=>button('Mark commission paid · '+c.rep,'commPaid',c.amount,'',c.id)).join('')}
+    <button class="btn sm ghost" data-act="commSim" data-id="${esc(j.id)}">Review commission</button>
+    ${button('Contractor paid +','addCost',p.contractor,'Subcontract')}
+    ${button('Material paid +','addCost',p.material,'Materials')}
+    ${button('Permit paid +','addCost',p.permits,'Permits')}
+    ${button('Inspection paid +','addCost',p.inspections,'Inspections')}
+    ${p.other?'<div class="row">Other paid costs <b>'+money2(p.other)+'</b></div>':''}
+    <div class="row mt"><b>Recorded payments</b><b>${money2(p.total)}</b></div>
+    <small>Paid bills, direct payments and commissions. Timesheets excluded. Do not re-enter a paid bill.</small>${dealForecast(j)}</div>`;
+}
+
+function scheduleService(l){
+  const service=serviceBucket({...l,division:l.division||leadPipe(l),title:l.title||PIPELINES[leadPipe(l)]?.name});
+  return projectServices[service]?service:'';
+}
+function crewPlanning(){return routeAllowed('jobs')&&(!cloud.on||['owner','admin','ops','ops_manager','office','scheduler'].includes(cloud.role))}
+function installQueue(day){
+  if(!crewPlanning())return '';
+  const pending=db.jobs.filter(j=>calendarJobVisible(j)&&!j.start&&j.status==='unscheduled');
+  return `<details class="installPlan"><summary>Plan an installation · ${pending.length} unscheduled</summary>
+    <div><select class="inp" aria-label="Project to schedule"><option value="">New job</option>${pending.map(j=>`<option value="${esc(j.id)}">${esc(j.number)} · ${esc(j.title)}</option>`).join('')}</select>
+    <button class="btn primary" data-act="installOpen" data-day="${esc(day)}">Check availability</button></div></details>`;
+}
+function installBusy(start,hours,skip){
+  const s=Date.parse(start),e=s+num(hours)*36e5,busy=new Map();
+  function add(ids,a,b){
+    if(!(Date.parse(a)<e && +new Date(b)>s))return;
+    for(const id of ids.filter(Boolean))busy.set(id,(busy.get(id)||0)+1);
+  }
+  for(const j of db.jobs)if((!skip||j.id!==skip)&&!j.archived&&j.start&&!['cancelled','canceled','unscheduled'].includes(j.status))
+    add(j.techIds||[],j.start,new Date(Date.parse(j.start)+(num(j.duration)||2)*36e5));
+  for(const a of db.appts||[])if(a.start&&!['cancelled','canceled','declined'].includes(a.status))
+    add([...new Set([...apptWho(a),a.assignedTo])],a.start,apptEnd(a));
+  return busy;
+}
+function installCheck(j,start,hours,ids){
+  if(!crewPlanning()||!start||!ids.length)return true;
+  const busy=installBusy(start,hours,j.id);
+  const names=ids.filter(id=>busy.has(id)).map(id=>tech(id)?.name||'Team member');
+  return !names.length||window.confirm('Scheduling conflict for '+names.join(', ')+'. Another job or calendar event overlaps. Schedule anyway?');
+}
+function installPicker(bg,j){
+  const panel=$('#installCrew',bg);
+  if(!panel)return ()=>{};
+  const field=k=>$('[name='+k+']',bg);
+  const redraw=()=>{
+    const day=field('date').value,h=num(field('duration').value);
+    if(!day||h<=0){panel.textContent='Choose a date and duration to check availability.';return;}
+    const busy=installBusy(iso(parseLocal(day,field('time').value||'08:00')),h,j.id);
+    const ids=['tech1','tech2'].map(k=>field(k).value);
+    const people=db.techs.filter(t=>t.active!==false||ids.includes(t.id)).sort((a,b)=>Number(busy.has(a.id))-Number(busy.has(b.id)));
+    panel.innerHTML=`<b>${people.filter(t=>!busy.has(t.id)).length} free in Tasquill</b> · Jobs and appointments only. Check external calendars separately.
+      <div>${people.map(t=>`<button type="button" class="btn sm" data-person="${esc(t.id)}" aria-pressed="${ids.includes(t.id)}">${esc(t.name)} · ${busy.has(t.id)?'Conflict':'Free'}${ids.includes(t.id)?' ✓':''}</button>`).join('')}</div>`;
+  };
+  panel.onclick=e=>{
+    const id=e.target.closest('[data-person]')?.dataset.person;if(!id)return;
+    const slots=['tech1','tech2'].map(field),selected=slots.find(x=>x.value===id);
+    const slot=selected||slots.find(x=>!x.value);
+    if(!slot)return toast('Remove a selected technician first.');
+    slot.value=selected?'':id;redraw();
+  };
+  for(const k of ['date','time','duration','tech1','tech2'])field(k).addEventListener('input',redraw);
+  redraw();return redraw;
+}
 function jobModal(j, preset = {}) {
   const isNew = !j; j = j || {};
   const st = j.start ? new Date(j.start) : null;
   form({
-    title: isNew ? 'New job' : 'Edit job ' + j.number,
+    title: preset.deal ? 'Schedule project' : isNew ? 'New job' : 'Edit job ' + j.number,
     fields: [
       { k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: j.customerId || preset.customerId },
-      { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: j.division || preset.division || (state.div !== 'all' ? state.div : 'hvac') },
+      ...(preset.deal || preset.service || j.projectService ? [{k:'projectService',label:'Project group',type:'select',options:Object.entries(projectServices),value:j.projectService || preset.service}] : []),
+      { k: 'division', label: 'Division', type: 'select', options: [...divOptions(),['electrical','Electrical']], value: j.division || preset.division || (state.div !== 'all' ? state.div : 'hvac') },
       { type: 'html', html: `<div class="f full"><span>Job type <span class="muted small">· select one or more</span></span><div id="jtBox">${jtChips(j.division || preset.division || (state.div !== 'all' ? state.div : 'hvac'), j.jobTypes || preset.jobTypes || [])}</div></div>` },
       { k: 'title', label: 'Job description', full: true, required: true, value: j.title || preset.title, ph: 'Pick job types above or type a description' },
       { k: 'date', label: 'Date', type: 'date', value: st ? ymd(st) : (preset.date || '') }, { k: 'time', label: 'Time', type: 'time', value: st ? hm(st) : '08:00' },
       { k: 'duration', label: 'Duration (hours)', type: 'number', step: '0.5', value: j.duration ?? 2 },
       { k: 'tech1', label: 'Lead technician', type: 'select', options: techOptions(), value: (j.techIds || [])[0] || '' },
       { k: 'tech2', label: 'Additional technician', type: 'select', options: techOptions(), value: (j.techIds || [])[1] || '' },
-      { k: 'notes', label: 'Instructions / notes', type: 'textarea', full: true, value: j.notes },
+      ...(crewPlanning()?[{type:'html',html:'<div class="f full installCrew" id="installCrew"></div>'}]:[]),
+      { k: 'notes', label: 'Private office notes', type: 'textarea', full: true, value: j.notes },
     ],
     mount(bg) {
       const box = $('#jtBox', bg), title = $('[name=title]', bg), dur = $('[name=duration]', bg), div = $('[name=division]', bg);
+      const group=$('[name=projectService]',bg);
+      if(group){
+        const syncGroup=()=>{div.value=group.value==='combined'?'solar':group.value;box.innerHTML=jtChips(div.value);};
+        if(isNew){group.onchange=syncGroup;div.onchange=()=>{group.value=div.value;};}
+        else if(preset.deal){group.disabled=true;div.disabled=true;box.hidden=true;}
+      }
+      const refreshCrew=installPicker(bg,j);
       let autoTitle = !title.value || (j.jobTypes || []).join(' + ') === title.value, autoDur = isNew;
       title.addEventListener('input', () => autoTitle = !title.value); dur.addEventListener('input', () => autoDur = false);
       const sync = () => { const sel = $$('.jt.on', box).map(b => b.dataset.jt); if (autoTitle) title.value = sel.join(' + ');
-        if (autoDur && sel.length) { const h = jobTypesOf(div.value).filter(([n]) => sel.includes(n)).reduce((a, [, x]) => a + (x || 0), 0); dur.value = Math.min(40, h || 2); } };
+        if (autoDur && sel.length) { const h = jobTypesOf(div.value).filter(([n]) => sel.includes(n)).reduce((a, [, x]) => a + (x || 0), 0); dur.value = Math.min(40, h || 2); } refreshCrew(); };
       box.addEventListener('click', e => { const b = e.target.closest('.jt'); if (!b) return; b.classList.toggle('on'); b.textContent = (b.classList.contains('on') ? '✓ ' : '') + b.dataset.jt; sync(); });
       div.addEventListener('change', () => { box.innerHTML = jtChips(div.value); sync(); });
     },
     onSave(v, bg) {
       const techIds = [v.tech1, v.tech2].filter((x, i, a) => x && a.indexOf(x) === i);
-      const start = v.date ? iso(parseLocal(v.date, v.time)) : null;
+      const start = v.date ? iso(parseLocal(v.date, v.time||'08:00')) : null;
+      if(start&&!(v.duration>0)){toast('Enter a positive duration.');return false;}
+      if((start!==j.start||v.duration!==j.duration||techIds.join()!==(j.techIds||[]).join())&&!installCheck(j,start,v.duration,techIds))return false;
       const jobTypes = $$('#jtBox .jt.on', bg).map(b => b.dataset.jt);
       const data = { customerId: v.customerId, division: v.division, title: v.title, jobTypes, duration: v.duration, techIds, start, notes: v.notes };
+      if(v.projectService){
+        data.projectService=v.projectService;
+        if(isNew)data.division=v.projectService==='combined'?'solar':v.projectService;
+      }
+      if(preset.deal){
+        if(!isNew){data.division=j.division;data.jobTypes=j.jobTypes||[];if(j.projectService)data.projectService=j.projectService;}
+        const l=dealOf(preset.deal);
+        if((!isNew&&(!['scheduled','unscheduled'].includes(j.status)||(j.leadId&&j.leadId!==preset.deal)))||!canScheduleDeal()||!l||l.customerId!==v.customerId||!start||!Number.isFinite(Date.parse(start))||leadJob(l)?.id!==j.id){
+          toast('Check the date, linked customer and current project.');return false;
+        }
+        data.leadId=l.id;
+        l.jobId=j.id||uid();
+        if(isNew) data.id=l.jobId;
+        (l.history||=[]).unshift({ts:iso(new Date()),by:me(),text:(isNew?"Project scheduled · ":"Project rescheduled · ")+v.date+' '+v.time});
+      }
       if (isNew) {
-        const nj = { id: uid(), number: nextNum('job'), ...data, status: start ? 'scheduled' : 'unscheduled', items: preset.items || [], checklist: CHECKLISTS[v.division].map(t => ({ id: uid(), t, done: false })), photos: [], estimateId: preset.estimateId || null, createdAt: iso(new Date()) };
-        db.jobs.unshift(nj); log(`Job ${nj.number} created: ${nj.title}`); toast('Job created'); emit('job.created', 'job', nj); setTimeout(() => location.hash = '#/job/' + nj.id);
+        const nj = { id: uid(), ...data, status: start ? 'scheduled' : 'unscheduled', items: preset.items || [], checklist: (data.projectService==='combined'?[...new Set([...CHECKLISTS.solar,...CHECKLISTS.roofing])]:CHECKLISTS[data.division]).map(t => ({ id: uid(), t, done: false })), photos: [], estimateId: preset.estimateId || null, createdAt: iso(new Date()) };
+        if (preset.planId && !savePlanVisit(nj, preset)) {
+          toast('Check the date, customer and plan. Reopen the membership if it was updated.');
+          return false;
+        }
+        if(preset.deal){
+          const l=dealOf(preset.deal);
+          nj.salesRep=leadOwnerName(l);
+          const e=db.estimates.find(x=>x.id===l.estimateId&&x.customerId===l.customerId&&x.status==='approved');
+          if(e){nj.items=(e.options?.[e.selected??0]?.items||[]).map(item=>({...item,id:uid()}));e.jobId=nj.id;}
+          else if(num(l.value)>0)nj.items=[{id:uid(),name:v.title,qty:1,price:num(l.value),cost:0}];
+        }
+        nj.number = nextNum('job');
+        setVisitTemplate(nj);
+        db.jobs.unshift(nj); if(preset.deal)schedulePrep(nj); log(`Job ${nj.number} created: ${nj.title}`); toast('Job created'); emit('job.created', 'job', nj); setTimeout(() => location.hash = '#/job/' + nj.id);
       } else { if (j.start && start && j.start !== start) { projInit(j); hist(j, `Rescheduled from ${fDay(j.start)} ${fTime(j.start)} to ${fDay(start)} ${fTime(start)}`); j.reschedules = (j.reschedules || 0) + 1; } Object.assign(j, data); if (!start) j.status = 'unscheduled'; else if (j.status === 'unscheduled') j.status = 'scheduled'; }
+      if(!isNew&&j.leadId)schedulePrep(j);
+      if(preset.deal){
+        const linked=dealOf(preset.deal);
+        const scheduled=preset.stage||(!CLOSED.includes(linked.stage)&&PIPELINES[leadPipe(linked)]?.stages.find(([,name])=>/^(installation|project|job|install) scheduled$/i.test(name.trim()))?.[0]);
+        if(scheduled && !stageNeeds(linked,scheduled).length)moveLeadStage(linked,scheduled);
+      }
     },
   });
 }
+function linkedSale(j){
+  const rows=db.leads.filter(l=>l.customerId===j.customerId&&!l.archived);
+  if(j.leadId)return rows.find(l=>l.id===j.leadId);
+  const links=rows.filter(l=>l.jobId===j.id);
+  if(links.length)return links.length===1?links[0]:null;
+  const matches=j.estimateId?rows.filter(l=>!l.jobId&&l.estimateId===j.estimateId):[];
+  return matches.length===1?matches[0]:null;
+}
+function projectSnapshot(j){
+  projInit(j);
+  const flow=flowOf(j),i=Math.max(0,stageIdx(j)),closed=j.ops.closed||j.status==='completed',active=!closed&&j.status!=='cancelled';
+  const s=stageStatus(j,j.ops.stage),block=active&&blockersOf(j)[0],crew=(j.techIds||[]).map(techName).filter(Boolean);
+  const pct=closed?100:flow.length?Math.round(i/flow.length*100):null;
+  const next=hsPending(j)?j.hsProject.stageLabel:!active?JOB_ST[j.status]?.[0]||'Closed':block?block.reason:!j.start?'Schedule installation':!crew.length?'Assign crew':s.left[0]?.t||'Review stage';
+  return {historical:hsPending(j),noOwner:active&&flow.length>0&&!s.owner,noDeadline:active&&flow.length>0&&!s.due,review:active&&j.crewReview?.state==="sent",j,active,crew,pct,s,next,blocked:!!block,late:s.late,unplanned:active&&!j.start,noCrew:active&&!crew.length,today:active&&j.start&&ymd(new Date(j.start))===ymd(new Date())};
+}
+function projectTile(r){
+  const {j,s,pct,next,crew,active}=r,c=cust(j.customerId),service=serviceBucket(j);
+  const tag=hsPending(j)&&j.hsProject.hold?'<span class="pill warn">On hold</span>':r.review?'<span class="pill warn">Crew review</span>':r.blocked?'<span class="pill bad">Blocked</span>':r.late?'<span class="pill bad">Overdue</span>':pill(JOB_ST,j.status);
+  return `<a class="card projectTile" href="#/job/${esc(j.id)}" data-act="openProjectDesk" data-id="${esc(j.id)}">
+    <div class="pjLine"><span class="pjSvc" data-service="${esc(service)}">${esc(projectServices[service]||service)} · ${esc(j.number)}</span>${tag}</div>
+    <div><h3>${esc(c.name||j.title)}</h3><div class="small muted">${esc([j.title,c.city].filter(Boolean).join(' · '))}</div></div>
+    <div><div class="pjLine small"><b>${esc(hsPending(j)?j.hsProject.stageLabel:j.status==='cancelled'?'Cancelled':pct===100?'Completed':stageLabel(j))}</b>${pct==null?'':`<b>${pct}%</b>`}</div>
+    ${pct==null?'':`<div class="progress mt"><div style="width:${pct}%"></div></div>`}</div>
+    ${active?`<div class="pjNext ${r.late||r.blocked?'pjAlert':''}"><div class="pjLine small"><span>${r.blocked?'Blocked':'Next action'}</span>${s.due?`<b>${r.late?'Overdue · ':''}${esc(shortDay(s.due))}</b>`:''}</div><b>${esc(next)}</b><div class="small">${esc(techName(s.owner)||'No stage owner')} · ${s.done}/${s.total} tasks${r.noDeadline?' · No deadline':''}</div></div>`:''}
+    <div class="pjLine pjFoot small"><div>Installation<b>${j.start?fDay(j.start)+' · '+fTime(j.start):'Unscheduled'}</b></div><div>Crew<b>${esc(crew.join(', ')||'Unassigned')}</b></div></div>
+  </a>`;
+}
 ROUTES.jobs = () => {
   const f = state.filters.job || 'open';
-  const all = db.jobs.filter(divOK);
-  const list = all.filter(j => f === 'all' ? true : f === 'open' ? !['completed', 'cancelled'].includes(j.status) : j.status === f).sort((a, b) => (a.start ? new Date(a.start) : 9e15) - (b.start ? new Date(b.start) : 9e15));
-  return head('Projects', `${all.filter(j => !['completed', 'cancelled'].includes(j.status)).length} open projects`, `<button class="btn" data-act="exportCsv" data-what="jobs">⇩ CSV</button><button class="btn primary" data-act="newJob">＋ Job</button>`) + `
-  <div class="card"><div class="toolbar">${[['open', 'Open'], ['all', 'All'], ...Object.entries(JOB_ST).map(([k, v]) => [k, v[0]])].map(([k, v]) => `<button class="btn sm ${f === k ? 'primary' : ''}" data-act="filt" data-f="job" data-v="${k}">${v} <span class="muted">${k === 'all' ? all.length : k === 'open' ? all.filter(j => !['completed', 'cancelled'].includes(j.status)).length : all.filter(j => j.status === k).length}</span></button>`).join('')}</div>
-  <div class="table-wrap"><table class="jb-table"><thead><tr><th>#</th><th>Job</th><th>Customer</th><th>Scheduled</th><th>Crew</th><th>Progress</th><th class="right">Amount</th><th>Status</th></tr></thead><tbody>
-  ${list.map(j => { const done = j.checklist.filter(c => c.done).length; return `<tr class="click" data-go="#/job/${j.id}"><td class="b">${j.number}</td><td><div class="b">${esc(j.title)}</div>${divPill(j.division)}</td><td>${custLink(j.customerId)}<div class="small muted">${esc(cust(j.customerId).city || '')}</div></td><td>${j.start ? fDay(j.start) + '<div class="small muted">' + fTime(j.start) + ' · ' + j.duration + 'h</div>' : '<span class="muted">—</span>'}</td><td><div class="row">${j.techIds.map(t => avatar(tech(t))).join('') || '<span class="muted small">Unassigned</span>'}</div></td><td style="min-width:110px"><div class="progress"><div style="width:${j.checklist.length ? done / j.checklist.length * 100 : 0}%"></div></div><div class="small muted">${done}/${j.checklist.length}</div></td><td class="right">${money(totalOf(j.items))}</td><td>${pill(JOB_ST, j.status)}</td></tr>`; }).join('') || '<tr><td colspan="8" class="empty">No jobs</td></tr>'}
-  </tbody></table></div></div>`;
+  const available = db.jobs.filter(j=>state.div==='all'||serviceBucket(j)===state.div||serviceBucket(j)==='combined'&&['solar','roofing'].includes(state.div));
+  if(state.div!=='all' && !available.some(j=>serviceBucket(j)===state.filters.projectService))state.filters.projectService='all';
+  const all = available.filter(j=>!state.filters.projectService || state.filters.projectService==='all'||serviceBucket(j)===state.filters.projectService);
+  const matching = all.filter(j => f === 'all' ? true : f === 'open' ? !['completed', 'cancelled'].includes(j.status) : j.status === f).sort((a, b) => (a.start ? new Date(a.start) : 9e15) - (b.start ? new Date(b.start) : 9e15));
+  const rows=matching.map(projectSnapshot),key=state.filters.pjFocus||'',table=state.filters.projectMode==='list';
+  const visible=rows.filter(r=>!key||r[key]),list=visible.map(r=>r.j);
+  const focus=(k,label)=>`<button class="pipeStat ${['blocked','late'].includes(k)?'risk':''}" data-act="pjFocus" data-k="${k}" aria-pressed="${key===k}"><span>${label}</span><b>${k?rows.filter(r=>r[k]).length:rows.length}</b></button>`;
+  const controls=`<section class="projectDesk">${bulkBtn('jobs',list)}${serviceTabs(db.jobs)}
+    <div class="pjLine mb"><select class="inp sm" aria-label="Project status" data-act-input="pjStatus">${[['open','Open'],['all','All statuses'],...Object.entries(JOB_ST).map(([k,v])=>[k,v[0]])].map(([k,v])=>`<option value="${k}" ${f===k?'selected':''}>${v} (${all.filter(j=>k==='all'||(k==='open'?!['completed','cancelled'].includes(j.status):j.status===k)).length})</option>`).join('')}</select>
+    <div class="row" style="flex-wrap:wrap"><button class="btn sm ${key==='review'?'primary':''}" data-act="pjFocus" data-k="review">Crew review · ${rows.filter(r=>r.review).length}</button>${[['noOwner','No stage owner'],['noDeadline','No deadline']].map(([k,label])=>`<button class="btn sm ${key===k?'primary':''}" aria-pressed="${key===k}" data-act="pjFocus" data-k="${k}">${label} · ${rows.filter(r=>r[k]).length}</button>`).join('')}${['cards','list'].map(k=>`<button class="btn sm ${(table?'list':'cards')===k?'primary':''}" data-act="pjMode" data-k="${k}">${k==='cards'?'Cards':'Table'}</button>`).join('')}</div></div>
+    <div class="pipeStats">${focus('','Projects')}${rows.some(r=>r.historical)?focus('historical','HubSpot imports'):''}${focus('blocked','Blocked')}${focus('late','Overdue stage')}${focus('today','Scheduled today')}${focus('unplanned','Unscheduled')}${focus('noCrew','No crew')}</div>
+    <div class="pjLine small muted mb"><span aria-live="polite">${visible.length} of ${rows.length} projects · ${table?'Checklist':'Stage'} progress</span><button class="btn sm ghost" data-act="pjReset">Reset filters</button></div>`;
+  return head('Projects', `${all.filter(j => !['completed', 'cancelled'].includes(j.status)).length} open projects`, `${hsReviewAllowed()&&hsDeals().length?'<button class="btn" data-act="hsReview">HubSpot review</button>':""}<button class="btn" data-act="exportCsv" data-what="jobs">⇩ CSV</button><button class="btn primary" data-act="newJob">＋ Project</button>`) +controls+(!list.length?'<div class="card empty">No projects match these filters.</div>':!table?'<div class="pjCards">'+visible.map(projectTile).join('')+'</div>':`<div class="card">
+
+
+  <div class="table-wrap"><table class="jb-table"><thead><tr><th>#</th><th>Job</th><th>Customer</th><th>Scheduled</th><th>Crew</th><th>Progress</th>${canMoney()?'<th class="right">Amount</th>':''}<th>Status</th></tr></thead><tbody>
+  ${list.map(j => { const done = j.checklist.filter(c => c.done).length; return `<tr class="click" data-go="#/job/${j.id}"><td class="b">${j.number}</td><td><div class="b">${esc(j.title)}</div><span class="pill">${esc(projectServices[serviceBucket(j)]||j.division)}</span></td><td>${custLink(j.customerId)}<div class="small muted">${esc(cust(j.customerId).city || '')}</div></td><td>${j.start ? fDay(j.start) + '<div class="small muted">' + fTime(j.start) + ' · ' + j.duration + 'h</div>' : '<span class="muted">—</span>'}</td><td><div class="row">${j.techIds.map(t => avatar(tech(t))).join('') || '<span class="muted small">Unassigned</span>'}</div></td><td style="min-width:110px"><div class="progress"><div style="width:${j.checklist.length ? done / j.checklist.length * 100 : 0}%"></div></div><div class="small muted">${done}/${j.checklist.length}</div></td>${canMoney()?`<td class="right">${money(totalOf(j.items))}</td>`:""}<td>${pill(JOB_ST, j.status)}</td></tr>`; }).join('') || '<tr><td colspan="8" class="empty">No jobs</td></tr>'}
+  </tbody></table></div></div>`)+"</section>";
 };
 function jobOverview(id) {
   const j = db.jobs.find(x => x.id === id); if (!j) return '<div class="empty">Project not found</div>';
@@ -1609,7 +2387,7 @@ ROUTES.invoices = () => {
   const f = state.filters.inv || 'all';
   const all = db.invoices.filter(divOK);
   const list = all.filter(i => f === 'all' || invStatus(i) === f).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-  const open = all.filter(i => ['sent', 'partial', 'overdue'].includes(invStatus(i)));
+  const open = openInvoices(all);
   const aging = [0, 0, 0, 0]; open.forEach(i => { const d = (Date.now() - parseLocal(i.due, '00:00')) / DAY; aging[d <= 30 ? 0 : d <= 60 ? 1 : d <= 90 ? 2 : 3] += invBal(i); });
   const m30 = allPayments().filter(divOK).filter(p => (Date.now() - new Date(p.date)) / DAY <= 30).reduce((s, p) => s + num(p.amount), 0);
   return head('Invoices & Payments', 'Invoice, collect and track your receivables', `<button class="btn" data-act="exportCsv" data-what="invoices">⇩ CSV</button><button class="btn primary" data-act="newInvoice">＋ Invoice</button>`) + `
@@ -1670,6 +2448,7 @@ function permitModal(p, jobId) {
     { k: 'jobId', label: 'Job', type: 'select', options: db.jobs.map(j => [j.id, `${j.number} · ${j.title} (${cust(j.customerId).name})`]), value: p.jobId, full: true },
     { k: 'type', label: 'Type', type: 'select', options: PERMIT_TYPES, value: p.type }, { k: 'jurisdiction', label: 'Jurisdiction / utility', value: p.jurisdiction, required: true },
     { k: 'number', label: 'Permit #', value: p.number }, { k: 'status', label: 'Status', type: 'select', options: Object.entries(PERMIT_ST).map(([k, v]) => [k, v[0]]), value: p.status },
+    { k:'inspectionDate', label:'Scheduled inspection date', type:'date', value:p.inspectionDate },
     { k: 'submitted', label: 'Submitted on', type: 'date', value: p.submitted }, { k: 'notes', label: 'Notes', type: 'textarea', full: true, value: p.notes },
   ], extraFoot: isNew ? '' : '<button class="btn danger" id="pmDel" style="margin-right:auto">Delete</button>',
   onSave(v) { v.updated = ymd(new Date()); if (['approved', 'passed'].includes(v.status) && !(p && p.approvedAt)) v.approvedAt = ymd(new Date()); if (isNew) { db.permits.unshift({ id: uid(), ...v }); log(`${v.type} permit added`); } else Object.assign(p, v); } });
@@ -1744,9 +2523,12 @@ ROUTES.pricebook = () => {
 };
 
 /* ───────────── EQUIPO ───────────── */
-ROUTES.team = () => {
+ROUTES.team = group => {
+  const filterGroup=Object.hasOwn(teamGroups,group);
+  const people=db.techs.filter(t => filterGroup?teamGroup(t)===group:state.div === 'all' || t.division === state.div);
+  const others=canAdmin()?(cloud.members||[]).filter(m=>m.role!=='customer'&&m.email&&(!filterGroup||teamGroup(m)===group)&&!db.techs.some(t=>t.email?.toLowerCase()===m.email.toLowerCase())):[];
   const ws = weekStart(new Date());
-  return head('Team', 'People, app access and this week’s workload', `${canAdmin() && cloud.on ? '<button class="btn" data-act="inviteUser">✉ Invite user</button>' : ''}<button class="btn primary" data-act="newTech">＋ Team member</button>`) + `<div class="grid g3">${db.techs.filter(t => state.div === 'all' || t.division === state.div).map(t => {
+  return head(filterGroup?teamGroups[group]:'Users', 'People, app access and this week’s workload', `${canAdmin() && cloud.on ? '<button class="btn" data-act="inviteUser">✉ Invite user</button>' : ''}<button class="btn primary" data-act="newTech">＋ Team member</button>`) + userGroups() + `<div class="grid g3">${others.map(m=>`<div class="card"><div class="card-b"><b>${esc(m.name||m.email)}</b><p>${esc(ROLE_LABEL[m.role]||m.role)}</p>${esc(m.email)}</div></div>`).join('')+(people.length||others.length?'':'<div class="empty">No members in this group yet.</div>')+people.map(t => {
     const wk = db.jobs.filter(j => j.techIds.includes(t.id) && j.start && new Date(j.start) >= ws && new Date(j.start) < addDays(ws, 7)), hrs = wk.reduce((s, j) => s + num(j.duration), 0);
     const today = db.jobs.filter(j => j.techIds.includes(t.id) && j.start && sameDay(j.start, new Date()));
     const cur = today.find(j => ['enroute', 'inprogress'].includes(j.status));
@@ -1788,11 +2570,14 @@ ROUTES['settings:after'] = async () => {
   hubspotStatus(); gcalStatus(); keysLoad(); planReturn();
   gcalReturn();
   if (!canEditSettings()) { $$('#view [data-act-input]').forEach(el => { if (el.dataset.actInput !== 'memberRole') el.disabled = true; }); const h = $('#view .page-head'); if (h && !$('#roNote')) h.insertAdjacentHTML('afterend', `<div class="auth-msg mb" id="roNote">Settings are read-only for your role (${esc(ROLE_LABEL[cloud.role] || cloud.role)}). Owner, admin and finance can change them.</div>`); }
+  return loadCompanyAccess();
+};
+async function loadCompanyAccess(){
   const box = $('#acl'); if (!box) return;
   if (cloud.aclAt && Date.now() - cloud.aclAt < 15000 && cloud.aclHtml && !cloud.aclForce) { box.innerHTML = cloud.aclHtml; const f0 = $('#inviteForm'); if (f0) f0.onsubmit = async ev => { ev.preventDefault(); await inviteLinkModal(f0.email.value.trim().toLowerCase(), f0.role.value, f0.name.value.trim()); }; return; }
   cloud.aclForce = false; cloud.aclAt = Date.now();
   const [{ data: mem, error: e1 }, inv] = await Promise.all([cloud.sb.from('opsboss_members').select('*').order('created_at'), canAdmin() ? cloud.sb.from('opsboss_invites').select('*').order('created_at') : Promise.resolve({ data: [] })]);
-  if (!$('#acl')) return;
+  if ($('#acl') !== box) return;
   if (e1) { cloud.aclAt = 0; box.innerHTML = `<div class="auth-msg bad">${esc(e1.message)}</div>`; return; }
   const roles = Object.entries(ROLE_LABEL).filter(([k]) => k !== 'owner' || cloud.role === 'owner');
   box.innerHTML = `${mem.map(m => `<div class="list-item"><span class="avatar" style="background:#6366f1">${initials(m.name || m.email)}</span><div style="flex:1;min-width:0"><div class="b">${esc(m.name || '')}</div><div class="small muted">${esc(m.email)}</div></div>${canAdmin() && m.user_id !== cloud.user.id && (m.role !== 'owner' || cloud.role === 'owner') ? `<select class="inp" style="width:auto;padding:5px 8px" data-act-input="memberRole" data-id="${m.user_id}">${roles.map(([k, v]) => `<option value="${k}" ${m.role === k ? 'selected' : ''}>${v}</option>`).join('')}</select><button class="btn ghost sm danger" data-act="removeMember" data-id="${m.user_id}" title="Remove access">✕</button>` : `<span class="pill">${ROLE_LABEL[m.role]}</span>`}</div>`).join('')}
@@ -1806,7 +2591,7 @@ ROUTES['settings:after'] = async () => {
 ROUTES.settings = () => {
   const s = db.settings;
   const f = (k, l, type = 'text', step) => `<label class="f">${l}<input class="inp" type="${type}" ${step ? `step="${step}"` : ''} data-act-input="setting" data-k="${k}" value="${esc(s[k])}"></label>`;
-  return head('Settings', 'Company info, tax, financing and backups') + `
+  return head('Settings', 'Company info, tax, financing and backups',navOK('integrations')?'<a class="btn primary" href="#/integrations">'+ico('plug')+' Integrations</a>':'') + `<div class="row mb">${appInstall()}${canAdmin()?'<a class="btn" href="#/photoSetup">Required photos</a><a class="btn" href="#/coverage">Warranty packages</a>':''}</div>
   <div class="grid g2">
     <div class="card"><div class="card-h"><h3>Company</h3>${cloud.on && cloud.company && !cloud.company.home ? '<span class="pill brand">Your Tasquill workspace</span>' : ''}</div><div class="card-b form">
       <div class="qb-ph full"><div class="th">${/^https:\/\//.test(s.logo || '') ? `<img src="${esc(s.logo)}" alt="">` : '<span>No logo</span>'}</div><div class="bd"><b>Logo</b><span class="small muted">Shown in the customer portal, proposals and emails. PNG with a transparent background works best.</span><div class="row">${canAdmin() || !cloud.on ? upBtn('company.logo') : ''}${s.logo && canAdmin() ? '<button class="btn sm ghost" data-act="coLogoDel">Remove</button>' : ''}</div></div></div>
@@ -1817,9 +2602,6 @@ ROUTES.settings = () => {
         <label class="check"><input type="checkbox" data-act-input="settingBool" data-k="paymentsEnabled" ${s.paymentsEnabled ? 'checked' : ''}><span><b>Accept card / ACH payments (Stripe)</b> in the portal</span></label>
         <p class="small muted">Needs your Stripe keys (below, in <b>Integration keys</b>). When off, customers can still view, sign and approve; they just won’t see the Pay button.</p>
         <label class="f">Other payment methods (shown in the portal)<textarea class="inp" data-act-input="setting" data-k="payInstructions" placeholder="e.g. Zelle: payments@yourcompany.com · Checks payable to ${esc(s.company || 'your company')}">${esc(s.payInstructions || '')}</textarea></label>
-      </div></div>
-      <div class="card mb"><div class="card-h"><h3>📷 Required photos</h3></div><div class="card-b"><p class="small muted">One photo per line. Start a line with <code>?</code> to make it optional. Jobs can’t be completed until every required photo is taken. Adjust to your financier’s checklist (PPA / lease / loan).</p>
-        ${['survey', 'solar', 'hvac', 'roofing'].map(k => `<label class="f mt">${PHOTO_PACKS[k]}<textarea class="inp" style="min-height:${k === 'roofing' ? 70 : 150}px;font-size:12.5px" data-act-input="photoReqs" data-k="${k}" ${canAdmin() ? '' : 'disabled'} placeholder="${k === 'roofing' ? 'No checklist yet — add lines to enable one' : ''}">${esc(((db.settings.photoReqs && db.settings.photoReqs[k]) || PHOTO_DEFAULTS[k] || []).join('\n'))}</textarea></label>`).join('')}
       </div></div>
       <div class="card"><div class="card-h"><h3>Tax & financing</h3></div><div class="card-b form">${f('taxRate', 'Sales tax (%)', 'number', '0.01')}${f('apr', 'Financing APR (%)', 'number', '0.01')}${f('term', 'Term (months)', 'number')}</div></div>
       ${cloud.on ? `<div class="card mt"><div class="card-h"><h3>HighLevel (SMS, email & calls)</h3><span class="pill ${ghlOn() ? 'ok' : ''}">${ghlOn() ? 'Connected' : 'Not connected'}</span></div><div class="card-b">
@@ -1901,9 +2683,9 @@ function wfMatches(wf, kind, rec, extra) {
 let wfDepth = 0;
 // Ejecuta una acción de workflow sobre un registro (la usa el motor de inscripciones).
 function wfAction(a, wf, kind, rec) {
-  const now = new Date(), c = wfInfo(kind, rec).c, link = { kind, id: rec.id };
+  if(kind==='lead'&&nxMarketing(rec)&&['task','message'].includes(a.type))return;const now = new Date(), c = wfInfo(kind, rec).c, link = { kind, id: rec.id };
   {
-    if (a.type === 'task' && !(db.settings.noMarketingTasks && kind === 'lead' && leadPipe(rec) === 'marketing')) db.tasks.unshift({ id: uid(), title: wfFill(a.title, kind, rec), due: ymd(addDays(now, num(a.days))), assignee: a.tech || (kind === 'job' ? rec.techIds[0] || '' : ''), done: false, customerId: c.id, link, wf: wf.name, createdAt: iso(now) });
+    if (a.type === 'task') db.tasks.unshift({ id: uid(), title: wfFill(a.title, kind, rec), due: ymd(addDays(now, num(a.days))), assignee: a.tech || (kind === 'job' ? rec.techIds[0] || '' : ''), done: false, customerId: c.id, link, wf: wf.name, createdAt: iso(now) });
     if (a.type === 'message') {
       const t = { id: uid(), type: 'message', channel: a.channel || 'sms', body: wfFill(a.body, kind, rec), title: `${a.channel === 'email' ? 'Send email' : 'Send SMS'} to ${c.name}`, due: ymd(addDays(now, num(a.days))), assignee: '', done: false, customerId: c.id, link, wf: wf.name, createdAt: iso(now) };
       db.tasks.unshift(t);
@@ -1930,12 +2712,22 @@ function wfAction(a, wf, kind, rec) {
 function emit(event, kind, rec, extra = {}) {
   if (!db.workflows || wfDepth > 3) return 0;
   let n = 0; wfDepth++;
-  try { for (const wf of db.workflows) if (wf.active && wf.trigger.type === event && wfMatches(wf, kind, rec, extra) && wfFiltersOk(wf, kind, rec)) { const key = `wf:${wf.id}:${event}:${rec.id}:${extra.to || ''}`; if (recentRun(key)) continue; if (wfEnroll(wf, kind, rec, key)) n++; } } catch (e) { console.error('workflow', e); }
+  try { for (const wf of db.workflows) if (wf.active && wf.trigger.type === event && wfMatches(wf, kind, rec, extra) && wfFiltersOk(wf, kind, rec)) { const key = `wf:${wf.id}:${event}:${rec.id}:${extra.appointmentId || extra.to || ''}`; if (recentRun(key)) continue; if (wfEnroll(wf, kind, rec, key)) n++; } } catch (e) { console.error('workflow', e); }
   finally { wfDepth--; }
   if (n && wfDepth === 0) { save(); toast(`⚡ ${n} workflow${n > 1 ? 's' : ''} started`); }
   return n;
 }
 // Disparadores por tiempo: se revisan al abrir la app y cada 5 minutos.
+function localEstimateTimers(days) {
+  const today=ymd(new Date()), result=[];
+  const latest=new Map(db.customers.map(c=>[c.id,Date.parse(c.lastWorkflowReplyAt)||0]));
+  for (const e of db.estimates) {
+    if (e.status!=='sent' || e.archived || e.pendingEmail || !latest.has(e.customerId) || (e.validUntil && String(e.validUntil).slice(0,10)<today)) continue;
+    const sent=Math.max(Date.parse(e.sentAt)||0,...(e.emails||[]).map(m=>Date.parse(m.at)||0));
+    if (sent && latest.get(e.customerId)<sent) result.push([e,sent+days,'x']);
+  }
+  return result;
+}
 function wfTimers() {
   if (!db || !db.workflows) return;
   const now = Date.now(); let n = 0;
@@ -1943,7 +2735,11 @@ function wfTimers() {
     const T = WF_TRIGGERS[wf.trigger.type]; if (!wf.active || !T || !T.timer || T.criteria) continue;
     const days = num(wf.trigger.days) * DAY, since = new Date(wf.activatedAt || wf.createdAt).getTime() - DAY;
     let cands = [];
-    if (wf.trigger.type === 'time.estimate_no_reply') cands = db.estimates.filter(e => e.status === 'sent').map(e => [e, new Date(e.sentAt || e.createdAt).getTime() + days, 'x']);
+    if (wf.trigger.type === 'time.estimate_no_reply') {
+      // Only the server can check the cloud webhook queue before enrolling.
+      if (cloud.on) continue;
+      cands=localEstimateTimers(days);
+    }
     if (wf.trigger.type === 'time.lead_stale') cands = db.leads.filter(l => !CLOSED.includes(l.stage)).map(l => [l, new Date(l.stageAt || l.createdAt).getTime() + days, l.stage]);
     if (wf.trigger.type === 'time.invoice_overdue') cands = db.invoices.filter(i => invStatus(i) === 'overdue' && !i.disputed).map(i => [i, parseLocal(i.due).getTime() + days, i.due]);
     if (wf.trigger.type === 'time.job_completed_ago') cands = db.jobs.filter(j => j.status === 'completed').map(j => [j, new Date(j.completedAt || j.start || j.createdAt).getTime() + days, 'x']);
@@ -2058,34 +2854,26 @@ ROUTES.tasks = () => {
   const who = state.filters.taskWho || 'all', today = ymd(new Date()), view = state.filters.taskView === 'archived' ? 'archived' : 'active';
   const base = (db.tasks || []).filter(t => who === 'all' || t.assignee === who || (who === 'none' && !t.assignee));
   const all = base.filter(t => !t.archived), arch = base.filter(t => t.archived).sort((a, b) => String(b.archivedAt).localeCompare(String(a.archivedAt)));
-  const open = all.filter(t => !t.done).sort((a, b) => a.due.localeCompare(b.due));
-  const groups = view === 'archived' ? [['Archived', arch, 'muted']] : [['Overdue', open.filter(t => t.due < today), 'bad'], ['Today', open.filter(t => t.due === today), 'warn'], ['Upcoming', open.filter(t => t.due > today), 'info'], ['Completed', all.filter(t => t.done).sort((a, b) => String(b.doneAt).localeCompare(String(a.doneAt))).slice(0, 25), 'ok']];
+  const open = all.filter(t => !t.done).sort((a, b) => String(a.due||'z').localeCompare(String(b.due||'z')));
+  const groups = view === 'archived' ? [['Archived', arch, 'muted']] : [['Overdue', open.filter(t => t.due && t.due < today), 'bad'], ['Today', open.filter(t => t.due === today), 'warn'], ['Upcoming', open.filter(t => t.due > today), 'info'], ['No due date',open.filter(t=>!t.due),'muted'], ['Completed', all.filter(t => t.done).sort((a, b) => String(b.doneAt).localeCompare(String(a.doneAt))), 'ok']];
   taskGroups = {}; groups.forEach(([label, list]) => { taskGroups[label] = list.map(t => t.id); });
   const vis = new Set(Object.values(taskGroups).flat()); [...taskSel].forEach(id => { if (!vis.has(id)) taskSel.delete(id); });
   const n = taskSel.size, allOn = vis.size > 0 && n === vis.size;
-  const row = t => { const c = cust(t.customerId), tk = tech(t.assignee), on = taskSel.has(t.id), late = !t.done && t.due < today, lk = taskLink(t);
-    const send = !t.archived && t.type === 'message' && !t.done ? (ghlOn() && c.id ? `<button class="btn sm primary" data-act="taskGhl" data-id="${t.id}">⚡ Send</button>` : t.channel === 'email' ? `<a class="btn sm primary" data-act="taskSend" data-id="${t.id}" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(db.settings.company)}&body=${encodeURIComponent(t.body)}">@ Send</a>` : `<a class="btn sm primary" data-act="taskSend" data-id="${t.id}" href="sms:${esc(c.phone)}?body=${encodeURIComponent(t.body)}">✉ Send</a>`) : '';
-    return `<div class="tk-row2${on ? ' tk-on' : ''}${t.done ? ' is-done' : ''}">
-      <input type="checkbox" class="tk-sel" title="Select" aria-label="Select task" data-act-input="taskSel" data-id="${t.id}" ${on ? 'checked' : ''}>
-      <button class="tk-check${t.done ? ' on' : ''}" data-act="taskToggle" data-id="${t.id}" title="${t.done ? 'Mark as not done' : 'Mark complete'}" aria-label="${t.done ? 'Mark as not done' : 'Mark complete'}">${t.done ? ico('check') : ''}</button>
-      <div class="tk-main"><button class="tk-title" data-act="taskEdit" data-id="${t.id}">${t.type === 'message' ? (t.channel === 'email' ? '@ ' : '✉ ') : ''}${esc(t.title)}</button>
-        ${t.type === 'message' ? `<div class="tk-msg">${esc(t.body)}</div>` : t.notes ? `<div class="tk-notes">${esc(t.notes)}</div>` : ''}
-        <div class="tk-meta"><span class="tk-chip${late ? ' late' : t.due === today ? ' today' : ''}">${ico('calendar')}${t.due === today ? 'Today' : fDate(parseLocal(t.due))}</span>${lk ? `<span class="tk-chip">${lk}</span>` : ''}${t.wf ? `<span class="tk-chip auto" title="Created by an automation">⚡ ${esc(t.wf)}</span>` : ''}${t.archived && t.archivedAt ? `<span class="tk-chip">Archived ${fDate(new Date(t.archivedAt))}</span>` : ''}</div></div>
-      <div class="tk-side">${tk ? `<span class="tk-who" title="${esc(tk.name)}">${avatar(tk)}<span>${esc(tk.name.split(' ')[0])}</span></span>` : '<span class="tk-who muted small">Unassigned</span>'}${send}${t.archived ? `<button class="btn sm" data-act="taskRestore" data-id="${t.id}">Restore</button>` : ''}<button class="btn ghost sm tk-del" data-act="taskDel" data-id="${t.id}" title="Delete" aria-label="Delete task">${ico('trash')}</button></div></div>`; };
+  const row = t => { const c = cust(t.customerId); const tk = tech(t.assignee); const on = taskSel.has(t.id); return `<div class="list-item tk-row${on ? ' tk-on' : ''}" style="align-items:flex-start"><input type="checkbox" class="tk-sel" title="Select" data-act-input="taskSel" data-id="${t.id}" ${on ? 'checked' : ''}><input type="checkbox" class="tk-done" title="${t.done ? 'Mark as not done' : 'Mark complete'}" data-act-input="taskDone" data-id="${t.id}" ${t.done ? 'checked' : ''}><div style="flex:1;min-width:0"><div class="b" style="${t.done ? 'text-decoration:line-through;color:var(--muted)' : ''}">${t.type === 'message' ? (t.channel === 'email' ? '@ ' : '✉ ') : ''}${esc(t.title)}</div>${t.notes||t.type==='message'?'<details class="tkMore"><summary>Details</summary>':''}${t.type === 'message' ? `<div class="small" style="white-space:pre-wrap;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin:6px 0">${esc(t.body)}</div>` : ''}${t.notes ? `<div class="small muted">${esc(t.notes)}</div>` : ''}${t.notes||t.type==='message'?'</details>':''}<div class="small muted">${taskLink(t)} · ${!t.due?'No due date':t.due === today ? 'Today' : fDate(parseLocal(t.due))}${t.wf ? ` · <span class="pill brand" style="font-size:11px">⚡ ${esc(t.wf)}</span>` : ''}${t.archived && t.archivedAt ? ` · Archived ${fDate(new Date(t.archivedAt))}` : ''}</div></div>${tk ? avatar(tk) : ''}${t.archived ? `<button class="btn sm" data-act="taskRestore" data-id="${t.id}">Restore</button>` : ''}${!t.archived && t.type === 'message' && !t.done && ghlOn() && c.id ? `<button class="btn sm primary" data-act="taskGhl" data-id="${t.id}">⚡ Send via HighLevel</button>` : ''}${!t.archived && t.type === 'message' && !t.done && !ghlOn() ? (t.channel === 'email' ? `<a class="btn sm primary" data-act="taskSend" data-id="${t.id}" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(db.settings.company)}&body=${encodeURIComponent(t.body)}">@ Send</a>` : `<a class="btn sm primary" data-act="taskSend" data-id="${t.id}" href="sms:${esc(c.phone)}?body=${encodeURIComponent(t.body)}">✉ Send</a>`) : ''}<button class="btn ghost sm danger" data-act="taskDel" data-id="${t.id}" title="Delete">✕</button></div>`; };
   const tabs = `<div class="tk-tabs"><button class="tk-tab${view === 'active' ? ' on' : ''}" data-act="filt" data-f="taskView" data-v="active">Active <span class="muted">${all.length}</span></button><button class="tk-tab${view === 'archived' ? ' on' : ''}" data-act="filt" data-f="taskView" data-v="archived">Archived <span class="muted">${arch.length}</span></button></div>`;
   const acts = view === 'archived'
     ? `<button class="btn sm" data-act="taskBulk" data-op="restore">Restore</button><button class="btn sm" data-act="taskBulk" data-op="assign">${ico('userPlus')} Assign</button><button class="btn sm danger" data-act="taskBulk" data-op="delete">${ico('trash')} Delete</button>`
     : `<button class="btn sm primary" data-act="taskBulk" data-op="done">${ico('check')} Mark complete</button><button class="btn sm" data-act="taskBulk" data-op="assign">${ico('userPlus')} Assign</button><button class="btn sm" data-act="taskBulk" data-op="archive">${ico('download')} Archive</button><button class="btn sm danger" data-act="taskBulk" data-op="delete">${ico('trash')} Delete</button>`;
   const bar = `<div class="tk-bulk${n ? ' on' : ''}"><label class="tk-all"><input type="checkbox" class="tk-sel" data-act-input="taskSelAll" ${allOn ? 'checked' : ''} ${vis.size ? '' : 'disabled'}> Select all <span class="muted">(${vis.size})</span></label>${n ? `<b class="tk-count">${n} selected</b><div class="tk-acts">${acts}<button class="btn sm ghost" data-act="taskSelClear">Clear</button></div>` : `<span class="muted small">Select tasks to ${view === 'archived' ? 'restore, assign or delete' : 'complete, assign, archive or delete'} them all at once.</span>`}</div>`;
-  return head('Tasks', `${open.length} open · ${open.filter(t => t.due < today).length} overdue`, `<select class="inp" style="width:auto" data-act-input="taskWho"><option value="all">Whole team</option><option value="none" ${who === 'none' ? 'selected' : ''}>Unassigned</option>${db.techs.map(t => `<option value="${t.id}" ${who === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><a class="btn" href="#/workflows">⚡ Workflows</a><button class="btn primary" data-act="taskNew">＋ Task</button>`) + tabs + bar +
-    groups.map(([label, list, cls]) => { const showAll = state.filters['taskAll' + label], shown = showAll ? list : list.slice(0, 100), gOn = list.length > 0 && list.every(t => taskSel.has(t.id)); return list.length || (label !== 'Completed' && label !== 'Archived') ? `<div class="card mb"><div class="card-h"><h3>${list.length ? `<input type="checkbox" class="tk-sel" title="Select all ${label.toLowerCase()}" data-act-input="taskSelGroup" data-g="${label}" ${gOn ? 'checked' : ''}> ` : ''}<span class="pill ${cls}">${label}</span> <span class="muted small">${list.length}</span></h3></div><div class="card-b" style="padding-top:4px;padding-bottom:4px">${shown.map(row).join('') || '<div class="muted small" style="padding:10px 0">Nothing here.</div>'}${shown.length < list.length ? `<div style="padding:10px 0"><button class="btn sm" data-act="filt" data-f="taskAll${label}" data-v="1">Show all ${list.length}</button></div>` : ''}</div></div>` : ''; }).join('') +
+  return head('Tasks', `${open.length} open · ${open.filter(t => t.due && t.due < today).length} overdue`, `<select class="inp" style="width:auto" data-act-input="taskWho"><option value="all">Whole team</option><option value="none" ${who === 'none' ? 'selected' : ''}>Unassigned</option>${db.techs.map(t => `<option value="${t.id}" ${who === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><a class="btn" href="#/workflows">⚡ Workflows</a><button class="btn primary" data-act="taskNew">＋ Task</button>`) + tabs + (view==='active'?opsStageQueue(who):'') + bar +
+    groups.map(([label, list, cls]) => { const showAll = state.filters['taskAll' + label], shown = showAll ? list : list.slice(0, 100), gOn = list.length > 0 && list.every(t => taskSel.has(t.id)); return list.length ? `<div class="card mb"><div class="card-h"><h3>${list.length ? `<input type="checkbox" class="tk-sel" title="Select all ${label.toLowerCase()}" data-act-input="taskSelGroup" data-g="${label}" ${gOn ? 'checked' : ''}> ` : ''}<span class="pill ${cls}">${label}</span> <span class="muted small">${list.length}</span></h3></div><div class="card-b" style="padding-top:4px;padding-bottom:4px">${shown.map(row).join('') || '<div class="muted small" style="padding:10px 0">Nothing here.</div>'}${shown.length < list.length ? `<div style="padding:10px 0"><button class="btn sm" data-act="filt" data-f="taskAll${label}" data-v="1">Show all ${list.length}</button></div>` : ''}</div></div>` : ''; }).join('') +
     (view === 'archived' && !arch.length ? '<div class="card"><div class="card-b muted">No archived tasks. Archived tasks are hidden from Home, alerts and reminders, and you can restore them any time.</div></div>' : '');
 };
 
 /* ───────────── Búsqueda / paleta de comandos ───────────── */
-function openPalette() {
+function openPalette() { if(compactRole())return;
   const pages = NAV.filter(n => n[0] !== 'sec').map(n => ({ label: n[2], type: 'Page', go: '#/' + n[0] }));
-  const actions = [['New deal', 'newLead'], ['New customer', 'newCustomer'], ['New proposal', 'newEstimate'], ['New job', 'newJob'], ['New invoice', 'newInvoice']].map(([label, act]) => ({ label: '＋ ' + label, type: 'Action', act }));
+  const actions = [['Create New Opportunity', 'newLead'], ['New customer', 'newCustomer'], ['New proposal', 'newEstimate'], ['New job', 'newJob'], ['New invoice', 'newInvoice']].map(([label, act]) => ({ label: '＋ ' + label, type: 'Action', act }));
   const records = () => [
     ...db.customers.map(c => ({ label: c.name, sub: `${c.phone} · ${c.address}, ${c.city}`, type: 'Customer', go: '#/customer/' + c.id, hay: [c.name, c.phone, c.email, c.address, c.city, ...(c.equipment || []).map(e => e.serial), ...(c.properties || []).map(p => p.address)].join(' ') })),
     ...db.jobs.map(j => ({ label: `${j.number} · ${j.title}`, sub: cust(j.customerId).name, type: 'Job', go: '#/job/' + j.id })),
@@ -2111,6 +2899,16 @@ function openPalette() {
 /* ───────────── Acciones ───────────── */
 const byId = (arr, id) => db[arr].find(x => x.id === id);
 const ACT = {
+  salesTarget: () => {
+    if (!canAdmin()) return;
+    const key=ymd(new Date()).slice(0,7)+'/'+state.div;
+    form({title:'Approved sales target · '+key, fields:[{k:'amount',label:'Monthly target before tax ($) · 0 clears',type:'number',step:'0.01',required:true,value:db.settings.salesTargets?.[key] || 0}],
+      onSave(v) {
+        if (!canAdmin() || !Number.isFinite(Number(v.amount)) || Number(v.amount)<0) return false;
+        (db.settings.salesTargets ||= {})[key]=Number(v.amount);
+        save();
+      }});
+  },
   wk: el => { const n = +el.dataset.n; state.week = n === 0 ? weekStart(new Date()) : addDays(state.week, n); render(); },
   tab: el => { state.tabs[el.dataset.t] = el.dataset.v; render(); },
   filt: el => { state.filters[el.dataset.f] = el.dataset.v; render(); },
@@ -2118,7 +2916,29 @@ const ACT = {
   newCustomer: () => customerModal(null),
   editCustomer: el => customerModal(byId('customers', el.dataset.id)),
   newEstimate: el => newEstimateModal(el.dataset.cust),
-  newJob: el => jobModal(null, { customerId: el.dataset.cust }),
+  serviceFilter: el=>{state.filters.pjFocus='';state.div='all';state.filters.projectService=el.dataset.k;render();},
+  installOpen: el=>{
+    if(!crewPlanning())return;
+    const id=el.closest('.installPlan').querySelector('select').value;
+    const j=id&&db.jobs.find(x=>x.id===id&&calendarJobVisible(x)&&!x.start&&x.status==='unscheduled');
+    if(id&&!j)return toast('Refresh the schedule and try again.');
+    jobModal(j||null,{date:el.dataset.day});
+  },
+  scheduleDeal: el=>{
+    const l=dealOf(el.dataset.id);
+    if(!canScheduleDeal()||!l?.customerId)return;
+    const j=leadJob(l);
+    if(j&&!['scheduled','unscheduled'].includes(j.status))return;
+    const service=j?serviceBucket(j):scheduleService(l);
+    if(!j && (l.jobId || l.estimateId && db.estimates.some(e=>e.id===l.estimateId && (e.jobId||e.status!=='approved')))){
+      toast('Check the linked project or approve the estimate first.');return;
+    }
+    jobModal(j,{deal:l.id,stage:el.dataset.stage,customerId:l.customerId,title:l.title||projectServices[service],service,division:CHECKLISTS[service]?service:CHECKLISTS[l.division]?l.division:'solar',estimateId:l.estimateId||null});
+  },
+  newJob: el => {
+    const key=state.filters.projectService,service=location.hash==='#/jobs'&&projectServices[key]?key:'';
+    jobModal(null,{customerId:el.dataset.cust,service,division:service==='combined'?'solar':service});
+  },
   editJob: el => jobModal(byId('jobs', el.dataset.id)),
   newInvoice: el => form({ title: 'New invoice', fields: [{ k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: el.dataset.cust }, { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: state.div !== 'all' ? state.div : 'hvac' }], saveLabel: 'Create', onSave(v) { const i = createInvoice(v); setTimeout(() => location.hash = '#/invoice/' + i.id); } }),
   saveNotes: el => { byId('customers', el.dataset.id).notes = $('#custNotes').value; save(); toast('Notes saved'); },
@@ -2131,16 +2951,18 @@ const ACT = {
   optTab: el => { state.tabs['opt' + el.dataset.id] = +el.dataset.k; render(); },
   addOpt: el => { const e = byId('estimates', el.dataset.id); const k = state.tabs['opt' + e.id] ?? 0; const names = ['Good', 'Better', 'Best']; e.options.push({ id: uid(), name: names[e.options.length] || 'Option', items: e.options[k].items.map(x => ({ ...x, id: uid() })) }); state.tabs['opt' + e.id] = e.options.length - 1; save(); render(); },
   delOpt: el => { const e = byId('estimates', el.dataset.id); e.options.splice(+el.dataset.k, 1); state.tabs['opt' + e.id] = 0; save(); render(); },
-  sendEst: el => { const e = byId('estimates', el.dataset.id); e.status = 'sent'; e.sentAt = iso(new Date()); const c = cust(e.customerId); log(`Estimate ${e.number} sent to ${c.name}`); emit('estimate.sent', 'estimate', e); save(); render(); modal({ title: 'Estimate marked as sent', body: `<p>Send the estimate to the customer:</p><div class="row"><a class="btn" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(`Your estimate ${e.number} from ${db.settings.company}`)}&body=${encodeURIComponent(`Hi ${c.name},\n\nAttached is your estimate ${e.number} (${e.title}) for ${money(estMax(e))}.\nFinancing options start at ${money(monthly(Math.min(...e.options.map(o => totalOf(o.items))), num(db.settings.apr), num(db.settings.term)))}/mo.\n\nLet us know if you have any questions,\n${db.settings.company}\n${db.settings.phone}`)}">@ Email</a><a class="btn" href="sms:${esc(c.phone)}?body=${encodeURIComponent(`Hi ${c.name}, we just sent your estimate ${e.number} from ${db.settings.company} for ${money(estMax(e))}. Any questions?`)}">✉ SMS</a><button class="btn" data-act="previewEst" data-id="${e.id}">⎙ PDF</button></div>`, foot: '<button class="btn primary" data-dismiss>Done</button>' }); },
+  sendEst: el => { const e = byId('estimates', el.dataset.id); e.status = 'sent'; e.sentAt = iso(new Date()); const c = cust(e.customerId); log(`Estimate ${e.number} sent to ${c.name}`); emit('estimate.sent', 'estimate', e); save(); render(); modal({ title: 'Estimate marked as sent', body: `<p>Send the estimate to the customer:</p><div class="row"><a class="btn" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(`Your estimate ${e.number} from ${db.settings.company}`)}&body=${encodeURIComponent(`Hi ${c.name},\n\nAttached is your estimate ${e.number} (${e.title}) for ${money(estMax(e))}.\n\nLet us know if you have any questions,\n${db.settings.company}\n${db.settings.phone}`)}">@ Email</a><a class="btn" href="sms:${esc(c.phone)}?body=${encodeURIComponent(`Hi ${c.name}, we just sent your estimate ${e.number} from ${db.settings.company} for ${money(estMax(e))}. Any questions?`)}">✉ SMS</a><button class="btn" data-act="previewEst" data-id="${e.id}">⎙ PDF</button></div>`, foot: '<button class="btn primary" data-dismiss>Done</button>' }); },
   approveEst: el => {
-    const e = byId('estimates', el.dataset.id), k = +el.dataset.k; e.status = 'approved'; e.selected = k; e.approvedAt = iso(new Date());
+    const e = byId('estimates', el.dataset.id), k = +el.dataset.k;
+    if (!e || e.jobId || linkedEstimateJob(e) || !['draft','sent'].includes(e.status) || !e.options?.[k]?.items?.length) return toast('Reopen this estimate to review its current status.');
+    e.status = 'approved'; e.selected = k; e.approvedAt = iso(new Date());
     const items = e.options[k].items.map(x => ({ ...x, id: uid() }));
     const j = jobFromEstimate(e);
     let msg = `Estimate approved. Job ${j.number} created.`;
     if (num(e.deposit)) { const dep = totalOf(items) * num(e.deposit) / 100; const inv = createInvoice({ customerId: e.customerId, jobId: null, division: e.division, items: [{ id: uid(), name: `Deposit ${e.deposit}% — ${e.number} ${e.title}`, qty: 1, price: Math.round(dep * 100) / 100 / (1 + num(db.settings.taxRate) / 100), cost: 0 }] }); inv.status = 'sent'; inv.kind = 'deposit'; inv.estimateId = e.id; e.depositInvoiceId = inv.id; msg += ` Deposit invoice ${inv.number}.`; }
     log(`Estimate ${e.number} approved (${e.options[k].name}) — ${money(totalOf(items))}`); emit('estimate.approved', 'estimate', e); emit('job.created', 'job', j); save(); toast(msg); location.hash = '#/job/' + j.id;
   },
-  declineEst: el => { const e = byId('estimates', el.dataset.id); e.status = 'declined'; log(`Estimate ${e.number} declined`); emit('estimate.declined', 'estimate', e); save(); render(); },
+  declineEst: el => { const e = byId('estimates', el.dataset.id); e.status = 'declined'; e.declinedAt=iso(new Date()); log(`Estimate ${e.number} declined`); emit('estimate.declined', 'estimate', e); save(); render(); },
   reopenEst: el => { byId('estimates', el.dataset.id).status = 'draft'; save(); render(); },
   delEst: el => confirmDlg('Delete this estimate?', () => { db.estimates = db.estimates.filter(x => x.id !== el.dataset.id); location.hash = '#/estimates'; }),
   previewEst: el => previewEstimate(byId('estimates', el.dataset.id)),
@@ -2160,7 +2982,7 @@ const ACT = {
   previewInv: el => { const i = byId('invoices', el.dataset.id); const paid = invPaid(i); modal({ title: 'Invoice ' + i.number, wide: true, body: docHTML({ kind: i.kind === 'deposit' ? 'DEPOSIT INVOICE' : 'INVOICE', number: i.number, date: 'Issued: ' + fDate(i.createdAt), extraMeta: `<br>Due: ${fDate(parseLocal(i.due))}`, customerId: i.customerId, items: i.items, notes: i.notes, footer: paid ? `<div style="text-align:right;margin-top:8px">Paid: <b>${money2(paid)}</b><br><span style="font-size:18px">Balance: <b>${money2(invBal(i))}</b></span></div>` : '' }), foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" onclick="window.print()">⎙ Print / PDF</button>` }); },
   newPlan: el => form({ title: 'New membership', fields: [{ k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: el.dataset.cust }, { k: 'name', label: 'Plan', type: 'select', options: ['HVAC Comfort Annual', 'HVAC Comfort Premium', 'Solar Care (cleaning + monitoring)', 'Roof Shield (annual inspection)'] }, { k: 'price', label: 'Price ($)', type: 'number', value: 19 }, { k: 'interval', label: 'Billing', type: 'select', options: [['month', 'Monthly'], ['year', 'Yearly']] }, { k: 'visitsPerYear', label: 'Visits per year', type: 'number', value: 2 }, { k: 'nextVisit', label: 'First visit', type: 'date', value: ymd(addDays(new Date(), 14)) }], onSave(v) { db.plans.unshift({ id: uid(), ...v, division: v.name.includes('HVAC') ? 'hvac' : v.name.includes('Solar') ? 'solar' : 'roofing', status: 'active', startDate: ymd(new Date()) }); log(`New membership: ${cust(v.customerId).name} — ${v.name}`); } }),
   togglePlan: el => { const p = byId('plans', el.dataset.id); p.status = p.status === 'active' ? 'cancelled' : 'active'; save(); render(); },
-  planVisit: el => { const p = byId('plans', el.dataset.id); const pb = db.pricebook.find(x => x.division === p.division && /maintenance|cleaning|repair|Mantenimiento|Limpieza|Reparación/i.test(x.name)); jobModal(null, { customerId: p.customerId, division: p.division, title: 'Membership visit — ' + p.name, date: p.nextVisit, items: pb ? [{ id: uid(), name: pb.name + ' (included in membership)', qty: 1, price: 0, cost: pb.cost }] : [] }); p.nextVisit = ymd(addDays(parseLocal(p.nextVisit), Math.round(365 / Math.max(1, p.visitsPerYear)))); save(); },
+  planVisit: el => { const p = byId('plans', el.dataset.id); const pb = db.pricebook.find(x => x.division === p.division && /maintenance|cleaning|repair|Mantenimiento|Limpieza|Reparación/i.test(x.name)); jobModal(null, { customerId: p.customerId, division: p.division, title: 'Membership visit — ' + p.name, planId: p.id, date: p.nextVisit, items: pb ? [{ id: uid(), name: pb.name + ' (included in membership)', qty: 1, price: 0, cost: pb.cost }] : [] }); },
   newPermit: el => permitModal(null, el.dataset.job),
   editPermit: el => permitModal(byId('permits', el.dataset.id)),
   calcEst: el => {
@@ -2188,18 +3010,28 @@ const ACT = {
     const kind = el.dataset.kind, rec = byId(kind === 'estimate' ? 'estimates' : 'invoices', el.dataset.id), c = cust(rec.customerId);
     el.disabled = true;
     await sync();
+    if (kind==='estimate' && !marginState(byId('estimates',rec.id) || rec).ok) { el.disabled=false; return toast('Pricing approval required.'); }
     const { data: token, error } = await cloud.sb.rpc('opsboss_portal_link', { p_kind: kind, p_id: rec.id });
     el.disabled = false;
     if (error) { toast('Could not create the link: ' + error.message); return; }
     const url = portalUrl(token), co = db.settings.company;
-    if (kind === 'estimate' && rec.status === 'draft') { rec.status = 'sent'; rec.sentAt = iso(new Date()); log(`Estimate ${rec.number} sent to ${c.name} (portal)`); emit('estimate.sent', 'estimate', rec); }
+    const proposal = kind === 'estimate' && rec.proposal && byId('estimates',rec.id);
+    if (proposal) proposal.signingLinkCreatedAt = iso(new Date());
+    else if (kind === 'estimate' && rec.status === 'draft') { rec.status = 'sent'; rec.sentAt = iso(new Date()); log(`Estimate ${rec.number} sent to ${c.name} (portal)`); emit('estimate.sent', 'estimate', rec); }
     if (kind === 'invoice' && rec.status === 'draft') { rec.status = 'sent'; log(`Invoice ${rec.number} sent to ${c.name} (portal)`); emit('invoice.sent', 'invoice', rec); }
     save(); render();
     const first = String(c.name || '').split(' ')[0];
     const smsTxt = kind === 'estimate' ? `Hi ${first}, here is your estimate ${rec.number} from ${co}. You can review the options, sign and approve right from your phone: ${url}` : `Hi ${first}, you can view and pay your ${rec.kind === 'deposit' ? 'deposit' : 'invoice'} ${rec.number} from ${co} here: ${url}`;
     const subj = kind === 'estimate' ? `Your estimate ${rec.number} — ${co}` : `${rec.kind === 'deposit' ? 'Deposit' : 'Invoice'} ${rec.number} — ${co}`;
     const body = kind === 'estimate' ? `Hi ${c.name},\n\nThank you for the opportunity. You can review estimate ${rec.number} (${rec.title}), compare the options and approve it with your electronic signature here:\n\n${url}\n\nLet us know if you have any questions,\n${co}\n${db.settings.phone}` : `Hi ${c.name},\n\nYou can view and pay your ${rec.kind === 'deposit' ? 'deposit' : 'invoice'} ${rec.number} for ${money2(invBal(rec))} here:\n\n${url}\n\nThank you,\n${co}\n${db.settings.phone}`;
-    modal({ title: kind === 'estimate' ? 'Link to review and sign' : 'Payment link', body: `<p class="muted">The customer doesn’t need an account. The link is private and expires in 90 days; you’ll see here when they open it.</p><input class="inp" readonly value="${esc(url)}" onclick="this.select()"><div class="row mt"><button class="btn" data-act="portalCopy" data-url="${esc(url)}">Copy</button>${ghlOn() ? `<button class="btn primary" id="ghlPortalSms">⚡ Text it via HighLevel</button>` : ''}<a class="btn" href="sms:${esc(c.phone)}?body=${encodeURIComponent(smsTxt)}">✉ SMS</a><a class="btn" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}">@ Email</a><a class="btn" href="${esc(url)}" target="_blank" rel="noopener">View as customer ↗</a></div>`, foot: '<button class="btn primary" data-dismiss>Done</button>', onMount(bg) { const b = $('#ghlPortalSms', bg); if (b) b.onclick = async () => { b.disabled = true; b.textContent = 'Sending…'; try { await ghlSend(c, 'SMS', smsTxt); b.textContent = '✓ Sent'; toast('Link texted via HighLevel ✓'); } catch (e) { b.disabled = false; b.textContent = '⚡ Text it via HighLevel'; toast('HighLevel: ' + e.message); } }; } });
+    modal({ title: kind === 'estimate' ? 'Link to review and sign' : 'Payment link', body: `<p class="muted">The customer doesn’t need an account. The link is private and expires in 90 days; you’ll see here when they open it.</p><input class="inp" readonly value="${esc(url)}" onclick="this.select()"><div class="row mt"><button class="btn" data-act="portalCopy" data-url="${esc(url)}">Copy</button>${ghlOn() ? `<button class="btn primary" id="ghlPortalSms">⚡ Text it via HighLevel</button>` : ''}<a class="btn" href="sms:${esc(c.phone)}?body=${encodeURIComponent(smsTxt)}">✉ SMS</a><a class="btn" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}">@ Email</a><a class="btn" href="${esc(url)}" target="_blank" rel="noopener">View as customer ↗</a></div>`, foot: (proposal?.status==='draft' ? '<button class="btn" id="confirmShared">I shared the link</button>' : '') + '<button class="btn primary" data-dismiss>Done</button>', onMount(bg) {
+      const confirm=$('#confirmShared',bg);
+      const mark=()=>{
+        if (proposal && proposalShared(byId('estimates',rec.id))) { save(); render(); toast('Proposal marked as sent'); }
+        if (confirm) confirm.disabled=true;
+      };
+      if (confirm) confirm.onclick=mark;
+      const b = $('#ghlPortalSms', bg); if (b) b.onclick = async () => { b.disabled = true; b.textContent = 'Sending…'; try { await ghlSend(c, 'SMS', smsTxt); mark(); b.textContent = '✓ Sent'; toast('Link texted via HighLevel ✓'); } catch (e) { b.disabled = false; b.textContent = '⚡ Text it via HighLevel'; toast('HighLevel: ' + e.message); } }; } });
   },
   portalCopy: el => { try { navigator.clipboard.writeText(el.dataset.url); toast('Link copied'); } catch (e) { toast(el.dataset.url); } },
   viewSig: async el => { const { data } = await cloud.sb.from('opsboss_portal_events').select('signer_name,signature,created_at,ip,user_agent,option_index,amount').eq('id', el.dataset.ev).single(); if (!data) return; modal({ title: 'Electronic signature', body: `<div class="doc" style="padding:16px"><img src="${esc(data.signature)}" alt="Signature" style="width:100%;max-width:520px;border-bottom:1px solid #cbd5e1"><div class="small" style="margin-top:8px"><b>${esc(data.signer_name)}</b> · ${new Date(data.created_at).toLocaleString('en-US')}<br>Approved amount: ${money2(data.amount)} · Option #${(data.option_index ?? 0) + 1}<br>IP: ${esc(data.ip || '—')}<br><span style="color:#94a3b8">${esc(data.user_agent || '')}</span></div></div>`, foot: '<button class="btn" data-dismiss>Close</button><button class="btn primary" onclick="window.print()">⎙ Print</button>' }); },
@@ -2250,9 +3082,20 @@ const ACT = {
   addDep: el => { const j = projInit(byId('jobs', el.dataset.id)); form({ title: 'Depends on another project', fields: [{ k: 'projectId', label: 'Project that must go first', type: 'select', options: projOptions().filter(([id]) => id !== j.id), full: true }, { k: 'stage', label: 'Until it finishes stage (blank = until completed)', value: '', ph: 'e.g. install' }], onSave(v) { const o = db.jobs.find(x => x.id === v.projectId); if (!o) return false; const st = flowOf(o).find(s => s[0] === v.stage || s[1].toLowerCase() === String(v.stage).toLowerCase()); j.dependsOn.push({ projectId: o.id, stage: st ? st[0] : '' }); hist(j, `Depends on ${o.number}${st ? ' finishing ' + st[1] : ''}`); } }); },
   stageAdvance: el => {
     const j = projInit(byId('jobs', el.dataset.id)), f = flowOf(j), i = stageIdx(j), [k, l] = f[i], open = (j.ops.tasks[k] || []).filter(t => !t.done), bl = blockersOf(j);
-    const go = reason => { if (reason) j.ops.exceptions.push({ stage: l, reason, by: me(), ts: iso(new Date()) }); if (i === f.length - 1) { j.ops.closed = true; j.ops.closedAt = iso(new Date()); hist(j, `Project closed${reason ? ' (exception: ' + reason + ')' : ''}`); } else { j.ops.stage = f[i + 1][0]; j.ops.stageAt = iso(new Date()); if (/permit/i.test(f[i + 1][0])) ensureStdPermits(j); hist(j, `Stage: ${l} → ${f[i + 1][1]}${reason ? ' (exception: ' + reason + ')' : ''}`); emit('job.status', 'job', j, { to: 'stage:' + f[i + 1][0] }); } save(); render(); };
+    const go = reason => planTransition(j,k,f[i+1]?.[0],()=>{ if (reason) j.ops.exceptions.push({ stage: l, reason, by: me(), ts: iso(new Date()) }); if (i === f.length - 1) { j.ops.closed = true; j.ops.closedAt = iso(new Date()); hist(j, `Project closed${reason ? ' (exception: ' + reason + ')' : ''}`); } else { j.ops.stage = f[i + 1][0]; j.ops.stageAt = iso(new Date()); if (/permit/i.test(f[i + 1][0])) ensureStdPermits(j); hist(j, `Stage: ${l} → ${f[i + 1][1]}${reason ? ' (exception: ' + reason + ')' : ''}`); emit('job.status', 'job', j, { to: 'stage:' + f[i + 1][0] }); } save(); render(); });
     if (!open.length && !bl.length) return go('');
     modal({ title: 'Advance with exception?', body: `<p>${open.length ? `${open.length} task(s) in <b>${esc(l)}</b> are not done: ${open.map(t => esc(t.t)).join(', ')}.` : ''} ${bl.length ? `The project has ${bl.length} open blocker(s).` : ''}</p>${canApprove() || ['ops', 'ops_manager'].includes(cloud.role) ? '<label class="f">Reason (recorded in history)<textarea class="inp" id="excReason"></textarea></label>' : '<p class="small muted">Only Operations, Finance or Admin can authorize exceptions.</p>'}`, foot: `<button class="btn" data-dismiss>Cancel</button>${canApprove() || ['ops', 'ops_manager'].includes(cloud.role) ? '<button class="btn primary" id="excGo">Advance with exception</button>' : ''}`, onMount(bg, close) { const b = $('#excGo', bg); if (b) b.onclick = () => { const r = $('#excReason', bg).value.trim(); if (!r) { toast('A reason is required'); return; } close(); go(r); }; } });
+  },
+  stagePlan: el => {
+    const j=byId('jobs',el.dataset.id),k=el.dataset.s;
+    if (!j || !canPlanStage(j)) return;
+    const plan=stageStatus(j,k);
+    form({title:'Plan stage · '+esc(stageLabel(j,k)),fields:[
+      {k:'owner',label:'Stage owner',type:'select',options:techOptions(),value:plan.owner},
+      {k:'due',label:'Deadline',type:'date',value:plan.due},
+      {k:'pack',label:'Add tasks to this stage (optional)',type:'select',value:'',options:[['','Keep existing checklist'],...[...new Set([j.division,'electrical'])].filter(d=>stagePacks[d]).map(d=>[d,DIV[d]?.name||'Electrical'])]},
+      {type:'html',html:'<div class="small muted">Added tasks follow the existing stage completion rules. Reapplying the same list keeps completed work.</div>'}],
+      onSave(v){if(!setStagePlan(j,k,v))return false;save();}});
   },
   opsAddTask: el => { const j = byId('jobs', el.dataset.id); form({ title: 'Add workflow task', fields: [{ k: 't', label: 'Task', full: true, required: true }, { k: 'owner', label: 'Owner' }], onSave(v) { j.ops.tasks[el.dataset.s].push({ id: uid(), t: v.t, owner: v.owner, done: false }); } }); },
   lockBudget: el => { const j = projInit(byId('jobs', el.dataset.id)); j.fin.budget = { price: subtotal(j.items), cost: costOf(j.items), byCat: { Materials: costOf(j.items) }, lockedAt: iso(new Date()), by: me() }; hist(j, `Original budget locked: ${money2(j.fin.budget.price)} price / ${money2(j.fin.budget.cost)} cost`); save(); render(); },
@@ -2275,7 +3118,7 @@ const ACT = {
   taskSend: el => { const t = byId('tasks', el.dataset.id); t.done = true; t.doneAt = iso(new Date()); log(`${t.channel === 'email' ? 'Email' : 'SMS'} sent to ${cust(t.customerId).name}`); save(); setTimeout(render, 300); location.href = el.getAttribute('href'); },
   removeMember: el => confirmDlg('Remove this person’s access to Tasquill?', async () => { const { error } = await cloud.sb.from('opsboss_members').delete().eq('user_id', el.dataset.id); toast(error ? error.message : 'Access removed'); cloud.aclForce = true; render(); if (!error) billingAfterTeamChange(); }),
   removeInvite: async el => { const { error } = await cloud.sb.from('opsboss_invites').delete().eq('email', el.dataset.email); toast(error ? error.message : 'Invitation removed'); cloud.aclForce = true; ROUTES['settings:after'](); if (!error) billingAfterTeamChange(); },
-  signOut: async () => { if (cloud.on) { clearTimeout(cloud.timer); await sync(); } await cloud.sb.auth.signOut(); location.reload(); },
+  signOut: async () => { if (cloud.on) { clearTimeout(cloud.timer); await sync(); } await pushLogout(); await cloud.sb.auth.signOut(); location.reload(); },
   exitDemo: () => { try { localStorage.removeItem('opsboss.mode'); } catch (e) { /* ignore */ } location.href = location.pathname; },
   resetDemo: () => confirmDlg('This replaces all data with demo data. Continue?', () => { db = seed(); toast('Demo data restored'); }),
   wipe: () => confirmDlg('This deletes all customers, jobs, estimates and invoices (settings, team and price book are kept). Continue?', () => { Object.assign(db, { customers: [], leads: [], estimates: [], jobs: [], invoices: [], plans: [], permits: [], activity: [] }); toast('Done — start adding your data'); }),
@@ -2300,12 +3143,14 @@ const INPUT = {
   taskSelAll: el => { Object.values(taskGroups).flat().forEach(id => el.checked ? taskSel.add(id) : taskSel.delete(id)); render(); },
   taskSelGroup: el => { (taskGroups[el.dataset.g] || []).forEach(id => el.checked ? taskSel.add(id) : taskSel.delete(id)); render(); },
   memberRole: async el => { const { error } = await cloud.sb.from('opsboss_members').update({ role: el.value }).eq('user_id', el.dataset.id); if (error && seatLimitModal(error.message)) { cloud.aclForce = true; ROUTES['settings:after'](); return; } toast(error ? error.message : 'Role updated'); cloud.aclForce = true; if (!error) billingAfterTeamChange(); },
-  setting: el => { db.settings[el.dataset.k] = el.type === 'number' ? num(el.value) : el.value; save(); },
+  setting: el => { db.settings[el.dataset.k] = el.type === 'number' ? num(el.value) : el.value; save(); if(el.dataset.k==='brandColor') portalChrome(); },
   calc: el => { const [g, k] = el.dataset.k.split('.'); state.tools[g][k] = num(el.value); const pos = el.dataset.k; render(); const n = $(`[data-k="${pos}"]`); if (n) { n.focus(); } },
   reqPhoto: async el => {
-    const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = photoReqs(pack).find(r => r.id === el.dataset.req), files = [...el.files];
+    if(compactRole()&&!crewJob(el.dataset.job,"photos"))return;
+    const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = el.dataset.req==="extra-shot"?{id:"extra-shot",label:"Project photo"}:photoReqs(pack, j).find(r => r.id === el.dataset.req), files = [...el.files];
+    if(compactRole()&&(!crewActive(j)||!photoPacksFor(j).includes(pack)))return;
     if (!req || !files.length) return;
-    const lbl = el.closest('label'); if (lbl) lbl.firstChild.textContent = '⏳ Uploading… ';
+    const lbl = el.closest('label');if(compactRole()){el.disabled=true;if(lbl)lbl.setAttribute('aria-busy','true')} if (lbl) lbl.firstChild.textContent = '⏳ Uploading… ';
     let n = 0; for (const f of files) { try { await savePhoto(j, req, f, pack); n++; } catch (e) { toast('Photo not saved: ' + (e.message || e)); } }
     if (n) toast(`📷 ${n} photo${n > 1 ? 's' : ''} saved to ${j.number} · ${PHOTO_PACKS[pack]}`);
     render();
@@ -2370,7 +3215,7 @@ const isStandalone = () => matchMedia('(display-mode: standalone)').matches || n
 const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 function renderInstall() {
   const b = $('#installBtn'); if (!b) return;
-  b.hidden = isStandalone() || !(installEvt || isIOS() || /android/i.test(navigator.userAgent));
+  b.hidden = isStandalone();
 }
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; renderInstall(); });
 window.addEventListener('appinstalled', () => { installEvt = null; renderInstall(); toast('Tasquill installed ✓'); });
@@ -2448,16 +3293,16 @@ function renderUserBox() {
   } else if (CFG.url) b.innerHTML = `<div class="me-box"><span class="me-av" aria-hidden="true">D</span><div class="me-txt"><div class="me-name">Demo mode</div><div class="me-role"><button class="btn ghost sm" data-act="exitDemo" style="padding:0;min-height:0">Sign in</button></div></div><div class="me-acts">${theme}</div></div>`;
   else b.innerHTML = `<div class="me-box"><div class="me-txt"></div><div class="me-acts">${theme}</div></div>`;
 }
-function start() { p3Init(); p4Init(); setTimeout(() => permitSweep().then(rebateSweep).catch(() => {}), 4000); if (!window.__psTimer) window.__psTimer = setInterval(() => permitSweep().then(rebateSweep).catch(() => {}), 600000); if (cloud.on) { setTimeout(() => { uqRefresh(); uqFlush(); }, 2500); if (!window.__uqTimer) window.__uqTimer = setInterval(() => uqFlush(), 120000); } if (cloud.on) cloud.sb.from('opsboss_members').select('name,email').then(({ data }) => { cloud.members = data || []; renderUserBox(); }); setTimeout(alertScan, 4000); if (!window.__alTimer) window.__alTimer = setInterval(alertScan, 30 * 60 * 1000); renderUserBox(); renderInstall(); render(); setTimeout(processPortal, 1200); setTimeout(processGhlLeads, 1400); setTimeout(wfTimers, 1500); if (!window.__wfTimer) window.__wfTimer = setInterval(wfTimers, 60 * 1000); }
+function start() { p3Init(); p4Init(); setTimeout(() => permitSweep().then(rebateSweep).catch(() => {}), 4000); if (!window.__psTimer) window.__psTimer = setInterval(() => permitSweep().then(rebateSweep).catch(() => {}), 600000); if (cloud.on) { setTimeout(() => { uqRefresh(); uqFlush(); }, 2500); if (!window.__uqTimer) window.__uqTimer = setInterval(() => uqFlush(), 120000); } if (cloud.on) cloud.sb.from('opsboss_members').select('name,email,role').then(({ data }) => { cloud.members = data || []; renderUserBox(); if(/^#\/(team|salesReps|subs)/.test(location.hash))render(); }); setTimeout(alertScan, 4000); if (!window.__alTimer) window.__alTimer = setInterval(alertScan, 30 * 60 * 1000); renderUserBox(); renderInstall(); render(); setTimeout(processPortal, 1200); setTimeout(processGhlLeads, 1400); setTimeout(wfTimers, 1500); if (!window.__wfTimer) window.__wfTimer = setInterval(wfTimers, 60 * 1000); }
 function authScreen(mode = 'login', msg = '', kind = 'bad') {
   const el = $('#auth'); el.hidden = false;
   const logo = `<div class="logo" style="width:44px;height:44px">${LOGO_GLYPH}</div>`;
   const note = msg ? `<div class="auth-msg ${kind}">${msg}</div>` : '';
   if (mode === 'loading') { el.innerHTML = `<div class="auth-card">${logo}<h1>Tasquill</h1><p>Loading your data…</p></div>`; return; }
   if (mode === 'noaccess' || mode === 'setup') {
-    el.innerHTML = `<div class="auth-card">${logo}<h1>${mode === 'setup' ? 'Database setup needed' : 'No access yet'}</h1>${note}<p>${mode === 'setup' ? 'Run <code>opsboss/supabase/schema.sql</code> in the Supabase SQL Editor and reload this page.' : `Your account <b>${esc(cloud.user && cloud.user.email)}</b> hasn’t been invited to Tasquill yet. Ask your admin to send you an invite link (Settings → Team & access → 🔗 Invite link) and open it.`}</p><div class="row"><button class="btn" id="aRetry">Retry</button><button class="btn" id="aOut">Sign out</button><button class="btn ghost" id="aDemo">View demo</button></div></div>`;
+    el.innerHTML = `<div class="auth-card">${logo}<h1>${mode === 'setup' ? 'Could not open workspace' : 'No access yet'}</h1>${note}<p>${mode === 'setup' ? 'Tap Retry to reconnect. If the error continues, share this message with your administrator.' : `Your account <b>${esc(cloud.user && cloud.user.email)}</b> hasn’t been invited to Tasquill yet. Ask your admin to send you an invite link (Settings → Team & access → 🔗 Invite link) and open it.`}</p><div class="row"><button class="btn" id="aRetry">Retry</button><button class="btn" id="aOut">Sign out</button><button class="btn ghost" id="aDemo">View demo</button></div></div>`;
     $('#aRetry').onclick = () => location.reload();
-    $('#aOut').onclick = async () => { await cloud.sb.auth.signOut(); location.reload(); };
+    $('#aOut').onclick = async () => { await pushLogout(); await cloud.sb.auth.signOut(); location.reload(); };
     $('#aDemo').onclick = enterDemo;
     return;
   }
@@ -2515,11 +3360,11 @@ async function enter(user) {
   if (cloud.entering || cloud.on) return; cloud.entering = true;
   cloud.user = user; authScreen('loading');
   try {
-    const { data: role, error } = await cloud.sb.rpc('opsboss_claim');
+    const { data: role, error } = await startupRead(()=>cloud.sb.rpc('opsboss_claim'));
     if (error) { authScreen('setup', esc(error.message)); return; }
     if (!role) { authScreen('noaccess'); return; }
     cloud.role = role;
-    try { const { data: acc } = await cloud.sb.rpc('opsboss_my_access'); cloud.perms = (acc && acc.perms) || null; cloud.techId = (acc && acc.techId) || ''; cloud.company = (acc && acc.company) || null; cloud.billing = (acc && acc.billing) || null; cloud.superadmin = !!(acc && acc.superadmin); cloud.platform = !!(acc && (acc.platform || acc.superadmin)); cloud.acting = (acc && acc.acting) || null; } catch (e) { cloud.perms = null; }
+    try { const { data: acc,error:accessError } = await startupRead(()=>cloud.sb.rpc('opsboss_my_access')); if(accessError)throw accessError; cloud.perms = (acc && acc.perms) || null; cloud.techId = (acc && acc.techId) || ''; cloud.company = (acc && acc.company) || null; cloud.billing = (acc && acc.billing) || null; cloud.superadmin = !!(acc && acc.superadmin); cloud.platform = !!(acc && (acc.platform || acc.superadmin)); cloud.acting = (acc && acc.acting) || null; } catch (e) { cloud.perms = null; if(startupTimeout(e))throw e; }
     await ghlLoadConfig();
     const { d, count } = await cloudLoad();
     db = d; migrateComp(db);
@@ -2554,13 +3399,21 @@ function firstRun() {
     onMount(bg, close) { bg.addEventListener('click', e => { const b = e.target.closest('[data-fr]'); if (!b) return; const k = b.dataset.fr; db = k === 'local' ? normalize(local) : k === 'demo' ? seed() : { ...blankDb(), settings: db.settings, pricebook: db.pricebook }; db.settings.wfSeeded = true; COLLS.forEach(c => db[c] = db[c] || []); log('Database initialized'); close(); save(); render(); toast('Done ✓'); }); },
   });
 }
+async function sessionRejected(auth,session){
+  try{
+    const {error}=await auth.getUser(session.access_token);
+    if(!error||![401,403].includes(error.status))return false;
+    const current=await auth.getSession();
+    return !current.data.session||current.data.session.access_token===session.access_token;
+  }catch{return false}
+}
 async function boot() {
   let demo = false; try { demo = localStorage.getItem('opsboss.mode') === 'demo' || new URLSearchParams(location.search).has('demo'); } catch (e) { /* ignore */ }
   if (!CFG.url || !window.supabase || !window.supabase.createClient) { cloud.on = false; db = load(); setSync('local', 'Local mode: data is stored only in this browser.'); start(); return; }
   cloud.sb = window.supabase.createClient(CFG.url, CFG.key, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, storageKey: 'opsboss-auth' } });
   if (demo) { enterDemo(); return; }
   const inviteToken = new URLSearchParams(location.search).get('invite');
-  if (inviteToken && /^[a-f0-9]{64}$/.test(inviteToken)) { await cloud.sb.auth.signOut().catch(() => {}); joinScreen(inviteToken); return; }
+  if (inviteToken && /^[a-f0-9]{64}$/.test(inviteToken)) { await pushLogout(); await cloud.sb.auth.signOut().catch(() => {}); joinScreen(inviteToken); return; }
   // Regreso de Google con error (p. ej. el usuario canceló): Supabase lo deja en el hash.
   let ssoErr = ''; { const h = new URLSearchParams(location.hash.replace(/^#/, '')); if (!location.hash.startsWith('#/') && (h.get('error_description') || h.get('error'))) { ssoErr = h.get('error_description') || h.get('error'); history.replaceState(null, '', location.pathname + location.search); } }
   cloud.sb.auth.onAuthStateChange((ev, session) => {
@@ -2568,7 +3421,13 @@ async function boot() {
     if (ev === 'SIGNED_IN' && session && !cloud.on) setTimeout(() => enter(session.user), 0);
   });
   const { data: { session } } = await cloud.sb.auth.getSession();
-  if (session) enter(session.user); else if (!cloud.entering) authScreen('login', ssoErr ? esc('Google sign-in did not finish: ' + ssoErr) : '');
+  if (session) {
+    if (await sessionRejected(cloud.sb.auth,session)) {
+      if(!cloud.entering&&!cloud.on)authScreen('login','Your session expired. Sign in again to reconnect your accounts.');
+      return;
+    }
+    if(!cloud.entering&&!cloud.on)enter(session.user);
+  } else if (!cloud.entering) authScreen('login', ssoErr ? esc('Google sign-in did not finish: ' + ssoErr) : '');
   window.addEventListener('beforeunload', e => { if (cloud.on && (cloud.busy || $('#syncStatus').classList.contains('saving'))) { e.preventDefault(); e.returnValue = ''; } });
   window.addEventListener('online', () => cloud.on && sync());
 }
@@ -2624,7 +3483,7 @@ function alertsAll() {
   });
   db.permits.filter(p => p.status === 'submitted' && p.submitted).forEach(p => { const lim = permitSla(p), age = Math.floor((Date.now() - parseLocal(p.submitted, '00:00')) / DAY); const j = db.jobs.find(x => x.id === p.jobId); if (age > lim) add({ key: 'permit:' + p.id, kind: 'Permit delayed', sev: 'bad', title: `${p.type} permit pending ${age} days (limit ${lim})`, text: `${p.jurisdiction || ''}${j ? ' · ' + j.number + ' · ' + cust(j.customerId).name : ''}`, href: j ? '#/job/' + j.id : '#/permits', age, level: age > lim * 1.5 ? 3 : 2 }); });
   db.permits.filter(p => p.status === 'rejected').forEach(p => { const j = db.jobs.find(x => x.id === p.jobId); add({ key: 'permitrej:' + p.id, kind: 'Permit corrections', sev: 'warn', title: `${p.type} permit needs corrections`, text: j ? j.number + ' · ' + cust(j.customerId).name : '', href: '#/permits', age: 0 }); });
-  db.leads.filter(l => ['new', 'warm'].includes(l.stage)).forEach(l => { const h = (Date.now() - new Date(l.createdAt)) / 36e5; if (h >= R.leadHours) add({ key: 'lead:' + l.id, kind: 'Lead not contacted', sev: h >= 24 ? 'bad' : 'warn', title: `${cust(l.customerId).name} waiting ${h >= 48 ? Math.floor(h / 24) + ' days' : Math.floor(h) + ' h'}`, text: `${l.title} · ${l.source || ''}${l.owner ? ' · ' + ((tech(l.owner) || {}).name || l.owner) : ' · no owner'}`, href: '#/pipeline', age: Math.floor(h / 24), owner: (tech(l.owner) || {}).name || l.owner || '', level: h >= 48 ? 3 : h >= 24 ? 2 : 1 }); });
+  db.leads.filter(l => !l.archived && (!l.next||l.next<=today) && ['new', 'warm'].includes(l.stage)).forEach(l => { const h = (Date.now() - new Date(lastActivity(l))) / 36e5; if (h >= R.leadHours) add({ key: 'lead:' + l.id, kind: 'Lead not contacted', sev: h >= 24 ? 'bad' : 'warn', title: `${cust(l.customerId).name} waiting ${h >= 48 ? Math.floor(h / 24) + ' days' : Math.floor(h) + ' h'}`, text: `${l.title} · ${l.source || ''}${l.owner ? ' · ' + ((tech(l.owner) || {}).name || l.owner) : ' · no owner'}`, href: '#/pipeline', age: Math.floor(h / 24), owner: (tech(l.owner) || {}).name || l.owner || '', level: h >= 48 ? 3 : h >= 24 ? 2 : 1 }); });
   if (canMoney()) {
     db.invoices.filter(i => invStatus(i) === 'overdue').forEach(i => { const age = Math.floor((Date.now() - parseLocal(i.due, '00:00')) / DAY); add(i.disputed ? { key: 'disp:' + i.id, kind: 'Disputed invoice', sev: 'info', title: `${i.number} disputed — reminders paused`, text: `${cust(i.customerId).name} · ${money(invBal(i))}`, href: '#/invoice/' + i.id, age } : { key: 'inv:' + i.id, kind: 'Overdue invoice', sev: 'bad', title: `${i.number} overdue ${age} d · ${money(invBal(i))}`, text: `${cust(i.customerId).name}${i.payer ? ' · payer ' + i.payer : ''}`, href: '#/invoice/' + i.id, age, level: age > 30 ? 3 : age > 14 ? 2 : 1 }); });
     (db.pos || []).filter(p => p.status === 'pending' && daysSince(p.createdAt) >= R.poPendingDays).forEach(p => add({ key: 'po:' + p.id, kind: 'Approval needed', sev: 'warn', title: `PO ${p.number} · ${p.vendor} · ${money(p.amount)} waiting for approval`, text: (db.jobs.find(j => j.id === p.projectId) || {}).number || '', href: '#/purchasing', age: daysSince(p.createdAt), level: 2 }));
@@ -2633,7 +3492,8 @@ function alertsAll() {
   (db.appts || []).filter(a => a.status === 'booked' && a.start && ymd(a.start) <= tmr && new Date(a.start) >= new Date()).forEach(a => { const t = (db.tasks || []).find(x => x.id === a.prepTaskId); if (!t || !t.done) add({ key: 'appt:' + a.id, kind: 'Visit tomorrow', sev: 'info', title: `${a.title}`, text: `${fDay(a.start)} ${fTime(a.start)} · prep not done`, href: '#/schedule', age: 0 }); });
   calConflicts().forEach(c => add({ key: 'cal:' + c.key, kind: 'Schedule conflict', sev: 'warn', title: c.title, text: c.text, href: '#/schedule', age: 0 }));
   if (isFin()) { const ex = exceptionsOpen(); if (ex.length) add({ key: 'exc:count', kind: 'Accounting exceptions', sev: 'warn', title: `${ex.length} accounting exception${ex.length > 1 ? 's' : ''} to review`, text: [...new Set(ex.map(e => EXC_KIND[e.kind]))].join(' · '), href: '#/exceptions', age: 0 }); }
-  (db.alerts || []).filter(a => a.kind && a.kind !== 'ack' && !(a.readBy || []).includes(me()) && daysSince(a.ts) < 14).forEach(a => add({ key: 'note:' + a.id, kind: a.kind === 'lead.new' ? 'New lead' : a.kind === 'ticket.new' ? 'Service request' : 'Notice', sev: a.sev || 'info', title: a.title, text: a.text, href: a.link ? ({ lead: '#/pipeline', job: '#/job/', invoice: '#/invoice/', ticket: '#/ticket/', customer: '#/customer/', contract: '#/contract/', order: '#/orders' }[a.link.kind] || '#/') + (['job', 'invoice', 'ticket', 'customer', 'contract'].includes(a.link.kind) ? a.link.id : '') : '#/alerts', age: daysSince(a.ts), stored: a.id }));
+  (db.alerts || []).filter(a => a.kind && a.kind !== 'ack' && !(a.readBy || []).includes(me()) && daysSince(a.ts) < 14).forEach(a => add({ key: 'note:' + a.id, kind: a.kind === 'lead.new' ? 'New lead' : a.kind === 'ticket.new' ? 'Service request' : 'Notice', sev: a.sev || 'info', title: a.title, text: a.text, href: a.link ? ({ lead: '#/pipeline', job: '#/job/', invoice: '#/invoice/', ticket: '#/ticket/' }[a.link.kind] || '#/') + (['job', 'invoice', 'ticket'].includes(a.link.kind) ? a.link.id : '') : '#/alerts', age: daysSince(a.ts), stored: a.id }));
+  for(const x of operationSignals())add({key:x.key,kind:OP_RULES[x.kind],title:x.title,text:x.detail,href:x.href,sev:x.day<today?'bad':'warn'});
   p4Alerts(add);
   const acks = new Map((db.alerts || []).filter(a => a.kind === 'ack').map(a => [a.ackKey, a]));
   return out.map(a => { const k = acks.get(a.key); return { ...a, acked: !!(k && (!k.until || k.until > iso(new Date())) && (k.level || 1) >= (a.level || 1)) }; }).sort((a, b) => ({ bad: 0, warn: 1, info: 2 }[a.sev] - { bad: 0, warn: 1, info: 2 }[b.sev]) || b.age - a.age);
@@ -2647,17 +3507,25 @@ ROUTES.alerts = () => {
 };
 // Escalación: crea (una sola vez por alerta y nivel) una tarea para el responsable del nivel.
 async function alertScan(manual) {
-  if (!db) return; p3Init();
+  if (!db || compactRole()) return; p3Init();
+  if(canAdmin()&&followEnabled()&&!serverFollow()){
+    try{
+      const n=followSweep();
+      if(n&&location.hash==='#/command'&&state.filters.ccSection==='follow')render();
+    }catch(err){console.warn('Follow-up scan failed',err);}
+  }
   if (cloud.on) { try { const { data: mine } = await cloud.sb.rpc('opsboss_lock', { p_key: 'alert-scan:' + ymd(new Date()) + ':' + new Date().getHours() + (manual ? ':' + uid() : '') }); if (!mine) return; } catch (e) { return; } }
   const R = db.settings.alertRules; let n = 0;
   // Una tarea de escalación nunca se vuelve a escalar (antes se escalaban a sí mismas en bucle), y máximo 25 por pasada.
   // Tampoco se escalan tareas con más de 30 días de atraso (pendientes viejos importados): se ven en Alerts, sin crear tareas.
+  const covered=new Set((db.tasks||[]).filter(t=>t.followKey&&!t.done&&!t.archived).map(t=>t.followKey.split('@')[0]));
+  for(const p of db.permits)if(p.fuTaskId&&db.tasks.some(t=>t.id===p.fuTaskId&&!t.done&&!t.archived))covered.add('permit:'+p.id);
   const escTasks = (db.tasks || []).filter(t => t.wf === 'Alert escalation'), escIds = new Set(escTasks.map(t => 'task:' + t.id));
   const dedupes = new Set((db.tasks || []).map(t => t.dedupe).filter(Boolean));
   const openEsc = escTasks.filter(t => !t.done).length, ESC_MAX = 150;
   if (openEsc >= ESC_MAX) { runLog('alerts.scan', `Alert scan paused: ${openEsc} escalation tasks are still open (limit ${ESC_MAX}). Close some to resume.`, { key: 'alerts.scan', status: 'warning' }); save(); if (manual) toast(`Escalation paused — ${openEsc} escalation tasks are still open`); return; }
   for (const a of alertsAll()) {
-    if (a.level < 2 || a.acked || escIds.has(a.key) || /^Escalated \(/.test(a.title || '') || (a.kind === 'Overdue task' && (a.age || 0) > 30)) continue;
+    if (covered.has(a.key)||a.level < 2 || a.acked || escIds.has(a.key) || /^Escalated \(/.test(a.title || '') || (a.kind === 'Overdue task' && (a.age || 0) > 30)) continue;
     if (n >= 25 || openEsc + n >= ESC_MAX) break;
     const dedupe = 'esc:' + a.key + ':L' + a.level;
     if (dedupes.has(dedupe)) continue;
@@ -3072,21 +3940,235 @@ function p3SettingsCards() {
 }
 
 // ── Bell + nav ──
-function renderBell() {
-  const b = $('#bellBtn'); if (!b || !db) return;
-  let n = 0; try { n = alertsAll().filter(a => !a.acked && a.sev !== 'info').length; } catch (e) { n = 0; }
-  $('#bellN').textContent = n ? (n > 99 ? '99+' : n) : ''; $('#bellN').hidden = !n;
+// Personal inbox. Rebuild from authorized assignments; persist only device preferences.
+const reminderScope=()=> 'tasquill:reminders:1:'+hash36(JSON.stringify([cloud.company?.id,cloud.user?.id,cloud.role,cloud.techId,cloud.on]));
+let reminderView={scope:'',filter:'now'};
+function reminderPrefs(){
+  try {const p=JSON.parse(localStorage.getItem(reminderScope())||'{}');return {seen:p.seen||{},later:p.later||{},minutes:[15,30,60].includes(p.minutes)?p.minutes:30};}
+  catch {return {seen:{},later:{},minutes:30};}
 }
+function ownReminders(p=reminderPrefs()){
+  const uid=cloud.techId, now=Date.now(),today=ymd(now),tomorrow=ymd(addDays(new Date(),1)),items=[];
+  if((!uid&&!watchOffice())||!cloud.on||!cloud.user?.id||!cloud.company?.id)return items;
+  const add=(key,label,detail,href,rank,at,kind)=>{
+    const id=hash36(key+'|'+rank+'|'+today);
+    const until=num(p.later[id]);
+    items.push({id,label,detail,href,rank,at,kind,until,paused:until>now,read:!!p.seen[id]});
+  };
+  const dateItem=(key,label,detail,href,day,kind)=>{
+    if(!day||!/^\d{4}-\d{2}-\d{2}$/.test(day)||day>tomorrow)return;
+    add(key+day,label,(day<today?'Due '+fDate(parseLocal(day)):day===today?'Today':'Tomorrow')+' · '+detail,href,day<today?0:day===today?2:3,Date.parse(day),kind);
+  };
+  const appointment=(key,label,href,start)=>{
+    const time=Date.parse(start);
+    if(!Number.isFinite(time)||time<now||ymd(time)>tomorrow)return;
+    const soon=time-now<=p.minutes*60000;
+    add(key+start,label,(ymd(time)===today?'Today':'Tomorrow')+' · '+new Date(time).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}),href,soon?1:ymd(time)===today?2:3,time,'Calendar');
+  };
+  const sales=isSales(),field=cloud.role==='sub'||cloud.role==='tech';
+  if(watchOffice())for(const x of operationSignals()){
+    if(x.owner&&x.owner!==uid&&!canAdmin()&&!['ops','ops_manager'].includes(cloud.role))continue;
+    const rank=x.day<today?0:x.day===today?2:3;
+    add(x.key,x.title,x.detail+(x.owner?' · '+techName(x.owner):''),x.href,rank,Date.parse(x.day),OP_RULES[x.kind]);
+  }
+  if(!uid)return items;
+  const leads=new Map(db.leads.filter(l=>!l.archived&&l.owner===uid).map(l=>[l.id,l]));
+  const jobs=db.jobs.filter(j=>!j.archived&&!['completed','cancelled','canceled'].includes(j.status)&&!j.ops?.closed&&Array.isArray(j.techIds)&&j.techIds.includes(uid));
+  const jobIds=new Set(jobs.map(j=>j.id));
+  const handled=new Set();
+  for(const t of db.tasks||[]){
+    if(t.archived||t.done||t.assignee!==uid)continue;
+    const k=t.link?.kind,id=t.link?.id;
+    if(sales){
+      const l=k==='lead'&&leads.get(id);
+      if(!l||!routeAllowed('deal')||['won','lost'].includes(leadCat(l)))continue;
+      if(t.due&&t.due<=tomorrow&&(t.followKey||t.due===l.next))handled.add(id);
+      dateItem('task:'+t.id,cust(l.customerId)?.name||l.title||'My lead','Follow-up task','#/deal/'+encodeURIComponent(id),t.due,'Leads');
+    }else if(field){
+      if(k!=='job'||!jobIds.has(id)||!routeAllowed('job'))continue;
+      const j=jobs.find(j=>j.id===id);
+      dateItem('task:'+t.id,j.title||j.number,'Assigned task','#/job/'+encodeURIComponent(id),t.due,'Projects');
+    }else if(routeAllowed('tasks')){
+      dateItem('task:'+t.id,t.title||'Assigned task','My tasks','#/tasks',t.due,'Tasks');
+    }
+  }
+  if(sales&&routeAllowed('deal'))for(const [id,l] of leads){
+    if(handled.has(id)||['won','lost'].includes(leadCat(l)))continue;
+    if(!l.next&&['new','warm'].includes(l.stage)&&Date.parse(l.createdAt)<=now&&Date.parse(l.createdAt)>now-DAY){
+      add('new:'+id,cust(l.customerId)?.name||l.title||'My lead','New lead · first contact','#/deal/'+encodeURIComponent(id),2,Date.parse(l.createdAt),'Leads');
+      continue;
+    }
+    dateItem('next:'+id,cust(l.customerId)?.name||l.title||'My lead','Follow up','#/deal/'+encodeURIComponent(id),String(l.next||'').slice(0,10),'Leads');
+  }
+  if(routeAllowed('schedule')){
+    for(const a of db.appts||[]){
+      if(a.status!=='booked'||a.archived||(a.techId||(sales&&leads.get(a.leadId)?.owner))!==uid)continue;
+      if(sales&&a.leadId&&!leads.has(a.leadId))continue;
+      if(field&&a.jobId&&!jobIds.has(a.jobId))continue;
+      appointment('appt:'+a.id,a.title||'Scheduled visit','#/schedule',a.start);
+    }
+  }
+  for(const j of jobs){
+    const id=encodeURIComponent(j.id);
+    if(cloud.role==='sub'&&routeAllowed('job')&&j.crewReview?.state==='returned'){
+      const at=Date.parse(j.crewReview.at)||now;
+      add('crewReturn:'+j.id+':'+at,j.title||j.number,'Office requested corrections','#/job/'+id,ymd(at)<today?0:2,at,'Projects');
+    }
+    if(!sales&&routeAllowed('schedule'))appointment('job:'+j.id,j.title||j.number,routeAllowed('job')?'#/job/'+id:'#/schedule',j.start);
+    if(field&&routeAllowed('photos')&&j.start&&ymd(j.start)<=today){
+      const missing=cloud.role==='sub'?crewPhotos(j).missing:photoPacksFor(j).reduce((n,k)=>n+photoStatus(j,k).missing.length,0);
+      if(missing)add('photo:'+j.id+':'+missing,j.title||j.number,missing+' required photo'+(missing===1?'':'s')+' missing','#/photos/'+id,2,Date.parse(j.start),'Photos');
+    }
+  }
+  return items.sort((a,b)=>a.rank-b.rank||a.at-b.at);
+}
+function renderBell(){
+  const b=$('#bellBtn');if(!b||!db)return;
+  b.href='#/reminders';
+  const n=ownReminders().filter(x=>!x.read&&!x.paused).length;
+  $('#bellN').textContent=n?(n>99?'99+':n):'';$('#bellN').hidden=!n;
+  b.classList.toggle('has-dot',!!n);b.setAttribute('aria-label','My reminders · '+n+' unread');
+}
+let pushDevice=null;
+async function pushCall(action,sub){
+  const {data,error}=await cloud.sb.functions.invoke('tasquill-push',{body:{action,endpoint:sub?.endpoint,minutes:reminderPrefs().minutes}});
+  if(error||!data)throw Error('Push service unavailable');
+  return data;
+}
+function paintPush(d){
+  const panel=$('#pushDevice');
+  if(!panel||pushDevice!==d||d.scope!==reminderScope())return;
+  const button=(action,title,primary='')=>'<button class="btn sm '+primary+'" data-act="pushAction" data-mode="'+action+'" '+(d.busy?'disabled':'')+'>'+title+'</button>';
+  panel.innerHTML='<div class="row" style="flex-wrap:wrap;justify-content:space-between"><strong>Phone notifications</strong><span class="pill '+(d.enabled?'ok':'')+'">'+(d.enabled?'On':'Off')+'</span></div>'+
+    '<p role="status" class="small muted">'+esc(d.message)+'</p><div class="row" style="flex-wrap:wrap">'+
+    (d.enabled?button('preview','Local preview')+button('off','Turn off'):d.sub?button('off','Disconnect device'):d.key?button('on','Enable notifications','primary'):d.retry?button('retry','Retry'):'')+'</div>';
+}
+async function checkPush(){
+  if(!$('#pushDevice')||!cloud.on||!cloud.techId)return;
+  const scope=reminderScope();
+  if(pushDevice?.scope===scope&&(pushDevice.busy||Date.now()-pushDevice.checked<45000)){paintPush(pushDevice);return;}
+  const d=pushDevice={scope,checked:Date.now(),busy:true,message:'Checking this device…'};
+  paintPush(d);
+  try{
+    if((/iPhone|iPad|iPod/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1)&&!isStandalone()){
+      d.message='In Safari, tap Share → Add to Home Screen. Open Tasquill from its new icon and return here.';return;
+    }
+    if(!window.isSecureContext||!('serviceWorker' in navigator)||!('Notification' in window)||!('PushManager' in window)){
+      d.message='This browser does not support phone notifications. Your in-app reminders are still available.';return;
+    }
+    d.reg=await Promise.race([navigator.serviceWorker.ready,new Promise((_,reject)=>setTimeout(()=>reject(Error()),10000))]);
+    d.sub=await d.reg.pushManager.getSubscription();
+    if(d.scope!==reminderScope())return;
+    if(Notification.permission==='denied'){d.message='Notifications are blocked. Allow them in your device settings and reopen this page.';return;}
+    if(d.sub){
+      d.enabled=(await pushCall('status',d.sub)).enabled;
+      d.message=d.enabled?'Active on this device. Local preview checks the display only.':'Disconnect the previous subscription before enabling this account.';return;
+    }
+    const key=(await pushCall('key')).publicKey.replace(/-/g,'+').replace(/_/g,'/');
+    d.key=Uint8Array.from(atob(key.padEnd(Math.ceil(key.length/4)*4,'=')),c=>c.charCodeAt(0));
+    d.message='Receive private alerts for assigned work and visits, even when the app is closed. Tasks and new leads use 8 am–8 pm Eastern. No customer details on the lock screen.';
+  }catch{d.message='Could not verify notifications. Check your connection and retry.';d.retry=true;}
+  finally{d.busy=false;paintPush(d);}
+}
+async function disconnectPush(sub){
+  if(!sub)return;
+  const removed=await sub.unsubscribe().catch(()=>false);
+  const deleted=await pushCall('remove',sub).then(x=>x.ok).catch(()=>false);
+  if(!removed&&!deleted)throw Error('Unable to disconnect');
+}
+async function pushLogout(){
+  pushDevice=null;
+  if(!('serviceWorker' in navigator))return;
+  try{const reg=await navigator.serviceWorker.getRegistration();if(reg?.pushManager)await disconnectPush(await reg.pushManager.getSubscription());}
+  catch{toast('Check notification permissions in device settings.');}
+}
+ACT.pushAction=async el=>{
+  const d=pushDevice,k=el.dataset.mode;
+  if(!d||d.busy||d.scope!==reminderScope())return;
+  if(k==='retry'){pushDevice=null;return checkPush();}
+  d.busy=true;paintPush(d);
+  try{
+    if(k==='on'&&d.key&&!d.sub){
+      d.sub=await d.reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:d.key});
+      if(d.scope!==reminderScope()||!(await pushCall('subscribe',d.sub)).ok)throw Error();
+      d.enabled=true;d.message='Notifications enabled. Local preview checks the display only.';
+    }else if(k==='off'){
+      await disconnectPush(d.sub);pushDevice=null;return checkPush();
+    }else if(k==='preview'&&d.enabled){
+      await d.reg.showNotification('Tasquill',{body:'Local preview · Open My reminders to see your work.',tag:'tasquill-preview',icon:'./icons/icon-192.png'});
+    }
+  }catch{
+    if(k==='on'&&d.sub){await d.sub.unsubscribe().catch(()=>false);d.sub=null;}
+    d.message=Notification.permission==='denied'?'Allow notifications in your phone settings, then retry.':'Could not complete this request. Check the connection and retry.';
+    d.retry=true;d.key=null;
+  }finally{d.busy=false;paintPush(d);}
+};
+if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',e=>{
+  if(e.data?.type==='tasquill-open-reminders')location.hash='#/reminders';
+});
+function reminderPage(){
+  if(cloud.on&&cloud.techId)queueMicrotask(checkPush);
+  const scope=reminderScope(),p=reminderPrefs(),all=ownReminders(p);
+  if(reminderView.scope!==scope)reminderView={scope,filter:'now'};
+  const groups={now:all.filter(x=>!x.paused),unread:all.filter(x=>!x.read&&!x.paused),later:all.filter(x=>x.paused)};
+  const f=reminderView.filter,items=groups[f];
+  const team=!compactRole()&&cloud.role!=='tech'&&routeAllowed('alerts')?'<a class="btn" href="#/alerts">Team alerts ↗</a>':'';
+  return `<section class="remDesk">${head('My reminders',watchOffice()?'My assignments & office alerts · through tomorrow':'Assigned to me · through tomorrow',team)}
+  ${cloud.on&&cloud.techId?'<div class="card card-b mb" id="pushDevice">Checking phone notifications…</div>':''}
+  <div class="card card-b">
+    <div class="remHead"><div class="remFilters">${[['now','All'],['unread','Unread'],['later','Later']].map(([k,label])=>`<button class="btn sm" data-act="remTab" data-k="${k}" aria-pressed="${k===f}">${label} · ${groups[k].length}</button>`).join('')}</div>
+    ${groups.unread.length?'<button class="btn sm ghost" data-act="remChange" data-k="all">Mark all as read</button>':''}</div>
+    ${!cloud.techId&&!watchOffice()?'<p class="empty">Link your team profile to see personal reminders.</p>':!items.length?'<p class="empty">No reminders in this view.</p>':[0,1,2,3].map((rank)=>{
+      const rows=items.filter(x=>x.rank===rank);
+      return !rows.length?'':`<h3 class="remRank remRank${rank}">${['Overdue','Starting soon','Today','Tomorrow'][rank]} · ${rows.length}</h3>`+rows.map(x=>`
+      <article class="remItem"><a href="${x.href}" data-rem-open="${x.id}"><span class="remDot ${x.read||x.paused?'quiet':''}"></span><span><small>${x.kind}</small><strong>${esc(x.label)}</strong><span>${esc(x.detail)}</span>${x.paused?'<small>Returns '+esc(new Date(x.until).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))+'</small>':''}</span></a>
+      <div class="remButtons">${x.paused?'<button class="btn sm" data-act="remChange" data-k="restore" data-id="'+x.id+'">Restore</button>':`<button class="btn sm" data-act="remChange" data-k="toggle" data-id="${x.id}">${x.read?'Mark unread':'Mark read'}</button>${x.rank===1?'':`<button class="btn sm" data-act="remChange" data-k="later" data-id="${x.id}">In 1 hour</button>`}`}</div></article>`).join('');
+    }).join('')}
+    <div class="remFoot">${routeAllowed('schedule')?`<label>Highlight upcoming visits <select class="inp" data-act-input="remTime">${[15,30,60].map(n=>`<option value="${n}" ${n===p.minutes?'selected':''}>${n} min before</option>`).join('')}</select></label>`:''}
+    <p class="small muted">Read status and snoozes apply to the in-app list on this device. Reading a reminder keeps its task open.</p></div>
+  </div></section>`;
+}
+function changeReminder(k,id){
+  const p=reminderPrefs(),items=ownReminders(p),now=Date.now();
+  const valid=new Set(items.map(x=>x.id));
+  for(const map of [p.seen,p.later])for(const key of Object.keys(map))if(!valid.has(key))delete map[key];
+  if(k==='all'){for(const x of items)if(!x.paused)p.seen[x.id]=1;}
+  else if(k==='time'&&[15,30,60].includes(+id))p.minutes=+id;
+  else if(valid.has(id)){
+    if(k==='later'){p.later[id]=now+3600000;delete p.seen[id];}
+    if(k==='restore')delete p.later[id];
+    if(k==='toggle'&&p.seen[id])delete p.seen[id];else if(k==='toggle'||k==='open')p.seen[id]=1;
+  }
+  try{localStorage.setItem(reminderScope(),JSON.stringify(p));}catch{toast('Unable to save preferences on this device');}
+  if(k==='open')renderBell();else render();
+}
+ROUTES.reminders=reminderPage;
+ACT.remTab=el=>{reminderView.filter=el.dataset.k;render();};
+ACT.remChange=el=>changeReminder(el.dataset.k,el.dataset.id);
+INPUT.remTime=async el=>{
+  changeReminder('time',el.value);
+  const d=pushDevice;
+  if(d?.enabled&&d.scope===reminderScope())try{await pushCall('subscribe',d.sub);}catch{toast('Saved in app only. Reconnect notifications to update the phone.');}
+};
+document.addEventListener('click',e=>{const link=e.target.closest?.('[data-rem-open]');if(link)changeReminder('open',link.dataset.remOpen);});
+function refreshReminders(){
+  if(!db||document.hidden||!cloud.on||!cloud.user||!$('#view'))return;
+  renderBell();
+  if(location.hash==='#/reminders'&&!$('.modal-bg')&&!$('.remDesk :focus'))$('#view').innerHTML=reminderPage();
+}
+document.addEventListener('visibilitychange',refreshReminders);
+setInterval(refreshReminders,60000);
 
 // Wrappers de pantallas existentes
 const _mywork = ROUTES.mywork;
 ROUTES.mywork = () => { const html = _mywork(), al = alertsAll().filter(a => !a.acked && a.sev !== 'info'); const card = al.length ? `<div class="card mb"><div class="card-h"><h3>🔔 Needs attention <span class="muted small">${al.length}</span></h3><a class="btn sm" href="#/alerts">All alerts</a></div><div class="card-b">${al.slice(0, 5).map(a => `<div class="list-item"><span class="pill ${a.sev}">${esc(a.kind)}</span><div style="flex:1;min-width:0"><a href="${a.href}" class="small b">${esc(a.title)}</a><div class="small muted">${esc(a.text || '')}${a.level > 1 ? ' · escalated to ' + LVL[a.level] : ''}</div></div></div>`).join('')}</div></div>` : ''; const i = html.indexOf('<div class="grid g2">'); return i > 0 ? html.slice(0, i) + card + html.slice(i) : html + card; };
 function schedExtras() {
-  const cf = calConflicts(), ws = state.week, we = addDays(ws, 7);
-  const ap = (db.appts || []).filter(a => a.start && new Date(a.start) >= ws && new Date(a.start) < we).sort((a, b) => new Date(a.start) - new Date(b.start));
-  const changes = db.jobs.flatMap(j => (j.history || []).filter(h => /^Rescheduled/.test(h.text) && daysSince(h.ts) <= 14).map(h => ({ j, h }))).sort((a, b) => b.h.ts.localeCompare(a.h.ts));
+  const week=SCH().view==='week', ws=week?state.week:parseLocal(SCH().day),we=addDays(ws,week?7:1);
+  const cf=ownCalOnly() || state.div!=='all' ? [] : calConflicts();
+  const ap=scheduledVisits(ws,we);
+  const changes = db.jobs.filter(calendarJobVisible).flatMap(j => (j.history || []).filter(h => /^Rescheduled/.test(h.text) && daysSince(h.ts) <= 14).map(h => ({ j, h }))).sort((a, b) => b.h.ts.localeCompare(a.h.ts));
   const extra = `${cf.length ? `<div class="card mb" style="border-color:var(--bad)"><div class="card-h"><h3>⚠ Conflicts (${cf.length})</h3></div><div class="card-b">${cf.map(c => `<div class="list-item small"><span class="pill bad">Conflict</span><div style="flex:1"><b>${esc(c.title)}</b> · ${esc(c.text)}</div></div>`).join('')}</div></div>` : ''}
-  <div class="grid g2 mb"><div class="card"><div class="card-h"><h3>📅 Visits & appointments this week (${ap.length})</h3></div><div class="card-b">${ap.map(a => `<div class="list-item small"><span class="pill ${a.status === 'cancelled' ? '' : a.status === 'booked' ? 'info' : 'ok'}">${esc(a.status)}</span><div style="flex:1"><b>${fDay(a.start)} ${fTime(a.start)}</b> · ${esc(a.title)}${a.assignedTo ? ' · ' + esc(a.assignedTo) : ''}${a.reschedules ? ` · <span class="down">rescheduled ×${a.reschedules}</span>` : ''}</div><a href="#/customer/${a.customerId}">${esc(cust(a.customerId).name)}</a></div>`).join('') || '<span class="muted small">No visits booked from HighLevel calendars this week.</span>'}</div></div>
+  <div class="grid g2 mb"><div class="card"><div class="card-h"><h3>📅 Visits & appointments ${week?"this week":"on this day"} (${ap.length})</h3></div><div class="card-b">${ap.map(a => `<div class="list-item small"><span class="pill ${a.status === 'cancelled' ? '' : a.status === 'booked' ? 'info' : 'ok'}">${esc(a.status)}</span><div style="flex:1"><b>${fDay(a.start)} ${fTime(a.start)}</b> · ${esc(a.title)}${a.assignedTo ? ' · ' + esc(a.assignedTo) : ''}${a.reschedules ? ` · <span class="down">rescheduled ×${a.reschedules}</span>` : ''}</div><a href="#/customer/${a.customerId}">${esc(cust(a.customerId).name)}</a></div>`).join('') || '<span class="muted small">No visits in this period.</span>'}</div></div>
   <div class="card"><div class="card-h"><h3>Schedule changes (14 days)</h3></div><div class="card-b">${changes.slice(0, 8).map(({ j, h }) => `<div class="list-item small"><div style="flex:1"><a href="#/job/${j.id}">${j.number}</a> · ${esc(h.text)}</div><span class="muted">${esc(h.by || '')} · ${ago(h.ts)}</span></div>`).join('') || '<span class="muted small">No reschedules.</span>'}</div></div></div>`;
   return extra;
 }
@@ -3176,6 +4258,7 @@ async function uqFlush(manual) {
   if (!cloud.on || UQ.busy) return; UQ.busy = true; let ok = 0;
   try {
     for (const it of (await uqAll()) || []) {
+      if(compactRole()&&!crewJob(it.jobId,'photos')?.reqPhotos?.some(s=>s.id===it.id&&s.path===it.path))continue;
       try {
         const { error } = await cloud.sb.storage.from('opsboss-photos').upload(it.path, it.blob, { contentType: 'image/jpeg', upsert: true });
         if (error) throw error;
@@ -3194,7 +4277,7 @@ window.addEventListener('online', () => setTimeout(() => uqFlush(), 1500));
 function handoverStatus(j) {
   projInit(j);
   const st = photoStatus(j), pend = (j.reqPhotos || []).filter(s => s.pending).length;
-  const reqSerials = (db.settings.serialReqs || {})[j.division] || [], eq = j.installedEquip || [];
+  const reqSerials = visitSerials(j), eq = j.installedEquip || [];
   const missingSerials = reqSerials.filter(t => !eq.some(e => e.type === t && String(e.serial || '').trim()));
   const permits = db.permits.filter(p => p.jobId === j.id), openPermits = permits.filter(p => !['passed', 'approved'].includes(p.status));
   const F = finOf(j);
@@ -3210,8 +4293,8 @@ function handoverStatus(j) {
 function onCompleted(j) {
   p4Init(); projInit(j);
   const c = cust(j.customerId), today = ymd(new Date()), items = handoverStatus(j); let tasks = 0, wn = 0;
-  items.filter(i => !i.ok && i.key !== 'invoice').forEach(i => { const dedupe = 'ho:' + j.id + ':' + i.key; if (db.tasks.some(t => t.dedupe === dedupe && !t.done)) return; db.tasks.unshift({ id: uid(), title: `Handover ${j.number}: ${i.label} — ${i.detail}`, due: today, assignee: (j.techIds || [])[0] || '', done: false, customerId: j.customerId, link: { kind: 'job', id: j.id }, wf: 'Installation complete', createdAt: iso(new Date()), dedupe }); tasks++; });
-  if (!db.warranties.some(w => w.jobId === j.id) && !j.ticketId) {
+  items.filter(i => !i.ok && i.key !== 'invoice').forEach(i => { const dedupe = 'ho:' + j.id + ':' + i.key; if (db.tasks.some(t => t.dedupe === dedupe && !t.done)) return; db.tasks.unshift({ id: uid(), title: `Handover ${j.number}: ${i.label} — ${i.detail}`, due: today, assignee: (j.techIds || [])[0] || '', done: false, customerId: j.customerId, link: { kind: 'job', id: j.id }, wf: serviceVisit(j) ? 'Service complete' : 'Installation complete', createdAt: iso(new Date()), dedupe }); tasks++; });
+  if (!db.warranties.some(w => w.jobId === j.id) && !j.ticketId && !serviceVisit(j)) {
     for (const [type, provider, years, reg] of ((db.settings.warrantyDefaults || {})[j.division] || [])) {
       const eqm = (j.installedEquip || []).find(e => type.toLowerCase().includes(String(e.type).split(' ')[0].toLowerCase()));
       db.warranties.push({ id: uid(), jobId: j.id, customerId: j.customerId, division: j.division, type, provider, item: eqm ? [eqm.brand, eqm.model].filter(Boolean).join(' ') : '', serial: eqm ? eqm.serial : '', start: today, end: dl(today, Math.round(num(years) * 365.25)), years: num(years), needsRegistration: !!reg, registered: !reg, registerBy: reg ? dl(today, 60) : '', createdAt: iso(new Date()) });
@@ -3221,7 +4304,7 @@ function onCompleted(j) {
   }
   (j.installedEquip || []).forEach(e => { c.equipment = c.equipment || []; if (c.equipment.some(x => x.fromJob === j.id && x.serial === e.serial && x.type === e.type)) return; const w = db.warranties.filter(x => x.jobId === j.id).sort((a, b) => b.end.localeCompare(a.end))[0]; c.equipment.push({ id: uid(), type: e.type, brand: e.brand || '', model: e.model || '', serial: e.serial || '', installed: today, warranty: w ? w.end : '', fromJob: j.id }); });
   j.handover = { ...(j.handover || {}), completedAt: iso(new Date()), ready: items.every(i => i.ok) };
-  hist(j, `Installation complete: ${wn} warranties registered, ${tasks} handover task${tasks === 1 ? '' : 's'} created`);
+  hist(j, `${serviceVisit(j) ? 'Service' : 'Installation'} complete: ${wn} warranties registered, ${tasks} handover task${tasks === 1 ? '' : 's'} created`);
   runLog('job.completed', `${j.number}: handover ${items.filter(i => i.ok).length}/${items.length} ready · ${wn} warranties started · ${tasks} tasks`, { key: 'complete:' + j.id });
 }
 async function handoverPdf(j) {
@@ -3250,7 +4333,7 @@ ROUTES.wo = id => {
   const stage = j.ops.stage, tasks = (j.ops.tasks[stage] || []);
   const clockOn = mt && j.clock && j.clock[mt.id];
   const hoursToday = sumBy(j.fin.labor.filter(l => l.date === today), l => l.hours);
-  const reqSerials = (db.settings.serialReqs || {})[j.division] || [];
+  const reqSerials = visitSerials(j);
   const next = { scheduled: ['enroute', '🚐 On my way'], unscheduled: ['enroute', '🚐 On my way'], enroute: ['inprogress', '▶ Start work'], inprogress: ['completed', '✓ Complete job'] }[j.status];
   const ho = handoverStatus(j), permits = db.permits.filter(p => p.jobId === j.id);
   const sec = (title, body, extra = '') => `<div class="card mb"><div class="card-h"><h3>${title}</h3>${extra}</div><div class="card-b">${body}</div></div>`;
@@ -3389,8 +4472,6 @@ function p4SettingsCard() {
   return `<div class="card mt"><div class="card-h"><h3>Field, handover & warranties</h3></div><div class="card-b">
     <p class="small muted">Serial numbers the crew must record before handover (one per line).</p>
     ${['solar', 'hvac', 'roofing'].map(k => `<label class="f mt">${DIV[k].name} — required serials<textarea class="inp" style="min-height:70px;font-size:12.5px" data-act-input="p4Serials" data-k="${k}" ${dis}>${esc((s.serialReqs[k] || []).join('\n'))}</textarea></label>`).join('')}
-    <p class="small muted mt">Warranties started automatically when an installation is completed. One per line: <code>Name | Provider | Years | register</code> (add “register” when the manufacturer requires registration).</p>
-    ${['solar', 'hvac', 'roofing'].map(k => `<label class="f mt">${DIV[k].name} — warranties<textarea class="inp" style="min-height:90px;font-size:12.5px" data-act-input="p4Warr" data-k="${k}" ${dis}>${esc((s.warrantyDefaults[k] || []).map(w => [w[0], w[1], w[2], w[3] ? 'register' : ''].filter(x => x !== '').join(' | ')).join('\n'))}</textarea></label>`).join('')}
     ${canRates() ? `<div class="form mt"><label class="f">Service labor rate charged to customers ($/h)<input class="inp" type="number" data-act-input="setting" data-k="serviceRate" value="${esc(s.serviceRate)}" ${dis}></label><label class="f">Parts markup on service invoices (%)<input class="inp" type="number" data-act-input="setting" data-k="partsMarkup" value="${esc(s.partsMarkup)}" ${dis}></label><label class="f">Default loaded labor cost ($/h)<input class="inp" type="number" data-act-input="setting" data-k="laborRate" value="${esc(s.laborRate || 45)}" ${dis}></label></div>` : ''}
   </div></div>`;
 }
@@ -3413,7 +4494,8 @@ Object.assign(ACT, {
   } }); },
   woMat: el => { const j = projInit(byId('jobs', el.dataset.id)); form({ title: 'Material used', fields: [{ k: 'pb', label: 'From price book', type: 'select', options: pbOpts(j.division), full: true }, { k: 'name', label: 'Or name', full: true }, { k: 'qty', label: 'Quantity', type: 'number', step: 'any', value: 1, required: true }, { k: 'serial', label: 'Serial # (if any)' }], onSave(v) {
     const p = v.pb && db.pricebook.find(x => x.id === v.pb), name = p ? p.name : v.name; if (!name) { toast('Choose an item or type its name'); return false; }
-    const m = { id: uid(), name, qty: num(v.qty), unit: p ? p.unit : '', serial: v.serial, cost: p ? num(p.cost) : 0, by: me(), ts: iso(new Date()) }; (j.materials = j.materials || []).push(m);
+    if (!(num(v.qty) > 0) || !Number.isFinite(num(v.qty))) { toast('Enter a positive quantity'); return false; }
+    const m = { id: uid(), pbId: p?.id || '', name, qty: num(v.qty), unit: p ? p.unit : '', serial: v.serial, cost: p ? num(p.cost) : 0, by: me(), ts: iso(new Date()) }; (j.materials = j.materials || []).push(m);
     if (m.cost) j.fin.costs.push({ id: uid(), category: 'Materials', amount: Math.round(m.cost * m.qty * 100) / 100, vendor: 'Field stock', note: `${name} × ${m.qty}`, date: ymd(new Date()), by: me(), paid: true, materialId: m.id, receipt: 'field' });
     hist(j, `Material used: ${name} × ${m.qty}`);
   } }); },
@@ -3426,7 +4508,7 @@ Object.assign(ACT, {
   tkEdit: el => ticketModal(db.tickets.find(t => t.id === el.dataset.id)),
   tkStatus: el => { const t = db.tickets.find(x => x.id === el.dataset.id); tkHist(t, `Status ${t.status} → ${el.dataset.s}`); t.status = el.dataset.s; if (el.dataset.s === 'inprogress') { t.resolvedAt = ''; } save(); render(); },
   tkResolve: el => { const t = db.tickets.find(x => x.id === el.dataset.id); form({ title: 'Resolve ' + t.number, fields: [{ k: 'resolution', label: 'What was done?', type: 'textarea', full: true, required: true }], onSave(v) { t.resolution = v.resolution; t.status = 'resolved'; t.resolvedAt = iso(new Date()); tkPostCost(t); tkHist(t, 'Resolved: ' + v.resolution); runLog('ticket.resolved', `${t.number} resolved in ${((new Date(t.resolvedAt) - new Date(t.createdAt)) / DAY).toFixed(1)} days · cost ${money2(tkCost(t))}${t.warranty ? ' (warranty)' : ''}`); } }); },
-  tkVisit: el => { const t = db.tickets.find(x => x.id === el.dataset.id); const j = { id: uid(), number: nextNum('job'), customerId: t.customerId, division: t.division || 'hvac', title: `Service ${t.number}: ${t.title}`, techIds: t.assignee ? [t.assignee] : [], start: null, duration: 2, status: 'unscheduled', items: [], checklist: [], photos: [], ticketId: t.id, notes: t.description || '', propertyId: ((db.jobs.find(x => x.id === t.jobId)) || {}).propertyId, createdAt: iso(new Date()) }; db.jobs.unshift(j); t.visitJobId = j.id; t.status = 'scheduled'; tkHist(t, `Service visit ${j.number} created`); save(); jobModal(j); },
+  tkVisit: el => { const t = db.tickets.find(x => x.id === el.dataset.id); const j = { id: uid(), number: nextNum('job'), customerId: t.customerId, division: t.division || 'hvac', title: `Service ${t.number}: ${t.title}`, techIds: t.assignee ? [t.assignee] : [], start: null, duration: 2, status: 'unscheduled', items: [], checklist: [], photos: [], ticketId: t.id, notes: t.description || '', propertyId: ((db.jobs.find(x => x.id === t.jobId)) || {}).propertyId, createdAt: iso(new Date()) }; setVisitTemplate(j); db.jobs.unshift(j); t.visitJobId = j.id; t.status = 'scheduled'; tkHist(t, `Service visit ${j.number} created`); save(); jobModal(j); },
   tkTime: el => { const t = db.tickets.find(x => x.id === el.dataset.id); form({ title: 'Log time · ' + t.number, fields: [{ k: 'techId', label: 'Technician', type: 'select', options: techOptions(), value: t.assignee }, { k: 'hours', label: 'Hours', type: 'number', step: '0.25', required: true }, { k: 'date', label: 'Date', type: 'date', value: ymd(new Date()) }], onSave(v) { if (!v.techId) { toast('Choose the technician'); return false; } t.time.push({ id: uid(), techId: v.techId, hours: num(v.hours), date: v.date, by: me() }); tkHist(t, `Time: ${tech(v.techId).name} ${v.hours} h`); if (t.status === 'resolved') tkPostCost(t); } }); },
   tkPart: el => { const t = db.tickets.find(x => x.id === el.dataset.id); form({ title: 'Part used · ' + t.number, fields: [{ k: 'pb', label: 'From price book', type: 'select', options: pbOpts(t.division), full: true }, { k: 'name', label: 'Or name', full: true }, { k: 'qty', label: 'Quantity', type: 'number', step: 'any', value: 1 }, ...(canMoney() ? [{ k: 'cost', label: 'Unit cost ($, blank = price book)', type: 'number', step: '0.01' }] : [])], onSave(v) { const p = v.pb && db.pricebook.find(x => x.id === v.pb), name = p ? p.name : v.name; if (!name) { toast('Choose a part or type its name'); return false; } t.parts.push({ id: uid(), name, qty: num(v.qty) || 1, cost: num(v.cost) || (p ? num(p.cost) : 0), price: p ? num(p.price) : 0, by: me() }); tkHist(t, `Part: ${name} × ${num(v.qty) || 1}`); if (t.status === 'resolved') tkPostCost(t); } }); },
   tkInvoice: el => { const t = db.tickets.find(x => x.id === el.dataset.id), s = db.settings; const hrs = sumBy(t.time, x => x.hours); const items = [...(hrs ? [{ id: uid(), name: `Service labor — ${t.number} ${t.title}`, qty: hrs, price: num(s.serviceRate), cost: 0 }] : []), ...t.parts.map(p => ({ id: uid(), name: p.name, qty: p.qty, price: p.price || Math.round(num(p.cost) * (1 + num(s.partsMarkup) / 100) * 100) / 100, cost: p.cost }))]; if (!items.length) { toast('Log time or parts first'); return; } const inv = createInvoice({ customerId: t.customerId, jobId: t.visitJobId || null, division: t.division, items, note: `Service ticket ${t.number}` }); t.invoiceId = inv.id; tkHist(t, `Invoice ${inv.number} created`); save(); location.hash = '#/invoice/' + inv.id; },
@@ -3470,7 +4552,7 @@ function periodRange() {
 }
 const signDate = j => { const e = j.estimateId && db.estimates.find(x => x.id === j.estimateId); return (e && e.approvedAt) || (j.fin && j.fin.budget && j.fin.budget.lockedAt) || j.createdAt; };
 const leadOwner = l => (tech(l.owner) || {}).name || l.owner || '';
-function projSource(j) { const l = db.leads.find(x => x.customerId === j.customerId && x.stage === 'won' && (!x.division || x.division === j.division)) || db.leads.find(x => x.customerId === j.customerId); return srcEN((l && l.source) || cust(j.customerId).source || '') || 'Unknown'; }
+function projSource(j) { const l=linkedSale(j); return srcEN((l && l.source) || cust(j.customerId).source || '') || 'Unknown'; }
 let DR = {};
 const drillRow = (t, s, v, href) => ({ t, s, v, href });
 function tile(label, value, sub, key, rows, tone = '') { if (key) DR[key] = { title: label, rows: rows || [] }; return `<div class="card kpi ${key ? 'click' : ''}" ${key ? `data-act="drill" data-k="${key}" style="cursor:pointer" title="Open the records behind this number"` : ''}><div class="l">${label}</div><div class="v ${tone}">${value}</div>${sub ? `<div class="s">${sub}</div>` : ''}</div>`; }
@@ -3768,7 +4850,7 @@ async function hubspotStatus(force) {
     const s = hsCache.s; if (!$('#hsBox')) return;
     $('#hsPill').className = 'pill ' + (s.configured ? 'ok' : ''); $('#hsPill').textContent = s.configured ? 'Token set' : 'Not connected';
     box.innerHTML = s.configured
-      ? `<p class="small">Imports every HubSpot deal (except Recruiting) into its copied pipeline, with the contact or company as the customer, its notes in the lead history and its open tasks. Running it again updates the same records — nothing is duplicated, and stages moved in Tasquill are kept.</p><p class="small muted">${s.imported} deals imported so far.</p><button class="btn primary" data-act="hsImport" ${hsRun && hsRun.on ? 'disabled' : ''}>Import from HubSpot</button><div id="hsProg" class="small mt">${hsRun ? hsRun.html : ''}</div>`
+      ? `<p class="small">Imports every HubSpot deal (except Recruiting) into its copied pipeline, with the contact or company as the customer, its notes in the lead history and its open tasks. Only one associated contact or company is used per deal. Projects need separate review.</p><p class="small muted">${hsDeals().length.toLocaleString()} imported deals in this workspace. ${hsReviewAllowed()?'<button class="btn sm" data-act="hsReview">Review HubSpot</button>':""}</p><button class="btn primary" data-act="hsImport" ${hsRun && hsRun.on ? 'disabled' : ''}>Import from HubSpot</button><div id="hsProg" class="small mt">${hsRun ? hsRun.html : ''}</div>`
       : `<p class="small">To import, create a <b>Private App</b> in HubSpot (Settings → Integrations → Private Apps) with <b>read</b> scopes for contacts, companies, deals, owners, notes and tasks, then add its token as the <code>HUBSPOT_TOKEN</code> secret in Supabase → Edge Functions → Secrets.</p>`;
   } catch (e) { if ($('#hsBox')) $('#hsBox').innerHTML = `<div class="auth-msg bad">${esc(e.message)}</div>`; }
 }
@@ -3808,7 +4890,7 @@ Object.assign(INPUT, { aiToggle: el => { db.settings.aiEnabled = el.checked; run
 
 /* ═════════════ PIPELINE EDITOR ═════════════ */
 // Las etapas de sistema no se pueden borrar (las usan HighLevel, estimados y reportes); sí se pueden renombrar y mover.
-const SYSTEM_STAGES = ['new', 'visit', 'proposal', 'won', 'lost', 'warm', 'mappt', 'mwon', 'notint'];
+const SYSTEM_STAGES = ['new', 'visit', 'proposal', 'won', 'lost', 'warm', 'mappt', 'notint'];
 const DEFAULT_PIPES = () => [
   { key: 'solar', name: 'Solar Pipeline', division: 'solar', builtin: true, stages: JSON.parse(JSON.stringify(SERVICE_PIPES_DEFAULT.solar)) },
   { key: 'hvac', name: 'HVAC Pipeline', division: 'hvac', builtin: true, stages: JSON.parse(JSON.stringify(SERVICE_PIPES_DEFAULT.hvac)) },
@@ -3823,7 +4905,7 @@ function applyPipelines() {
   Object.keys(PIPELINES).forEach(k => delete PIPELINES[k]);
   Object.keys(SERVICE_PIPES).forEach(k => delete SERVICE_PIPES[k]);
   for (const p of list) {
-    PIPELINES[p.key] = { name: p.name, stages: p.stages, entry: p.marketing ? 'warm' : 'new', division: p.division || '', custom: !p.builtin, marketing: !!p.marketing, phases: p.phases || {}, rules: p.rules || {}, sla: p.sla || {} };
+    PIPELINES[p.key] = { name: p.name, stages: p.stages, entry: p.marketing ? 'warm' : (p.stages[0]?.[0] || 'new'), division: p.division || '', custom: !p.builtin, marketing: !!p.marketing, phases: p.phases || {}, rules: p.rules || {}, sla: p.sla || {} };
     if (p.builtin && !p.marketing && p.division) SERVICE_PIPES[p.division] = p.stages;
   }
   CLOSED.splice(0, CLOSED.length, 'won', 'lost', 'notint', ...list.flatMap(p => p.stages.filter(st => st[2] === 'won' || st[2] === 'lost').map(st => st[0])).filter(k => !['won', 'lost', 'notint'].includes(k)));
@@ -3887,7 +4969,7 @@ Object.assign(INPUT, {
 const ITEM_GROUPS = [['equipment', 'Equipment'], ['adders', 'Adders'], ['materials', 'Materials'], ['services', 'Labor & services']];
 function itemGroup(it) {
   if (it.group) return it.group;
-  const p = (it.pbId && db.pricebook.find(x => x.id === it.pbId)) || db.pricebook.find(x => x.name === it.name);
+  const p = (it.pbId && db.pricebook?.find(x => x.id === it.pbId)) || db.pricebook?.find(x => x.name === it.name);
   const cat = it.cat || (p && p.category) || '', unit = it.unit || (p && p.unit) || '';
   if (/adder/i.test(cat)) return 'adders';
   if ((p && p.manufacturer) || /unit|handler|cassette|console|duct|condenser/i.test(cat) || /heat pump|inverter|battery|module|panels?\b|system/i.test(it.name)) return 'equipment';
@@ -4119,7 +5201,7 @@ function wfAction2(a, wf, kind, rec) {
   if (a.type === 'create_lead') {
     const P = PIPELINES[a.pipeline] || PIPELINES.solar;
     const l = { id: uid(), customerId: c.id, title: wfFill(a.title || '{{title}}', kind, rec), division: P.division || rec.division || 'solar', pipeline: P.marketing ? '' : (a.pipeline || ''), stage: a.stage || P.entry, stageAt: iso(new Date()), value: num(a.value), source: srcEN(rec.source || c.source || 'Repeat customer'), createdAt: iso(new Date()), next: ymd(addDays(new Date(), 1)), notes: `Created by workflow “${wf.name}”` };
-    db.leads.unshift(l); emit('lead.created', 'lead', l); return;
+    nxRoute(l);db.leads.unshift(l); emit('lead.created', 'lead', l); return;
   }
   if (a.type === 'notify') {
     const text = wfFill(a.text, kind, rec); toast('⚡ ' + text);
@@ -4158,6 +5240,9 @@ async function wfTick() {
   if (wfTicking || !db || !db.enrollments) return; wfTicking = true; let n = 0;
   try {
     for (const en of db.enrollments.filter(e => e.status === 'waiting' && e.waitUntil && new Date(e.waitUntil).getTime() <= Date.now())) {
+      if (!db.workflows.some(w => w.id === en.wfId && w.active)) continue;
+      // The server has the inbound queue. Offline expiry must not choose a false NO.
+      if (cloud.on && String(en.waitKey || '').endsWith('#r')) continue;
       if (cloud.on) { try { const { data: mine } = await cloud.sb.rpc('opsboss_lock', { p_key: `enr:${en.id}:${en.waitKey}:${en.waitUntil}` }); if (!mine) continue; } catch (e) { continue; } }
       wfAdvance(en); n++;
     }
@@ -4323,7 +5408,7 @@ ROUTES.workflows = () => {
   const list = db.workflows || [];
   const unused = [...wfTemplates(), ...WF_SEQ_TEMPLATES()].filter(t => !list.some(w => w.name === t.name));
   const stepTxt = st => st.type === 'delay' ? '⏱ ' + wfDelayText(st.delay || {}) : st.type === 'branch' ? `◇ If “${st.branch.label || 'condition'}” → YES ${wfCount(st.branch.yes)} / NO ${wfCount(st.branch.no)} steps` : '⚡ ' + wfActionText(st.action || {});
-  return head('Workflows', 'HubSpot-style automation: enroll records when something happens or when they meet criteria, then run actions, delays and if/then branches until they finish or meet the goal.', `<button class="btn primary" data-act="wfNew">＋ New workflow</button>`) + `
+  return head('Automations', 'Monitor operations, review follow-ups and manage custom workflows.', `<button class="btn primary" data-act="wfNew">＋ New workflow</button>`) + `
   <div class="grid g3">${list.map(w => { const S = wfStats(w), st = wfSteps(w); return `<div class="card" style="${w.active ? '' : 'opacity:.6'}"><div class="card-h"><h3>⚡ ${esc(w.name)}</h3><button class="btn sm ${w.active ? 'ok' : ''}" data-act="wfToggle" data-id="${w.id}">${w.active ? '● Active' : '○ Paused'}</button></div><div class="card-b">
     <div class="small muted b">WHEN</div><div class="mb small">${esc(wfTriggerText(w.trigger))}${(w.filters || []).some(g => g.length) ? ' · with filters' : ''}</div>
     <div class="small muted b">STEPS (${wfCount(st)})</div><ol style="margin:4px 0 10px;padding-left:18px">${st.slice(0, 5).map(x => `<li class="small" style="margin-bottom:3px">${esc(stepTxt(x))}</li>`).join('')}${st.length > 5 ? `<li class="small muted">+${st.length - 5} more</li>` : ''}</ol>
@@ -4348,9 +5433,9 @@ const WF_SEQ_TEMPLATES = () => [
 ACT.wfFromTpl2 = el => { const t = [...wfTemplates(), ...WF_SEQ_TEMPLATES()].find(x => x.name === el.dataset.name); if (!t) return; const w = { id: uid(), ...JSON.parse(JSON.stringify(t)), active: false, createdAt: iso(new Date()), runs: 0, lastRun: null }; if (w.actions) { w.steps = w.actions.map(a => ({ id: uid(), type: 'action', action: a })); delete w.actions; } db.workflows.unshift(w); save(); state.wfDraft = null; location.hash = '#/workflow/' + w.id; toast('Template added (paused) — review it and click Save & turn on'); };
 
 /* ═════════════ PIPELINE v2: tablero + tabla, filtros, vistas guardadas, panel lateral ═════════════ */
-const PV = () => (state.pv = state.pv || { view: 'board', q: '', owner: '', src: '', age: '', task: '', created: '', activity: '', close: '', sort: 'age', dir: -1, open: '', more: {}, rows: 200, filters: true, adv: false });
+const PV = () => (state.pv = state.pv || { view: 'board', q: '', owner: '', src: '', age: '', task: '', created: '', activity: '', close: '', sort: 'age', dir: -1, open: '', more: {}, rows: 200, filters: false, adv: false });
 try { const v = localStorage.getItem('opsboss.pv.view'); if (v) PV().view = v; } catch (e) { /* ignore */ }
-const PV_KEYS = ['q', 'owner', 'src', 'age', 'task', 'created', 'activity', 'close'];
+const PV_KEYS = ['focus','q', 'owner', 'src', 'age', 'task', 'created', 'activity', 'close'];
 const pvViews = () => { try { return JSON.parse(localStorage.getItem('opsboss.pviews') || '[]'); } catch (e) { return []; } };
 const pvSaveViews = v => { try { localStorage.setItem('opsboss.pviews', JSON.stringify(v)); } catch (e) { /* ignore */ } };
 const daysIn = l => Math.max(0, Math.floor((Date.now() - new Date(l.stageAt || l.createdAt || Date.now()).getTime()) / 864e5));
@@ -4371,9 +5456,55 @@ function nextStep(l) {
   return null;
 }
 const shortDay = d => d ? new Date(d + 'T12:00').toLocaleDateString('en-US', d.slice(0, 4) === String(new Date().getFullYear()) ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: '2-digit' }) : '';
-function pvFilter(list) {
+function pipeMatch(l,key){
+  if(!key)return true;
+  if(CLOSED.includes(l.stage))return false;
+  if(key==='open')return true;
+  if(key==='ownerless')return !leadOwnerName(l);
+  if(key==='stalled')return ageCls(l)==='bad';
+  const n=nextStep(l);
+  return key==='due'?!!n?.late:key==='today'?n?.due===ymd(new Date()):key==='missing'?!n?.due:true;
+}
+function pipePulse(all,f,leads,P){
+  const scope=pvFilter(all,true),open=scope.filter(l=>pipeMatch(l,'open'));
+  const btn=(key,label,value,kind='')=>`<button type="button" data-act="pipeFocus" data-k="${key}" class="pipeStat ${kind}" aria-pressed="${f.focus===key}"><span>${label}</span><b>${value}</b></button>`;
+  const count=k=>open.filter(x=>pipeMatch(x,k)).length;
+  return `<div class="pipeStats" aria-label="Quick filters">
+    ${btn('open',open.length+' open deals',money(sumBy(open,l=>l.value)))}
+    ${btn('due','Overdue',count('due'),'risk')}${btn('today','Due today',count('today'))}
+    ${btn('missing','No next date',count('missing'))}${btn('ownerless','Unassigned',count('ownerless'))}
+    ${btn('stalled','Past 2× stage limit',count('stalled'),'risk')}
+  </div><div class="pipeGuide"><span aria-live="polite">${leads.length} of ${all.length} deals</span>
+  ${PV_KEYS.some(k=>f[k])?'<button class="hs-link" data-act="pvClear">Clear filters</button>':''}
+  ${f.view==='table'?'':`<select class="inp sm" data-act-input="jumpColumn" aria-label="Jump to stage"><option value="">Jump to stage</option>${P.stages.map(([key,label])=>`<option value="${esc(key)}">${esc(label)} (${leads.filter(l=>l.stage===key).length})</option>`).join('')}</select>`}</div>`;
+}
+ROUTES['finance:after']=()=>{
+ const search=$('#fcSearch');if(!search)return;
+ search.oninput=()=>{let n=0;const q=search.value.trim().toLowerCase();
+   $('[data-fc-name]').forEach(r=>{r.hidden=!r.dataset.fcName.includes(q);if(!r.hidden)n++});
+   $('#fcFound').textContent=n+' projects';
+ };
+};
+ACT.fcFilter=el=>{state.filters.fcKey=el.dataset.k;render();};
+INPUT.fcService=el=>{state.filters.fcService=el.value;state.filters.fcKey='';render();};
+ACT.openProjectDesk=el=>{state.tabs.proj='overview';location.hash='#/job/'+el.dataset.id;};
+ACT.pjMode=el=>{state.filters.projectMode=el.dataset.k;render();};
+ACT.pjFocus=el=>{state.filters.pjFocus=state.filters.pjFocus===el.dataset.k?'':el.dataset.k;render();};
+ACT.pjReset=()=>{state.filters.pjFocus='';state.filters.job='open';state.filters.projectService='all';state.div='all';render();};
+INPUT.pjStatus=el=>{state.filters.job=el.value;state.filters.pjFocus='';render();};
+ACT.pipeFocus=el=>{
+  const f=PV();f.focus=f.focus===el.dataset.k?'':el.dataset.k;f.rows=200;f.open='';render();
+};
+INPUT.jumpColumn=el=>{
+  const stage=$$('#hsBoard .kcol').find(c=>c.dataset.stage===el.value);
+  if(stage)stage.scrollIntoView({block:'nearest',inline:'start'});
+  el.value='';
+};
+
+function pvFilter(list,skipFocus=false){
   const f = PV(), q = f.q.trim().toLowerCase(), qd = q.replace(/\D/g, '');
   return list.filter(l => {
+    if(!skipFocus&&!pipeMatch(l,f.focus))return false;
     if (q && f.qf === 'job') { const j = leadJob(l); if (!j || String(j.number).toLowerCase() !== q && String(j.number).toLowerCase().replace(/^[a-z]+-/, '') !== q.replace(/^[a-z]+-/, '')) return false; }
     else if (q && f.qf === 'addr') { const c = cust(l.customerId); if (![c.address, c.city, c.zip].join(' ').toLowerCase().includes(q)) return false; }
     else if (q) { const c = cust(l.customerId); const hay = [l.title, c.name, c.email, c.address, c.city].join(' ').toLowerCase(); if (!hay.includes(q) && !(qd.length >= 4 && String(c.phone || '').replace(/\D/g, '').includes(qd))) return false; }
@@ -4391,21 +5522,24 @@ function pvCard(l, P) {
   const c = cust(l.customerId), n = nextStep(l), on = leadOwnerName(l), d = daysIn(l), ac = ageCls(l), closed = CLOSED.includes(l.stage);
   const close = (l.f && l.f.installDate) || l.closeDate || '';
   return `<div class="kcard${PV().open === l.id ? ' sel' : ''}${n && n.late ? ' late' : ''}" draggable="true" data-lead="${l.id}">
-    <div class="kc-name"><a href="#/deal/${l.id}" data-act="dealOpen" data-id="${l.id}">${esc(l.title || c.name)}</a></div>
-    <div class="kc-row"><span>Amount:</span> <b>${money(l.value)}</b></div>
+    <div class="kc-name"><a href="#/deal/${l.id}" data-act="dealOpen" data-id="${l.id}">${esc(c.name || l.title)}</a></div>
+    <div class="deal-value"><b>${money(l.value)}</b>${!closed && n?.due ? `<span class="pill ${n.late?'bad':n.due===ymd(new Date())?'warn':''}">${n.late?'Overdue':n.due===ymd(new Date())?'Today':shortDay(n.due)}</span>`:''}</div>
     ${close ? `<div class="kc-row"><span>${l.f && l.f.installDate ? 'Install date' : 'Close date'}:</span> ${shortDay(close)}</div>` : ''}
-    <div class="kc-row kc-assoc" title="Contact">${ico('team')} ${esc(c.name)}</div>
-    ${n ? `<div class="kc-next ${n.late ? 'late' : ''}" title="${esc(n.text)}">${n.late ? '⚠' : '☐'} ${esc(n.text)}${n.due ? ' · ' + shortDay(n.due) : ''}</div>` : ''}
-    ${l.dealId ? `<div class="kc-row"><span>Deal:</span> <a href="#/deal/${l.dealId}" onclick="event.stopPropagation()">${esc((PIPELINES[(db.leads.find(x => x.id === l.dealId) || {}).pipeline] || {}).name || 'Open deal')}</a></div>` : ''}
+    ${l.title&&l.title!==c.name||c.city?`<div class="kc-row kc-assoc">${esc([l.title!==c.name?l.title:"",c.city].filter(Boolean).join(" · "))}</div>`:""}
+    ${closed?'':n?`<div class="kc-next ${n.late?'late':''}" title="${esc(n.text)}">${esc(n.text)}${n.late?' · '+shortDay(n.due):''}</div>`:`<div class="kc-next muted">No follow-up set</div>`}
     ${(() => { const j = closed ? leadJob(l) : null; return j ? `<div class="kc-row"><span>Job:</span> <a href="#/job/${j.id}" onclick="event.stopPropagation()">${esc(j.number)}</a></div>` : ''; })()}
     <div class="kc-foot">${on ? `<span class="kc-own"><span class="avatar xs" title="Assigned to ${esc(on)}">${initials(on)}</span>${esc(on.split(' ')[0])}</span>` : '<span class="kc-own muted"><span class="avatar xs none" aria-hidden="true">?</span>Unassigned</span>'}${P.division ? '' : divPill(l.division)}${closed ? '' : `<span class="age ${ac}" title="${d} days in this stage (limit ${stageLimit(l)})">${d}d in stage</span>`}</div>
     <div class="kc-stagebar"><select class="kc-stage-sel" data-act-input="pvStageSel" data-id="${l.id}" aria-label="Stage for ${esc(l.title || c.name)}">${P.stages.map(([k, v]) => `<option value="${k}" ${l.stage === k ? 'selected' : ''}>${esc(v)}</option>`).join('')}${P.stages.some(x => x[0] === l.stage) ? '' : `<option selected>${esc(leadStageName(l))}</option>`}</select><span class="small muted">Status updated ${ago(l.stageAt || l.createdAt)} ago</span></div>
   </div>`;
 }
 function moveLeadStage(l, to) {
+  if(isSales()&&!myWorkRows().includes(l))return false;
   if (!l || l.stage === to || to === '__other') return false;
   const need = stageNeeds(l, to);
   if (need.length) { stageRulesModal(l, to, need, () => { if (moveLeadStage(l, to)) { render(); toast('Moved to ' + leadStageName(l)); } }); return false; }
+  if(/^(installation|project|job|install) scheduled$/i.test(PIPELINES[leadPipe(l)]?.stages.find(x=>x[0]===to)?.[1]?.trim()||'') && !leadJob(l)?.start && canScheduleDeal()){
+    ACT.scheduleDeal({dataset:{id:l.id,stage:to}});return false;
+  }
   if (to === 'lost') { const r = prompt('Why was this lead lost? (required)'); if (!r || !r.trim()) return false; l.lostReason = r.trim(); }
   const from = leadStageName(l); l.stage = to; l.stageAt = iso(new Date());
   l.history = [{ ts: iso(new Date()), by: me(), text: `Stage ${from} → ${leadStageName(l)}` }, ...(l.history || [])].slice(0, 120);
@@ -4432,16 +5566,16 @@ function pvHeader(pk, P, all, leads) {
   const open = leads.filter(l => !CLOSED.includes(l.stage)), stale = open.filter(l => ageCls(l) === 'bad').length, lateN = open.filter(l => { const n = nextStep(l); return n && n.late; }).length;
   const pipes = Object.entries(PIPELINES).map(([k, v]) => [k, v.name, db.leads.filter(l => k === 'marketing' || !v.division ? divOK(l) : true).filter(l => leadPipe(l) === k && !CLOSED.includes(l.stage)).length]);
   return `<div class="hs-head">
-    <div class="hs-row1"><h1 class="hs-title">Pipeline <span class="muted">·</span> ${esc(P.name)}</h1>
+    <div class="hs-row1"><h1 class="hs-title">Pipeline <span class="pipePick"><select class="hs-btn hs-pipe" data-act-input="pvPipe" aria-label="Change pipeline" title="Change pipeline">${pipes.map(([k, n, c]) => `<option value="${esc(k)}" ${k === pk ? 'selected' : ''}>${esc(n)} (${c})</option>`).join('')}</select></span></h1>
       <div class="row" style="gap:8px"><div class="hs-menu"><button class="hs-icon" data-act="hsMenu" data-m="more" title="More" aria-label="More">${ico('more')}</button>${state.hsMenu === 'more' ? `<div class="hs-dd">${canEditSettings() ? '<a href="#/pipelinesEdit">Edit pipelines & stages</a>' : ''}<button data-act="pvExport">Export these deals (CSV)</button>${['owner', 'admin'].includes(cloud.role) || !cloud.on ? '<a href="#/settings">Import from HubSpot…</a>' : ''}</div>` : ''}</div>
-      <div class="hs-menu">${canEditSettings() ? `<a class="btn" href="#/pipelinesEdit">${ico('edit')} Edit stages</a>` : ''}<button class="btn primary hs-add" data-act="hsMenu" data-m="add" aria-haspopup="menu">${ico('plus')} New deal</button>${state.hsMenu === 'add' ? `<div class="hs-dd right"><button data-act="newLead" data-pipe="${pk}">Create deal</button>${['owner', 'admin'].includes(cloud.role) || !cloud.on ? '<a href="#/settings">Import from HubSpot</a>' : ''}</div>` : ''}</div></div></div>
+      <div class="hs-menu">${canEditSettings() ? `<a class="btn" href="#/pipelinesEdit">${ico('edit')} Edit stages</a>` : ''}<button class="btn primary hs-add" data-act="hsMenu" data-m="add" aria-haspopup="menu">${ico('plus')} Create New Opportunity</button>${state.hsMenu === 'add' ? `<div class="hs-dd right"><button data-act="newLead" data-pipe="${pk}">Create deal</button>${['owner', 'admin'].includes(cloud.role) || !cloud.on ? '<a href="#/settings">Import from HubSpot</a>' : ''}</div>` : ''}</div></div></div>
     <div class="hs-tabs"><button class="hs-tab ${!active ? 'on' : ''}" data-act="pvClear">All deals</button>${views.map(v => `<span class="hs-tab ${cur === v ? 'on' : ''}"><button data-act="pvApplyView" data-name="${esc(v.name)}">${esc(v.name)}</button><button class="x" data-act="pvDelView" data-name="${esc(v.name)}" title="Delete view">×</button></span>`).join('')}<button class="hs-tab add" data-act="pvSaveView" title="Save the current filters as a view">＋</button></div>
     <div class="hs-row3">
-      <select class="hs-btn hs-qf" data-act-input="pvQf" aria-label="Search in">${[['name', 'Customer name'], ['job', 'Job # (exact)'], ['addr', 'Address']].map(([k, v]) => `<option value="${k}" ${(f.qf || 'name') === k ? 'selected' : ''}>${v}</option>`).join('')}</select><input class="inp hs-search" id="pvQ" placeholder="${{ job: 'Job number, e.g. J-1042', addr: 'Street, town or ZIP' }[f.qf] || 'Search ( / )'}" value="${esc(f.q)}" aria-label="Search deals">
+      <select class="hs-btn hs-qf" data-act-input="pvQf" aria-label="Search in">${[['name', 'Customer name'], ['job', 'Job # (exact)'], ['addr', 'Address']].map(([k, v]) => `<option value="${k}" ${(f.qf || 'name') === k ? 'selected' : ''}>${v}</option>`).join('')}</select><input class="inp hs-search" id="pvQ" placeholder="${{ job: 'Job number, e.g. J-1042', addr: 'Street, town or ZIP' }[f.qf] || 'Name, phone or email'}" value="${esc(f.q)}" aria-label="Search deals">
       <button class="hs-btn ${f.filters ? 'on' : ''}" data-act="pvToggle" data-k="filters">${ico('filter')} Filter${PV_KEYS.filter(k => k !== 'q' && f[k]).length ? ` (${PV_KEYS.filter(k => k !== 'q' && f[k]).length})` : ''}</button>
       <select class="hs-btn" data-act-input="pvSortSel" title="Sort by">${PV_SORTS.map(([k, t, d]) => `<option value="${k}|${d}" ${f.sort === k && f.dir === d ? 'selected' : ''}>⇅ Sort by: ${t}</option>`).join('')}${PV_SORTS.some(([k, , d]) => f.sort === k && f.dir === d) ? '' : `<option selected>⇅ Sort by: ${esc((PV_SORTS.find(x => x[0] === f.sort) || [, f.sort])[1])} (${f.dir > 0 ? '↑' : '↓'})</option>`}</select>
       <div class="hs-right">
-        <select class="hs-btn hs-pipe" data-act-input="pvPipe" title="Pipeline">${pipes.map(([k, n, c]) => `<option value="${k}" ${k === pk ? 'selected' : ''}>${esc(n)} (${c})</option>`).join('')}</select>
+
         <div class="hs-seg"><button data-act="pvView" data-v="board" class="${f.view === 'board' ? 'on' : ''}" title="Board view" aria-label="Board view">${ico('pipeline')}</button><button data-act="pvView" data-v="table" class="${f.view === 'table' ? 'on' : ''}" title="Table view" aria-label="Table view">${ico('menu')}</button></div>
         ${canEditSettings() ? `<a class="hs-icon" href="#/pipelinesEdit" title="Pipeline settings" aria-label="Pipeline settings">${ico('settings')}</a>` : ''}
         <button class="hs-icon" data-act="pvToggle" data-k="filters" title="${f.filters ? 'Hide' : 'Show'} filters">${f.filters ? '⌃' : '⌄'}</button>
@@ -4457,7 +5591,7 @@ function pvHeader(pk, P, all, leads) {
       <button class="hs-link" data-act="pvToggle" data-k="adv">⏷ Advanced filters</button>
       ${active ? '<button class="hs-link" data-act="pvClear">Clear all</button>' : ''}
     </div>` : ''}
-    <div class="hs-sum small">${open.length} open${leads.length !== all.length ? ` (filtered from ${all.filter(l => !CLOSED.includes(l.stage)).length})` : ''} · ${money(open.reduce((s2, l) => s2 + num(l.value), 0))} in play${stale ? ` · <span class="down">${stale} stuck (2× stage limit)</span>` : ''}${lateN ? ` · <span class="down">${lateN} overdue next steps</span>` : ''}</div>
+    ${pipePulse(all,f,leads,P)}
   </div>`;
 }
 function pvTable(pk, P, leads) {
@@ -4484,17 +5618,19 @@ function pvDrawer() {
   return `<div class="pv-scrim" data-act="pvClose"></div><aside class="pv-drawer" role="dialog" aria-label="Deal preview">
     <div class="pv-dh"><div style="min-width:0"><div class="small muted">${esc(P.name)}</div><h3>${esc(c.name)}</h3><div class="small">${esc(l.title)}</div></div><div class="row" style="gap:6px"><button class="btn sm" data-act="dealOpen" data-id="${l.id}">Open record ↗</button><button class="btn sm ghost" data-act="pvClose" aria-label="Close">✕</button></div></div>
     <div class="pv-db">
+      ${dealOperations(l,true)}
       <div class="pv-kpis"><div><div class="l">Value</div><div class="b">${money(l.value)}</div></div><div><div class="l">In stage</div><div class="b"><span class="age ${ageCls(l)}">${daysIn(l)} day${daysIn(l) === 1 ? '' : 's'}</span></div></div><div><div class="l">Created</div><div class="b">${l.createdAt ? shortDay(ymd(new Date(l.createdAt))) : '—'}</div></div></div>
       <label class="f">Stage<select class="inp" data-act-input="pvStage" data-id="${l.id}">${P.stages.map(([k, v]) => `<option value="${k}" ${k === l.stage ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>
       <div class="row" style="gap:8px"><label class="f" style="flex:1">Owner<select class="inp" data-act-input="pvOwner" data-id="${l.id}" ${isSales() ? 'disabled title="Assigned by your manager"' : ''}><option value="">${l.owner ? '— Unassigned' : esc(l.ownerName || '— Unassigned')}</option>${db.techs.map(t => `<option value="${t.id}" ${t.id === l.owner ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></label>
       <label class="f" style="flex:1">Next follow-up<input type="date" class="inp" data-act-input="pvNext" data-id="${l.id}" value="${esc(l.next || '')}"></label></div>
       <div class="pv-contact">${c.phone ? `<a class="btn sm" href="tel:${esc(c.phone)}">✆ Call</a><a class="btn sm" href="sms:${esc(c.phone)}">✉ Text</a>` : ''}${c.email ? `<a class="btn sm" href="mailto:${esc(c.email)}">@ Email</a>` : ''}<a class="btn sm" href="#/customer/${c.id}">Customer ↗</a></div>
       <div class="small muted">${[c.phone, c.email, [c.address, c.city].filter(Boolean).join(', ')].filter(Boolean).map(esc).join(' · ') || 'No contact details'}${on ? ` · Owner: ${esc(on)}` : ''} · Source: ${esc(srcEN(l.source) || '—')}</div>
-      ${pvDetails(l, P)}
-      ${docsCard('lead', l, true)}
+
+
       <h4>Open tasks <span class="muted">${tasks.length}</span></h4>
       ${tasks.map(t => `<label class="check pv-task ${t.due && t.due < ymd(new Date()) ? 'late' : ''}"><input type="checkbox" data-act="pvTaskDone" data-id="${t.id}"><span>${esc(t.title)}${t.due ? ` <span class="small muted">· ${shortDay(t.due)}</span>` : ''}</span></label>`).join('') || '<div class="small muted">No open tasks.</div>'}
       <form class="row pv-add" id="pvTaskForm"><input class="inp" name="t" placeholder="New task…" style="flex:1"><input class="inp" type="date" name="d" value="${ymd(addDays(new Date(), 1))}" style="width:auto"><button class="btn sm">Add</button></form>
+<details class="mt"><summary>Project details &amp; documents</summary>      ${pvDetails(l, P)}      ${docsCard('lead', l, true)}</details>
       <h4>Notes & activity</h4>
       <form id="pvNoteForm"><textarea class="inp" name="n" rows="2" placeholder="Log a note, call outcome…"></textarea><div class="row mt" style="justify-content:flex-end"><button class="btn sm primary">Log note</button></div></form>
       ${l.notes ? `<div class="pv-hist"><div class="small muted">Description</div><div class="small" style="white-space:pre-wrap">${esc(l.notes)}</div></div>` : ''}
@@ -4518,7 +5654,7 @@ ROUTES.pipeline = () => {
   }).map((h, i) => (colHtml[colsDef[i][0]] = h)).join('');
   // Tablero al estilo HubSpot: todas las etapas abiertas en una fila con desplazamiento lateral.
   const body = f.view === 'table' ? pvTable(pk, P, leads) : `<div class="kanban hs" id="hsBoard">${cols}</div>`;
-  return pvHeader(pk, P, all, leads) + body + pvDrawer();
+  return '<section class="pipeDesk">'+pvHeader(pk, P, all, leads) + bulkBtn('leads',leads) + (cloud.on && cloud.role==='sales'?'<a class="btn sm mb" href="#/mycomm">My commissions · Owed &amp; paid</a>':'') + (leads.length?body:'<div class="card empty">'+(all.length?'No matching deals. <button class="btn sm" data-act="pvClear">Clear filters</button>':'No deals in this pipeline yet.')+'</div>')+'</section>'+pvDrawer();
 };
 ROUTES['pipeline:after'] = () => {
   $$('[data-lead]').forEach(el => {
@@ -4533,7 +5669,7 @@ ROUTES['pipeline:after'] = () => {
   });
   const q = $('#pvQ'); if (q) q.oninput = () => { clearTimeout(q._t); q._t = setTimeout(() => { PV().q = q.value; PV().rows = 200; const pos = q.selectionStart; render(); const n = $('#pvQ'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } }, 250); };
   const lead = db.leads.find(x => x.id === PV().open);
-  const tf = $('#pvTaskForm'); if (tf && lead) tf.onsubmit = ev => { ev.preventDefault(); const t = tf.t.value.trim(); if (!t) return; db.tasks.unshift({ id: uid(), title: t, due: tf.d.value, assignee: lead.owner || '', done: false, customerId: lead.customerId, link: { kind: 'lead', id: lead.id }, createdAt: iso(new Date()) }); save(); render(); toast('Task added'); };
+  const tf = $('#pvTaskForm'); if (tf && lead) tf.onsubmit = ev => { ev.preventDefault();if(nxMarketing(lead))return toast("Tasks are for operations only"); const t = tf.t.value.trim(); if (!t) return; db.tasks.unshift({ id: uid(), title: t, due: tf.d.value, assignee: lead.owner || '', done: false, customerId: lead.customerId, link: { kind: 'lead', id: lead.id }, createdAt: iso(new Date()) }); save(); render(); toast('Task added'); };
   const nf = $('#pvNoteForm'); if (nf && lead) nf.onsubmit = ev => { ev.preventDefault(); const t = nf.n.value.trim(); if (!t) return; lead.history = [{ ts: iso(new Date()), by: me(), text: t }, ...(lead.history || [])].slice(0, 120); save(); render(); toast('Note logged'); };
 };
 Object.assign(ACT, {
@@ -4560,7 +5696,7 @@ Object.assign(ACT, {
   pvTaskDone: el => { const t = db.tasks.find(x => x.id === el.dataset.id); if (!t) return; t.done = true; t.doneAt = iso(new Date()); const l = db.leads.find(x => x.id === PV().open); if (l) l.history = [{ ts: iso(new Date()), by: me(), text: `Task done: ${t.title}` }, ...(l.history || [])].slice(0, 120); save(); render(); toast('Task completed'); },
 });
 Object.assign(INPUT, {
-  pvPipe: el => { state.filters.pipe = el.value; PV().more = {}; render(); },
+  pvPipe: el => { state.filters.pipe = el.value; PV().focus=PV().open=""; PV().more = {}; render(); },
   pvSortSel: el => { const [k, d] = el.value.split('|'); if (!d) return; PV().sort = k; PV().dir = +d; render(); },
   pvSet: el => { PV()[el.dataset.k] = el.value; PV().rows = 200; render(); },
   pvStage: el => { const l = db.leads.find(x => x.id === el.dataset.id); if (!moveLeadStage(l, el.value)) { render(); return; } render(); toast('Moved to ' + leadStageName(l)); },
@@ -4664,7 +5800,7 @@ function docsCard(kind, rec, compact) {
 }
 const docRec = (kind, id) => kind === 'lead' ? db.leads.find(x => x.id === id) : db.jobs.find(x => x.id === id);
 async function docUpload(input) {
-  const kind = input.dataset.docUpload, rec = docRec(kind, input.dataset.id); if (!rec) return;
+  const kind = input.dataset.docUpload, rec = docRec(kind, input.dataset.id); if(compactRole()&&(!isSales()||kind!=="lead"||!myWorkRows().includes(rec)))return; if (!rec) return;
   if (!cloud.on) { toast('Sign in to upload documents'); input.value = ''; return; }
   const files = [...input.files]; input.value = '';
   await docUploadFiles(kind, rec, files, input.dataset.docCat || '');
@@ -4685,7 +5821,7 @@ async function docUploadFiles(kind, rec, files, cat) {
 }
 document.addEventListener('change', e => { const i = e.target.closest('[data-doc-upload]'); if (i) docUpload(i); });
 Object.assign(ACT, {
-  docOpen: async el => { const rec = docRec(el.dataset.kind, el.dataset.id), d = rec && (rec.docs || []).find(x => x.id === el.dataset.doc); if (!d) return; if (!cloud.on) { toast('Sign in to open documents'); return; } const w = window.open('', '_blank'); const { data, error } = await cloud.sb.storage.from('opsboss-photos').createSignedUrl(d.path, 600); if (error || !data) { if (w) w.close(); toast(error ? error.message : 'Could not open'); return; } if (w) w.location = data.signedUrl; else location.href = data.signedUrl; },
+  docOpen: async el => { const rec = docRec(el.dataset.kind, el.dataset.id), d = rec && (rec.docs || []).find(x => x.id === el.dataset.doc); if(!d||isSales()&&(el.dataset.kind!=='lead'||!myWorkRows().includes(rec)||!d.type?.startsWith('image/')))return; if (!cloud.on) { toast('Sign in to open documents'); return; } const w = window.open('', '_blank'); const { data, error } = await cloud.sb.storage.from('opsboss-photos').createSignedUrl(d.path, 600); if (error || !data) { if (w) w.close(); toast(error ? error.message : 'Could not open'); return; } if (w) w.location = data.signedUrl; else location.href = data.signedUrl; },
   docDel: el => { const rec = docRec(el.dataset.kind, el.dataset.id), d = rec && (rec.docs || []).find(x => x.id === el.dataset.doc); if (!d) return;
     confirmDlg(`Delete “${esc(d.name)}”?`, async () => { if (cloud.on) { const { error } = await cloud.sb.storage.from('opsboss-photos').remove([d.path]); if (error) { toast(error.message); return; } } rec.docs = rec.docs.filter(x => x.id !== d.id); save(); render(); toast('Document deleted'); }); },
 });
@@ -4803,10 +5939,10 @@ Object.assign(ACT, {
   gcalConnect: async el => {
     if (el) { el.disabled = true; el.dataset.t = el.innerHTML; el.textContent = 'Opening Google…'; }
     const ret = (location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]) || 'settings';
-    try { const r = await gcalCall('connect', { ret }); location.href = r.url; }
+    try { const r = await gcalCall('connect', { ret: ['calendar','calappts'].includes(ret)?'schedule':ret }); location.href = r.url; }
     catch (e) { toast(/not_configured|GOOGLE_CLIENT/.test(e.message) ? 'Google Calendar isn’t switched on for Tasquill yet' : e.message); if (el) { el.disabled = false; el.innerHTML = el.dataset.t; } }
   },
-  gcalDisconnect: () => confirmDlg('Disconnect your Google Calendar? Events already copied stay in Google.', async () => { try { await gcalCall('disconnect'); gcalState = null; toast('Google Calendar disconnected'); gcalStatus(true); } catch (e) { toast(e.message); } }),
+  gcalDisconnect: () => confirmDlg('Disconnect your Google Calendar? Events already copied stay in Google.', async () => { try { await gcalCall('disconnect'); gcalState = null; gcalBusy.key=''; personalGoogle(); toast('Google Calendar disconnected'); gcalStatus(true); } catch (e) { toast(e.message); } }),
   gcalSync: async el => {
     el.disabled = true;
     try { const r = await gcalCall('sync'); const txt = (r.people || []).map(p => p.error ? `${p.name}: ${p.error}` : `${p.name}: ${p.made} new, ${p.changed} updated, ${p.removed} taken off`).join(' · '); toast(txt || 'Nothing to sync'); gcalState = null; gcalStatus(true); }
@@ -4831,7 +5967,7 @@ async function gcalOverlay() {
 }
 
 /* ═════════════ Paquetes de fotos por tipo (site survey, solar, HVAC, roofing) ═════════════ */
-const PHOTO_PACKS = { survey: 'Site survey', solar: 'Solar install', hvac: 'HVAC install', roofing: 'Roofing' };
+const PHOTO_PACKS = { survey: 'Site survey', solar: 'Solar install', hvac: 'HVAC install', roofing: 'Roofing', electrical:'Electrical' };
 PHOTO_DEFAULTS.survey = PHOTO_DEFAULTS.survey || [
   'Front of house (address visible)',
   'Roof — each plane / array area',
@@ -4846,14 +5982,16 @@ PHOTO_DEFAULTS.survey = PHOTO_DEFAULTS.survey || [
   '? Ductwork / air handler',
 ];
 const shotPack = (j, s) => s.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar');
-// Paquetes que se ofrecen en un proyecto: site survey, solar y HVAC siempre; roofing si es de techo o ya tiene fotos.
-const photoPacksFor = j => Object.keys(PHOTO_PACKS).filter(k => k !== 'roofing' || j.division === 'roofing' || (j.reqPhotos || []).some(s => shotPack(j, s) === 'roofing'));
-const photoPackOf = j => { const p = (state.tabs.ppack || {})[j.id]; return p && PHOTO_PACKS[p] ? p : (PHOTO_PACKS[j.division] ? j.division : 'survey'); };
+// Preserve existing photos and explicitly selected survey work.
+const photoPacksFor = j => Object.keys(PHOTO_PACKS).filter(k =>
+  k === j.division || (j.projectService==='combined' && ['solar','roofing'].includes(k)) || (k === 'survey' && (j.division === 'solar' || !PHOTO_PACKS[j.division] || j.jobTypes?.includes('Site survey'))) ||
+  (j.reqPhotos || []).some(s => shotPack(j, s) === k));
+const photoPackOf = j => { const p = (state.tabs.ppack || {})[j.id]; return p && photoPacksFor(j).includes(p) ? p : (PHOTO_PACKS[j.division] ? j.division : 'survey'); };
 function photoPackTabs(j, cur) {
-  return `<div class="tabs mb">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<button data-act="photoPack" data-id="${j.id}" data-v="${k}" class="${k === cur ? 'on' : ''}">${k === 'survey' ? '🏠' : k === 'hvac' ? '❄' : k === 'roofing' ? '🏚' : '☀'} ${PHOTO_PACKS[k]} <span class="muted">${st.shots.length ? `${st.done}/${st.total}` : '—'}</span></button>`; }).join('')}</div>`;
+  return `<div class="tabs mb">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<button data-act="photoPack" data-id="${j.id}" data-v="${k}" class="${k === cur ? 'on' : ''}">${k === 'survey' ? '🏠' : k === 'hvac' ? '❄' : k === 'roofing' ? '🏚' : k==='electrical'?'⚡':'☀'} ${serviceVisit(j) && k === j.division ? 'Service photos' : PHOTO_PACKS[k]} <span class="muted">${st.shots.length ? `${st.done}/${st.total}` : '—'}</span></button>`; }).join('')}</div>`;
 }
 function photoPackSummary(j) {
-  return `<div class="row mt" style="flex-wrap:wrap;gap:6px">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<a class="pill ${st.shots.length ? (st.missing.length ? 'warn' : 'ok') : ''}" href="#/photos/${j.id}" data-act="photoPack" data-id="${j.id}" data-v="${k}" data-go="1">${PHOTO_PACKS[k]} · ${st.shots.length} photo${st.shots.length === 1 ? '' : 's'}${st.shots.length && st.missing.length ? ` · ${st.missing.length} missing` : ''}</a>`; }).join('')}</div>`;
+  return `<div class="row mt" style="flex-wrap:wrap;gap:6px">${photoPacksFor(j).map(k => { const st = photoStatus(j, k); return `<a class="pill ${st.shots.length ? (st.missing.length ? 'warn' : 'ok') : ''}" href="#/photos/${j.id}" data-act="photoPack" data-id="${j.id}" data-v="${k}" data-go="1">${serviceVisit(j) && k === j.division ? 'Service photos' : PHOTO_PACKS[k]} · ${st.shots.length} photo${st.shots.length === 1 ? '' : 's'}${st.shots.length && st.missing.length ? ` · ${st.missing.length} missing` : ''}</a>`; }).join('')}</div>`;
 }
 Object.assign(ACT, {
   photoPack: el => { state.tabs.ppack = state.tabs.ppack || {}; state.tabs.ppack[el.dataset.id] = el.dataset.v; if (el.dataset.go) location.hash = '#/photos/' + el.dataset.id; else render(); },
@@ -4897,9 +6035,11 @@ ROUTES['mycomm:after'] = async () => {
     if (cloud.on) { const { data, error } = await cloud.sb.rpc('opsboss_my_commissions'); if (error) throw error; list = data || []; }
     else list = db.jobs.flatMap(j => commsOf(projInit(j)).filter(c => c.status !== 'void').map(c => ({ ...c, jobId: j.id, number: j.number, title: j.title, customer: cust(j.customerId).name })));
   } catch (e) { box.innerHTML = `<div class="auth-msg bad">${esc(e.message)}</div>`; return; }
-  myCommCache = list; if (!$('#mcBox')) return;
+  list=list.filter(c=>['approved','paid'].includes(c.status));
+  if(box!==$('#mcBox'))return;myCommCache=list;
   const paid = list.filter(c => c.status === 'paid'), owed = list.filter(c => c.status === 'approved'), yr = String(new Date().getFullYear());
   const linked = !cloud.on || cloud.techId;
+  if(isSales()&&linked){box.innerHTML=repCommissionList(owed,paid);return;}
   $('#mcBox').innerHTML = `${linked ? '' : '<div class="auth-msg bad mb">Your login isn’t linked to a Team profile yet — ask an admin to add your email in Team.</div>'}
   <div class="grid g4 mb">${kpi('Earned (all time)', money2(sumBy(list, c => num(c.amount))))}${kpi('Paid to you', money2(sumBy(paid, c => num(c.amount))), `${paid.length} payment${paid.length === 1 ? '' : 's'}`)}${kpi('Owed to you', money2(sumBy(owed, c => num(c.amount))), `${owed.length} project${owed.length === 1 ? '' : 's'}`)}${kpi(`Paid in ${yr}`, money2(sumBy(paid.filter(c => String(c.paidAt || '').startsWith(yr)), c => num(c.amount))))}</div>
   <div class="card"><div class="card-h"><h3>Commission by project</h3></div><div class="table-wrap"><table><thead><tr><th>Project</th><th>Customer</th><th class="right">Commission</th><th>Status</th><th>Approved</th><th>Paid</th></tr></thead><tbody>
@@ -5000,7 +6140,7 @@ function homeSales() {
   const todo = open.filter(l => { const n = leadNext(l); return n && (n.late || n.due === ymd(new Date())); }).sort((a, b) => String((leadNext(a) || {}).due).localeCompare(String((leadNext(b) || {}).due)));
   const stuck = open.filter(l => ageCls(l) === 'bad' && !todo.includes(l)), none = open.filter(l => !leadNext(l));
   const row = l => { const c = cust(l.customerId), n = leadNext(l); return homeRow(`#/pipeline`, `${esc(c.name)} <span class="muted small">· ${money(l.value)}</span>`, `${esc(leadStageName(l))}${n ? ` · ${n.late ? '<span class="down">⚠ ' : ''}${esc(n.text)}${n.due ? ' · ' + shortDay(n.due) : ''}${n.late ? '</span>' : ''}` : ''}`, `<span class="age ${ageCls(l)}">${daysIn(l)}d</span>`).replace('href="#/pipeline"', `href="#/pipeline" data-act="homeDeal" data-id="${l.id}"`); };
-  return head(greet(), 'Your deals, what to do today and your commissions', `<button class="btn primary" data-act="newLead">＋ New deal</button>`) + `
+  return head(greet(), 'Your deals, what to do today and your commissions', `<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>`) + `
   <div class="grid g4 mb">${kpi('Open deals', open.length, money(sumBy(open, l => num(l.value))))}${kpi('To do today', todo.length, todo.filter(leadLate).length ? `<span class="down">${todo.filter(leadLate).length} overdue</span>` : 'on track')}${kpi('Won this month', won.length, money(sumBy(won, l => num(l.value))))}<div class="card kpi"><div class="l">Commissions owed to you</div><div class="v" id="homeComm">…</div><div class="s"><a href="#/mycomm">See details</a></div></div></div>
   <div class="grid g2">${homeList('Do today', todo.map(row), 'Nothing due today 🎉')}${homeList('Stuck too long in their stage', stuck.map(row), 'No stuck deals.')}</div>
   ${none.length ? `<div class="mt">${homeList('Deals without a next step', none.map(row), '')}</div>` : ''}`;
@@ -5012,7 +6152,7 @@ function homeOps() {
   const permits = db.permits.filter(p => ['todo', 'rejected', 'submitted'].includes(p.status));
   const overdue = db.invoices.filter(i => invStatus(i) === 'overdue'), tasks = (db.tasks || []).filter(x => !x.done && !x.archived && x.due && x.due <= t);
   let alerts = []; try { alerts = alertsAll().filter(a => !a.acked && a.sev !== 'info'); } catch (e) { alerts = []; }
-  return head(greet(), 'What needs attention today', `<button class="btn" data-act="newJob">＋ Project</button><button class="btn primary" data-act="newLead">＋ New deal</button>`) + `
+  return head(greet(), 'What needs attention today', `<button class="btn" data-act="newJob">＋ Project</button><button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>`) + `
   <div class="grid g4 mb">${kpi('Jobs today', today.length, `${today.filter(j => j.status === 'completed').length} done`)}${kpi('To schedule', unsched.length, '<a href="#/schedule">Open schedule</a>')}${kpi('Permits in progress', permits.length, `${permits.filter(p => p.status === 'rejected').length} rejected`)}${kpi('Overdue invoices', overdue.length, money(sumBy(overdue, invBal)))}</div>
   <div class="grid g2">
     ${homeList('Today on the schedule', today.map(j => { const c = cust(j.customerId); return homeRow(`#/job/${j.id}`, `${fT(j.start)} — ${esc(c.name)}`, `${esc(j.title)} · ${esc((j.techIds || []).map(x => (tech(x) || {}).name).filter(Boolean).join(', ') || 'unassigned')}`, pill(JOB_ST, j.status)); }), 'No jobs today.')}
@@ -5030,7 +6170,7 @@ function homeOwner() {
   const stuck = open.filter(l => ageCls(l) === 'bad').sort((a, b) => num(b.value) - num(a.value));
   let alerts = []; try { alerts = alertsAll().filter(a => !a.acked && a.sev !== 'info'); } catch (e) { alerts = []; }
   const won = db.leads.filter(l => l.stage === 'won' && String(l.stageAt || '').slice(0, 7) === month);
-  return head(greet(), 'The business at a glance', `<button class="btn primary" data-act="newLead">＋ New deal</button>`) + `
+  return head(greet(), 'The business at a glance', `<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>`) + `
   <div class="grid g4 mb">${kpi('Collected this month', money(paid), `${won.length} deals won · ${money(sumBy(won, l => num(l.value)))}`)}${kpi('Open pipeline', money(sumBy(open, l => num(l.value))), `${open.length} deals`)}${kpi('Jobs this week', installs.length, `${installs.filter(j => j.status === 'completed').length} completed`)}${kpi('Owed to us', money(sumBy(ar, invBal)), overdue.length ? `<span class="down">${money(sumBy(overdue, invBal))} overdue</span>` : 'nothing overdue')}</div>
   <div class="grid g2">
     ${homeList('Needs attention', alerts.map(a => homeRow('#/alerts', esc(a.title || ''), esc(a.text || '').slice(0, 90), `<span class="pill ${a.sev === 'bad' ? 'bad' : 'warn'}">!</span>`)), 'Nothing urgent 🎉', '<a class="btn sm" href="#/mywork">Inbox</a>')}
@@ -5114,10 +6254,92 @@ function custEvents(c) {
     (i.payments || []).forEach(p => add(p.date, 'money', '✓', `Payment received ${money2(num(p.amount))}`, `${i.number || ''}${p.method ? ' · ' + p.method : ''}`, `#/invoice/${i.id}`));
   });
   (db.tasks || []).filter(t => t.customerId === c.id).forEach(t => { if (t.done) add(t.doneAt || t.createdAt, 'talk', '☑', `Done: ${t.title}`, ''); else add(t.createdAt, 'talk', '☐', `Task: ${t.title}`, t.due ? `Due ${shortDay(t.due)}` : ''); });
-  (db.appts || []).filter(a => a.customerId === c.id).forEach(a => add(a.start, 'sales', '📅', `Visit ${a.status === 'cancelled' ? 'cancelled' : 'booked'}`, `${fDay(a.start)} ${fT(a.start)}${a.title ? ' · ' + a.title : ''}`));
+  (db.appts || []).filter(a => a.customerId === c.id).forEach(a => add(a.start, 'sales', '📅', `Visit ${esc(visitLabel(a))}`, `${fDay(a.start)} ${fT(a.start)}${a.title ? ' · ' + a.title : ''}`));
   (db.tickets || []).filter(t => t.customerId === c.id).forEach(t => add(t.createdAt, 'project', '🛠', `Service ticket: ${t.title || t.subject || ''}`, t.status || '', t.id ? `#/ticket/${t.id}` : ''));
   return ev.sort((a, b) => b.ts.localeCompare(a.ts));
 }
+function conversationRows(c,l,personal=false){
+  const rows=[],copies=new Map();
+  const key=x=>JSON.stringify([x.kind,x.by||'',x.text]);
+  if(!l&&c.id)for(const x of c.log||[]){
+    const kind=x.kind==='text'?'sms':x.kind;
+    if(!['sms','call','email'].includes(kind))continue;
+    const row={...x,kind};rows.push(row);
+    const k=key(row);if(!copies.has(k))copies.set(k,[]);copies.get(k).push(row);
+  }
+  for(const d of l?[l]:db.leads.filter(d=>c.id&&d.customerId===c.id)){
+    for(const h of d.history||[]){
+      if(personal&&(!cloud.techId||h.repId!==cloud.techId))continue;
+      const match=/^(Call|Text|Email) · (.*)$/s.exec(h.text||'');
+      if(!match)continue;
+      const row={ts:h.ts,by:h.by,kind:({Call:'call',Text:'sms',Email:'email'})[match[1]],text:match[2],deal:d.title||'Deal'};
+      const copy=!h.repId&&copies.get(key(row))?.find(x=>!x.deal&&Math.abs(Date.parse(x.ts)-Date.parse(h.ts))<1000);
+      if(copy)copy.deal=row.deal;else rows.push(row);
+    }
+  }
+  return rows.sort((a,b)=>Date.parse(b.ts)-Date.parse(a.ts));
+}
+function gmailRefs(c,d){
+  const items=d?d.history||[]:[...(c.log||[]),...db.leads.filter(l=>l.customerId===c.id&&!l.archived).flatMap(l=>l.history||[])];
+  const seen=new Set();
+  return items.filter(h=>h.gmailUser===cloud.user?.id&&h.gmailRef?.customer===c.id&&(!d||h.gmailRef.deal===d.id)).sort((a,b)=>Date.parse(b.ts)-Date.parse(a.ts)).flatMap(h=>{
+    const x=h.gmailRef;
+    if(seen.has(x.thread))return [];
+    seen.add(x.thread);return [x];
+  });
+}
+function gmailPanel(c,d){
+  if(!cloud.on||!c.id||!c.email)return '';
+  return `<div class="card card-b mb" data-incoming="${esc(c.id)}" data-deal="${esc(d?.id||'')}"><div class="row" style="justify-content:space-between"><b>Gmail replies</b><button type="button" class="btn sm" data-act="refreshReplies">Refresh</button></div><div class="small muted" data-reply-list>Open to check for replies</div></div>`;
+}
+async function loadReplies(box){
+  if(!box||!box.isConnected||box.dataset.loading||document.hidden)return;
+  const panel=box.querySelector('[data-reply-list]'),c=cust(box.dataset.incoming),d=box.dataset.deal?dealOf(box.dataset.deal):null;
+  if(!c.id||box.dataset.deal&&!d||isSales()&&(!d||!myWorkRows().includes(d)))return;
+  const identity=driveAccount();
+  const refs=gmailRefs(c,d);
+  box.dataset.loading='yes';
+  try{
+    if(!refs.length){panel.textContent='Replies will appear here for new emails sent through Tasquill Gmail.';return}
+    const r=await connCall('gmail_replies',{refs:refs.slice(0,8)});
+    if(!box.isConnected||identity!==driveAccount())return;
+    if(!r.enabled){panel.innerHTML='<a href="#/integrations">Enable Gmail replies in Settings</a>';return}
+    const messages=[...new Map(r.messages.map(m=>[m.id,m])).values()].sort((a,b)=>b.at-a.at);
+    panel.innerHTML=(r.failed?'<p>Some threads could not be checked. Review your Google connection.</p>':'')+
+      '<p>Latest '+Math.min(8,refs.length)+' threads · Only visible to you</p>'+
+      (messages.map(m=>`<details style="overflow-wrap:anywhere;padding:8px 0"><summary style="cursor:pointer"><b>${esc(m.subject||'Reply')}</b> · ${esc(fDT(m.at))}</summary><p style="white-space:pre-wrap;color:var(--text)">${esc(m.text)}</p><a target="_blank" rel="noopener" href="https://mail.google.com/mail/u/?authuser=${encodeURIComponent(cloud.user.email)}#all/${encodeURIComponent(m.thread)}">View full thread in Gmail</a></details>`).join('')||(!r.failed?'No replies yet.':''));
+  }catch{if(box.isConnected)panel.textContent='Could not check Gmail. Retry or review Settings.'}
+  finally{delete box.dataset.loading}
+}
+function scanReplies(){
+  if(!cloud.on||document.hidden)return;
+  for(const el of document.querySelectorAll('[data-incoming]'))if(!el.closest('details:not([open])'))loadReplies(el);
+}
+document.addEventListener('toggle',ev=>{if(ev.target.open)loadReplies(ev.target.querySelector('[data-incoming]'))},true);
+setInterval(scanReplies,120000);
+function conversationPanel(c,l,personal=false){
+  const rows=conversationRows(c,l,personal),labels={call:'Call',sms:'SMS',email:'Email'};
+  const phone=String(c.phone||'').replace(/[^+0-9]/g,'');
+  const links={call:phone&&'tel:'+phone,sms:phone&&'sms:'+phone,email:c.email&&'mailto:'+encodeURIComponent(c.email).replace('%40','@')};
+  return `<section class="card card-b commPanel">
+    <div class="commActions">${Object.entries(labels).map(([k,label])=>links[k]&&!ctDnd(c,k)?k==='email'&&cloud.on?`<button class="btn sm" data-act="ctEmail" data-id="${esc(c.id)}" data-deal="${esc(l?.id||'')}">Email</button>`:`<a class="btn sm" href="${esc(links[k])}">${label}</a>`:`<span class="small muted">${label} · ${ctDnd(c,k)?'Opted out':'Missing'}</span>`).join('')}
+    ${personal?`<button class="btn sm primary" data-act="repUpdate" data-id="${esc(l.id)}">Log update</button>`:l?'<button class="btn sm primary" data-act="dealCompose" data-k="call">Log activity</button>':'<button class="btn sm primary" data-act="tab" data-t="cust" data-v="timeline">Log in Timeline</button>'}</div>
+    <p class="small muted">Calls and texts open your device apps. ${personal?'Only your updates on this deal.':l?'Showing this deal only.':'Contact and linked deals.'}</p>
+    ${gmailPanel(c,l)}
+    <div class="commActions"><input class="inp" type="search" aria-label="Search communications" placeholder="Search communications"><select class="inp" aria-label="Channel"><option value="">All channels</option><option value="call">Calls</option><option value="sms">SMS</option><option value="email">Email</option></select></div>
+    <p class="small muted" role="status">${rows.length} logged</p>
+    <div class="commRows">${rows.map(x=>`<article data-channel="${x.kind}"><b>${labels[x.kind]}</b> · ${esc(x.by||'Team')} <time>${esc(x.ts?fDT(x.ts):'')}</time>${!l&&x.deal?`<div class="small muted">${esc(x.deal)}</div>`:''}<p>${esc(x.text||'')}</p></article>`).join('')}</div></section>`;
+}
+document.addEventListener('input',e=>{
+  const panel=e.target.closest?.('.commPanel');if(!panel)return;
+  const query=panel.querySelector('input').value.trim().toLowerCase(),kind=panel.querySelector('select').value;
+  let count=0;
+  for(const row of panel.querySelectorAll('[data-channel]')){
+    row.hidden=!!(kind&&row.dataset.channel!==kind)||!row.textContent.toLowerCase().includes(query);
+    if(!row.hidden)count++;
+  }
+  panel.querySelector('[role=status]').textContent=count?count+' logged':'No matching communications';
+});
 function custTimeline(c) {
   const f = (state.tabs.tlf || 'all'), all = custEvents(c), list = all.filter(e => f === 'all' || e.cat === f), cap = state.tabs.tlMore === c.id ? 400 : 60;
   const jobs = db.jobs.filter(j => j.customerId === c.id && j.status !== 'cancelled');
@@ -5136,8 +6358,8 @@ ROUTES.customer = id => {
   const c = byId('customers', id); if (!c) return _custV3(id);
   if (!state.tabs.cust) state.tabs.cust = 'timeline';
   let html = _custV3(id); const on = state.tabs.cust === 'timeline';
-  html = html.replace('<div class="tabs">', `<div class="tabs"><button data-act="tab" data-t="cust" data-v="timeline" class="${on ? 'on' : ''}">🕒 Timeline</button>`);
-  return on ? html + custTimeline(c) : html;
+  html = html.replace('<div class="tabs">', `<div class="tabs"><button data-act="tab" data-t="cust" data-v="timeline" class="${on ? 'on' : ''}">🕒 Timeline</button><button data-act="tab" data-t="cust" data-v="communications" class="${state.tabs.cust==='communications'?'on':''}">Communications</button>`);
+  return on ? html + custTimeline(c) : state.tabs.cust==='communications'?html+conversationPanel(c):html;
 };
 ROUTES['customer:after'] = (prev => id => {
   if (prev) prev(id);
@@ -5180,17 +6402,18 @@ function permitRow(p) {
     <td>${j ? `<a href="#/job/${j.id}">${esc(j.number || '')}</a> · ${esc(cust(j.customerId).name)}` : '—'}</td><td>${esc(p.jurisdiction || '')}${p.number ? `<div class="small muted">#${esc(p.number)}</div>` : ''}</td>
     <td style="min-width:150px">${permitWaiting(p) ? `<div class="small ${late ? 'down b' : ''}">${d} of ~${sla} days${late ? ' · late' : ''}</div><div class="progress"><div style="width:${pct}%;background:${late ? 'var(--bad)' : pct > 75 ? 'var(--warn)' : 'var(--ok)'}"></div></div>` : p.status === 'approved' || p.status === 'passed' ? `<span class="small up">${p.approvedAt ? 'Approved ' + shortDay(p.approvedAt) : 'Approved'}${p.submitted && p.approvedAt ? ` · ${Math.round((parseLocal(p.approvedAt) - parseLocal(p.submitted)) / DAY)} days` : ''}</span>` : '<span class="small muted">—</span>'}</td>
     <td class="small">${fu ? `${shortDay(ymd(new Date(fu.ts)))}: ${esc(fu.text).slice(0, 60)}` : '<span class="muted">—</span>'}${p.nextFollowUp ? `<div class="${p.nextFollowUp <= ymd(new Date()) ? 'down b' : 'muted'}">Next: ${shortDay(p.nextFollowUp)}</div>` : ''}</td>
-    <td><select class="inp sm" data-act-input="permitSt" data-id="${p.id}">${Object.entries(PERMIT_ST).map(([k, v]) => `<option value="${k}" ${p.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></td>
+    <td><select class="inp sm" data-act-input="permitSt" data-id="${p.id}">${Object.entries(PERMIT_ST).map(([k, v]) => `<option value="${k}" ${p.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select>${p.status==='inspection'?`<button class="linkbtn small" data-act="editPermit" data-id="${esc(p.id)}">${p.inspectionDate?esc(fDate(parseLocal(p.inspectionDate))):'Set inspection date'}</button>`:''}</td>
     <td class="right" style="white-space:nowrap">${portalButtons(p.jurisdiction, isUtilityPermit(p))}<button class="btn sm" data-act="permitFollow" data-id="${p.id}" title="Log a follow-up call or email">☎</button><button class="btn sm ghost" data-act="editPermit" data-id="${p.id}" title="Edit">✎</button></td></tr>`;
 }
 ROUTES.permits = () => {
   const list = db.permits.filter(p => { const j = db.jobs.find(x => x.id === p.jobId); return !j || divOK(j); });
   const us = list.filter(p => ['todo', 'rejected'].includes(p.status)), them = list.filter(permitWaiting).sort((a, b) => permitDays(b) / permitSla(b) - permitDays(a) / permitSla(a));
-  const insp = list.filter(p => p.status === 'inspection'), done = list.filter(p => ['approved', 'passed'].includes(p.status) && (!p.approvedAt || daysSince(p.approvedAt) <= 30));
+  const insp = list.filter(p => p.status === 'inspection').sort((a,b)=>String(a.inspectionDate||'').localeCompare(String(b.inspectionDate||''))), done = list.filter(p => ['approved', 'passed'].includes(p.status) && (!p.approvedAt || daysSince(p.approvedAt) <= 30));
   const late = them.filter(permitLate), ta = permitTurnaround(), recent = list.filter(p => p.approvedAt && p.submitted && daysSince(p.approvedAt) <= 90);
   const avg = recent.length ? Math.round(recent.reduce((s, p) => s + (parseLocal(p.approvedAt) - parseLocal(p.submitted)) / DAY, 0) / recent.length) : null;
   const table = (rows, empty) => `<div class="table-wrap"><table><thead><tr><th>Type</th><th>Project</th><th>Town / utility</th><th>Waiting</th><th>Last follow-up</th><th>Status</th><th></th></tr></thead><tbody>${rows.map(permitRow).join('') || `<tr><td colspan="7"><div class="empty">${empty}</div></td></tr>`}</tbody></table></div>`;
   return head('Permits, interconnection & PTO', 'What is waiting on us, what is waiting on the town or utility, and how long each one usually takes', `<button class="btn" data-act="permitSlaEdit">Day limits</button><button class="btn primary" data-act="newPermit">＋ Permit</button>`) + `
+  ${nxSection('permits')}
   <div class="grid g4 mb">${kpi('Waiting on us', us.length, `${us.filter(p => p.status === 'rejected').length} need corrections`)}${kpi('Waiting on town / utility', them.length, late.length ? `<span class="down">${late.length} past the usual time</span>` : 'all within time')}${kpi('Inspections scheduled', insp.length)}${kpi('Avg. days to approval', avg == null ? '—' : avg, 'last 90 days')}</div>
   ${portalDirectory()}<div class="card mb"><div class="card-h"><h3>⚑ Waiting on us <span class="muted small">${us.length}</span></h3><span class="small muted">To submit or correct</span></div>${table(us, 'Nothing to submit.')}</div>
   <div class="card mb"><div class="card-h"><h3>⏳ Waiting on the town / utility <span class="muted small">${them.length}</span></h3><span class="small muted">Sorted by how late they are</span></div>${table(them, 'Nothing waiting.')}</div>
@@ -5218,11 +6441,13 @@ Object.assign(ACT, {
 });
 // Al pasarse del tiempo usual se crea UNA tarea de seguimiento por permiso enviado (sin duplicar entre equipos).
 async function permitSweep() {
+  if(compactRole()||serverFollow())return;
   for (const p of db.permits.filter(permitLate)) {
+    if(p.archived||db.tasks.some(t=>!t.done&&!t.archived&&t.dedupe?.startsWith('esc:permit:'+p.id+':L'))||db.jobs.some(j=>j.id===p.jobId&&(j.archived||j.status==='cancelled')))continue;
     if (p.fuTaskId && (db.tasks || []).some(t => t.id === p.fuTaskId)) continue;
     if (cloud.on) { try { const { data: mine } = await cloud.sb.rpc('opsboss_lock', { p_key: `permit-fu:${p.id}:${p.submitted}` }); if (!mine) continue; } catch (e) { continue; } }
     const j = db.jobs.find(x => x.id === p.jobId), id = uid();
-    db.tasks.unshift({ id, title: `Follow up with ${p.jurisdiction || 'the town'} on the ${p.type} ${/permit/i.test(p.type) ? '' : 'request '}— ${permitDays(p)} days, usually ~${permitSla(p)}`.replace('  ', ' '), due: ymd(new Date()), assignee: '', done: false, customerId: j ? j.customerId : '', link: j ? { kind: 'job', id: j.id } : null, wf: 'Permit follow-up', createdAt: iso(new Date()) });
+    db.tasks.unshift({ id, title: `Follow up with ${p.jurisdiction || 'the town'} on the ${p.type} ${/permit/i.test(p.type) ? '' : 'request '}— ${permitDays(p)} days, usually ~${permitSla(p)}`.replace('  ', ' '), due: ymd(new Date()), assignee: followOwner(p.owner,j?.owner,db.settings.alertRules?.followFallback,db.settings.alertRules?.escalateTo)?.id||'', done: false, customerId: j ? j.customerId : '', link: j ? { kind: 'job', id: j.id } : null, wf: 'Permit follow-up', createdAt: iso(new Date()) });
     p.fuTaskId = id; if (j) hist(j, `⏳ ${p.type} is past the usual ${permitSla(p)} days — follow-up task created`);
     save();
   }
@@ -5416,9 +6641,9 @@ ROUTES.rebates = () => {
   const all = allRebates().filter(({ j }) => divOK(j));
   const todo = all.filter(x => x.r.status === 'todo'), wait = all.filter(x => rebateWaiting(x.r)).sort((a, b) => rebateDays(b.r) / (rebateLimit(b.r) || 1) - rebateDays(a.r) / (rebateLimit(a.r) || 1));
   const paid = all.filter(x => x.r.status === 'paid' && (!x.r.paidAt || daysSince(x.r.paidAt) <= 60)), late = wait.filter(x => rebateLate(x.r)), yr = String(new Date().getFullYear());
-  const owedUs = wait.filter(x => x.r.payee === 'nexis'), ta = rebateTurnaround();
+  const owedUs = wait.filter(x => rebateBalance(x.r)>0), ta = rebateTurnaround();
   return head('Rebates & incentives', 'Mass Save, HEAT Loan, SMART, ConnectedSolutions and more — from application to payment', `<button class="btn" data-act="rebatePrograms">Programs</button>`) + `
-  <div class="grid g4 mb">${kpi('To apply', todo.length)}${kpi('Waiting on programs', wait.length, late.length ? `<span class="down">${late.length} late</span>` : 'all within time')}${canMoney() ? kpi('Owed to us', money(sumBy(owedUs, x => num(x.r.amount))), `${owedUs.length} rebate${owedUs.length === 1 ? '' : 's'}`) : ''}${canMoney() ? kpi(`Received in ${yr}`, money(sumBy(all.filter(x => x.r.status === 'paid' && x.r.payee === 'nexis' && String(x.r.paidAt || '').startsWith(yr)), x => num(x.r.received || x.r.amount)))) : kpi('Customers’ incentives in progress', wait.filter(x => x.r.payee === 'customer').length)}</div>
+  <div class="grid g4 mb">${kpi('To apply', todo.length)}${kpi('Waiting on programs', wait.length, late.length ? `<span class="down">${late.length} late</span>` : 'all within time')}${canMoney() ? kpi('Company rebates pending', money2(sumBy(owedUs, x => rebateBalance(x.r))), `${owedUs.length} rebate${owedUs.length === 1 ? '' : 's'}`) : ''}${canMoney() ? kpi(`Closed rebates received in ${yr}`, money(sumBy(all.filter(x => x.r.status === 'paid' && companyIncentive(x.r) && String(x.r.paidAt || '').startsWith(yr)), x => num(x.r.received)))) : kpi('Customers’ incentives in progress', wait.filter(x => x.r.payee === 'customer').length)}</div>
   <div class="card mb"><div class="card-h"><h3>⚑ To apply <span class="muted small">${todo.length}</span></h3></div>${rebTable(todo, 'Nothing to apply for.')}</div>
   <div class="card mb"><div class="card-h"><h3>⏳ Waiting on the program <span class="muted small">${wait.length}</span></h3><span class="small muted">Applied or approved, not paid yet · sorted by how late</span></div>${rebTable(wait, 'Nothing waiting.')}</div>
   <div class="grid g2"><div class="card"><div class="card-h"><h3>✓ Paid (last 60 days) <span class="muted small">${paid.length}</span></h3></div>${rebTable(paid, 'None yet.')}</div>
@@ -5576,28 +6801,49 @@ function dealEvents(l) {
     else if (/^Document uploaded/.test(t)) add(h.ts, 'files', '📎', t.replace(/^Document uploaded: /, 'Document: '), h.by || '');
     else add(h.ts, 'talk', '📝', `Note${h.by ? ' · ' + h.by : ''}`, t); });
   (db.tasks || []).filter(t => t.link && t.link.kind === 'lead' && t.link.id === l.id).forEach(t => { if (t.done) add(t.doneAt || t.createdAt, 'tasks', '☑', `Done: ${t.title}`, ''); else add(t.createdAt, 'tasks', '☐', `Task: ${t.title}`, t.due ? `Due ${shortDay(t.due)}` : ''); });
-  (db.appts || []).filter(a => a.leadId === l.id).forEach(a => add(a.start, 'talk', '📅', `Visit ${a.status === 'cancelled' ? 'cancelled' : 'booked'}`, `${fDay(a.start)} ${fT(a.start)}`));
+  (db.appts || []).filter(a => a.leadId === l.id).forEach(a => add(a.start, 'talk', '📅', `Visit ${esc(visitLabel(a))}`, `${fDay(a.start)} ${fT(a.start)}`));
   db.estimates.filter(e => e.leadId === l.id || (l.estimateId && e.id === l.estimateId)).forEach(e => { add(e.createdAt, 'stage', '✎', `Estimate ${e.number || ''} created`, e.title); add(e.sentAt, 'stage', '✉', `Estimate ${e.number || ''} sent`, ''); add(e.approvedAt || e.signedAt, 'stage', '✍', `Estimate ${e.number || ''} approved`, ''); });
   return ev.sort((a, b) => b.ts.localeCompare(a.ts));
 }
 function dealStageBar(l, P) {
   const st = P.stages, cur = st.findIndex(s => s[0] === l.stage), open = st.filter(s => !CLOSED.includes(s[0]));
   return `<div class="dsb">${open.map(([k, v]) => { const i = st.findIndex(s => s[0] === k); return `<button class="dsb-step ${i < cur ? 'done' : i === cur ? 'cur' : ''}" data-act="dealStage" data-id="${l.id}" data-to="${k}" title="Move to ${esc(v)}"><span>${esc(v)}</span></button>`; }).join('')}</div>
-    <div class="row small" style="justify-content:space-between;margin-top:6px"><span class="muted">${cur >= 0 ? `Stage ${Math.max(1, open.findIndex(s => s[0] === l.stage) + 1)} of ${open.length}` : esc(leadStageName(l))} · <span class="age ${ageCls(l)}">${daysIn(l)}d in stage</span></span><span>${st.filter(s => CLOSED.includes(s[0])).map(([k, v]) => `<button class="btn sm ${k === 'won' ? 'deal-won' : 'deal-lost'} ${l.stage === k ? 'on' : ''}" data-act="dealStage" data-id="${l.id}" data-to="${k}">${k === 'won' ? '✓' : '✕'} ${esc(v)}</button>`).join(' ')}</span></div>`;
+    <div class="row small" style="justify-content:space-between;margin-top:6px"><span class="muted">${cur >= 0 && !CLOSED.includes(l.stage) ? `Stage ${Math.max(1, open.findIndex(s => s[0] === l.stage) + 1)} of ${open.length}` : esc(leadStageName(l))} · <span class="age ${ageCls(l)}">${daysIn(l)}d in stage</span></span><span>${st.filter(s => CLOSED.includes(s[0])).map(([k, v]) => `<button class="btn sm ${k === 'won' ? 'deal-won' : 'deal-lost'} ${l.stage === k ? 'on' : ''}" data-act="dealStage" data-id="${l.id}" data-to="${k}">${k === 'won' ? '✓' : '✕'} ${esc(v)}</button>`).join(' ')}</span></div>`;
 }
+function linkedQuotePanel(l){
+  if(!l.nexisQuoteId&&!l.nexisDealId)return '';
+  const history=Array.isArray(l.nexisQuoteHistory)?l.nexisQuoteHistory:[];
+  const amount=l.nexisQuoteAmount??l.value;
+  return `<section class="card mb"><div class="card-h"><h3>Nexis Power</h3><span class="pill ${l.nexisQuoteStatus==='signed'?'ok':''}">${esc(l.nexisQuoteStatus||'Linked')}</span></div>
+  <div class="card-b"><div class="dealLine"><b>${money2(amount)}</b>${nexisProposals()?`<a class="btn sm" href="${esc(NEXIS_ROI)}" target="_blank" rel="noopener noreferrer">Command Center ↗</a>`:''}</div>
+  ${history.length?`<details class="mt"><summary>Quote history · ${history.length}</summary>${history.map(h=>`<div class="dealLine"><span>${esc(h.date?fDate(h.date):'—')} ${h.id===l.nexisQuoteId?' · Selected':h.current?' · Current':''}</span><b>${money2(h.amount)}</b></div>`).join('')}</details>`:''}</div></section>`;
+}
+function dealMenu(tab,tasks,files){
+  const items=[['overview','Overview'],['communications','Communications'],['activity','Activity'],['tasks','Tasks · '+tasks],['scope','Proposals & projects'],['files','Files · '+files]];
+  if(canRates())items.push(['costs','Financials']);
+  return '<div class="tabs dealNav">'+items.map(([k,label])=>`<button data-act="tab" data-t="deal" data-v="${k}" aria-pressed="${k===tab}" class="${k===tab?'on':''}">${label}</button>`).join('')+'</div>';
+}
+
 ROUTES.deal = id => {
   const l = dealOf(id); if (!l) return '<div class="empty">Deal not found</div>';
-  const c = cust(l.customerId), P = PIPELINES[leadPipe(l)] || PIPELINES.solar, n = leadNext(l), on = leadOwnerName(l), tab = state.tabs.deal || 'overview', kind = state.tabs.dealKind || 'note';
-  const tasks = leadTasks(l), ev = dealEvents(l), jobs = db.jobs.filter(j => j.customerId === c.id), ests = db.estimates.filter(e => e.customerId === c.id), others = db.leads.filter(x => x.customerId === c.id && x.id !== l.id);
+  const c = cust(l.customerId), P = PIPELINES[leadPipe(l)] || PIPELINES.solar, n = leadNext(l), on = leadOwnerName(l), tab = state.tabs.deal==="costs"&&!canRates()?"overview":state.tabs.deal || 'overview', kind = state.tabs.dealKind || 'note';
+  const tasks=leadTasks(l),ev=dealEvents(l),linkedJob=leadJob(l),
+    jobs=db.jobs.filter(j=>j.customerId===l.customerId&&(j.leadId===l.id||j.id===linkedJob?.id)),
+    ests=db.estimates.filter(e=>e.customerId===l.customerId&&(e.leadId===l.id||(l.estimateId&&e.id===l.estimateId)||e.proposal?.input?.leadId===l.id)),
+    others=db.leads.filter(x=>x.customerId===l.customerId&&x.id!==l.id);
   const lastAct = ev.find(e => e.cat !== 'stage') || ev[0], fil = state.tabs.dealF || 'all', evF = ev.filter(e => fil === 'all' || e.cat === fil);
   const field = (label, inner) => `<div class="df"><div class="df-l">${label}</div><div class="df-v">${inner}</div></div>`;
+  const linkedProposal=db.estimates.find(e=>e.id===l.estimateId && e.customerId===l.customerId && e.proposal?.pub);
   const left = `<div class="card deal-side"><div class="card-b">
-      <div class="deal-id"><span class="deal-av">${initials(c.name)}</span><div style="min-width:0"><div class="deal-title">${esc(l.title || c.name)}</div><a class="small" href="#/customer/${c.id}">${esc(c.name)}</a></div></div>
-      <div class="deal-amt">${money(l.value)}</div><div class="small muted">${esc(P.name)} · <b style="color:var(--text)">${esc(leadStageName(l))}</b></div>
-      <div class="deal-acts">${Object.entries(DEAL_KINDS).map(([k, [ic, lb]]) => `<button class="deal-act ${tab === 'activity' && kind === k ? 'on' : ''}" data-act="dealCompose" data-k="${k}"><span>${ic}</span>${lb}</button>`).join('')}</div>
+
+
+      ${visitTools(l)}
+      ${dealOperations(l,true)}
+
+      <div class="deal-acts">${Object.entries(DEAL_KINDS).filter(([k])=>k!=='task'||!nxMarketing(l)).map(([k, [ic, lb]]) => `<button class="deal-act ${tab === 'activity' && kind === k ? 'on' : ''}" data-act="dealCompose" data-k="${k}"><span>${ic}</span>${lb}</button>`).join('')}</div>
     </div>
-    <details class="deal-about" open><summary>About this deal</summary><div class="card-b" style="padding-top:4px">
-      ${field('Pipeline', `<select class="inp sm" data-act-input="dealPipe" data-id="${l.id}">${Object.entries(PIPELINES).map(([k, v]) => `<option value="${k}" ${leadPipe(l) === k ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select>`)}
+    <details class="deal-about"><summary>About this deal</summary><div class="card-b" style="padding-top:4px">
+      ${nxMarketing(l)?`<button class="btn primary" data-act="nxClose" data-id="${esc(l.id)}">Close won · Choose service</button>`:field('Pipeline', `<select class="inp sm" data-act-input="dealPipe" data-id="${l.id}">${Object.entries(PIPELINES).map(([k, v]) => `<option value="${k}" ${leadPipe(l) === k ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select>`)}
       ${field('Stage', `<select class="inp sm" data-act-input="pvStage" data-id="${l.id}">${P.stages.map(([k, v]) => `<option value="${k}" ${k === l.stage ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`)}
       ${field('Amount', `<input class="inp sm" type="number" data-act-input="dealField" data-id="${l.id}" data-k="value" value="${num(l.value) || ''}">`)}
       ${field('Owner', `<select class="inp sm" data-act-input="pvOwner" data-id="${l.id}" ${isSales() ? 'disabled' : ''}><option value="">${l.owner ? '— Unassigned' : esc(l.ownerName || '— Unassigned')}</option>${db.techs.map(t => `<option value="${t.id}" ${t.id === l.owner ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>`)}
@@ -5611,37 +6857,50 @@ ROUTES.deal = id => {
   </div>`;
   const recent = ev.slice(0, 5);
   const evRow = e => `<div class="tl-item tl-${e.cat === 'files' ? 'files' : e.cat === 'stage' ? 'sales' : 'talk'}"><div class="tl-ic">${e.ic}</div><div class="tl-body"><div class="tl-title">${esc(e.title)}</div>${e.sub ? `<div class="small muted tl-sub">${esc(e.sub)}</div>` : ''}</div><div class="small muted" style="white-space:nowrap">${fDT(e.ts)}</div></div>`;
-  const composer = `<form id="dealForm" class="deal-compose"><div class="deal-ktabs">${Object.entries(DEAL_KINDS).map(([k, [ic, lb]]) => `<button type="button" class="${kind === k ? 'on' : ''}" data-act="dealCompose" data-k="${k}">${ic} ${lb}</button>`).join('')}</div>
+  const composer = `<form id="dealForm" class="deal-compose"><div class="deal-ktabs">${Object.entries(DEAL_KINDS).filter(([k])=>k!=='task'||!nxMarketing(l)).map(([k, [ic, lb]]) => `<button type="button" class="${kind === k ? 'on' : ''}" data-act="dealCompose" data-k="${k}">${ic} ${lb}</button>`).join('')}</div>
       ${kind === 'call' && c.phone ? `<a class="btn sm mb" href="tel:${esc(c.phone)}">✆ Call ${esc(c.phone)}</a>` : ''}${kind === 'sms' && c.phone ? `<a class="btn sm mb" href="sms:${esc(c.phone)}">✉ Open text to ${esc(c.phone)}</a>` : ''}${kind === 'email' && c.email ? `<a class="btn sm mb" href="mailto:${esc(c.email)}">@ Write to ${esc(c.email)}</a>` : ''}
       <textarea class="inp" name="t" rows="3" placeholder="${kind === 'task' ? 'What needs to be done?' : kind === 'note' ? 'Write a note…' : `What happened on the ${DEAL_KINDS[kind][1].toLowerCase()}?`}"></textarea>
       <div class="row mt" style="justify-content:flex-end;gap:8px">${kind === 'task' ? `<input class="inp" type="date" name="d" value="${ymd(addDays(new Date(), 1))}" style="width:auto">` : ''}<button class="btn primary">${kind === 'task' ? 'Create task' : 'Save'}</button></div></form>`;
+  const box = (title, count, body, action = '') => `<details class="card deal-box" open><summary><span>${title} <span class="muted">${count}</span></span>${action}</summary><div class="card-b">${body}</div></details>`;
   const center = `<div class="deal-main">
     <div class="card mb"><div class="card-b">${dealStageBar(l, P)}</div></div>
-    <div class="tabs"><button data-act="tab" data-t="deal" data-v="overview" class="${tab === 'overview' ? 'on' : ''}">Overview</button><button data-act="tab" data-t="deal" data-v="activity" class="${tab === 'activity' ? 'on' : ''}">Activity <span class="muted">${ev.length}</span></button></div>
+    ${dealMenu(tab,tasks.length,(l.docs||[]).length)}
     ${tab === 'overview' ? `
       <div class="card mb deal-next ${n && n.late ? 'late' : ''}"><div class="card-b row" style="justify-content:space-between;gap:10px"><div><div class="small muted">Next step</div><div class="b">${n ? `${n.late ? '⚠ ' : ''}${esc(n.text)}${n.due ? ' · ' + shortDay(n.due) : ''}` : 'No next step yet'}</div></div><button class="btn sm ${n ? '' : 'primary'}" data-act="dealCompose" data-k="task">＋ Task</button></div></div>
-      <div class="grid g4 mb deal-hl">${kpi('Amount', money(l.value))}${kpi('In this stage', `${daysIn(l)}d`, `limit ${stageLimit(l)}d`)}${kpi('Last activity', lastAct ? shortDay(ymd(new Date(lastAct.ts))) : '—', lastAct ? esc(lastAct.title).slice(0, 28) : '')}${kpi('Created', l.createdAt ? shortDay(ymd(new Date(l.createdAt))) : '—', esc(srcEN(l.source) || ''))}</div>
+      <div class="grid g4 mb deal-hl">${kpi('Open tasks',tasks.length)}${kpi('In this stage', `${daysIn(l)}d`, `limit ${stageLimit(l)}d`)}${kpi('Last activity', lastAct ? shortDay(ymd(new Date(lastAct.ts))) : '—', lastAct ? esc(lastAct.title).slice(0, 28) : '')}${kpi('Created', l.createdAt ? shortDay(ymd(new Date(l.createdAt))) : '—', esc(srcEN(l.source) || ''))}</div>
       ${l.notes ? `<div class="card mb"><div class="card-h"><h3>Description</h3></div><div class="card-b small" style="white-space:pre-wrap">${esc(l.notes)}</div></div>` : ''}
       <div class="card"><div class="card-h"><h3>Recent activity</h3><button class="btn sm ghost" data-act="tab" data-t="deal" data-v="activity">See all</button></div><div class="card-b tl">${recent.map(evRow).join('') || '<div class="empty">No activity yet.</div>'}</div></div>`
+    : tab==='communications'?conversationPanel(c,l)
+    : tab==='tasks'?nxMarketing(l)?'<p>Marketing leads do not generate tasks.</p>':`<button class="btn primary mb" data-act="dealCompose" data-k="task">＋ Add task</button>
+    ${box('Open tasks', tasks.length, tasks.map(t => `<label class="check pv-task ${t.due && t.due < ymd(new Date()) ? 'late' : ''}"><input type="checkbox" data-act="dealTaskDone" data-id="${t.id}"><span>${esc(t.title)}${t.due ? ` <span class="small muted">· ${shortDay(t.due)}</span>` : ''}</span></label>`).join('') || '<div class="small muted">No open tasks.</div>')}`
+    : tab==='scope'?`<p class="small muted">Only records linked to this deal appear here.</p>
+      ${linkedProposal && propsOn() && routeAllowed('proposal') ? `<div class="row mb"><a class="btn sm" href="#/proposal/${encodeURIComponent(linkedProposal.id)}">${esc(linkedProposal.number)} · Service details</a><a class="btn sm" href="#/agreement/${encodeURIComponent(linkedProposal.id)}">Contract ↗</a></div>` : ''}
+${linkedQuotePanel(l)}
+    ${box('Proposals', ests.length, ests.map(e => `<a class="home-row" href="#/estimate/${e.id}"><div style="flex:1;min-width:0"><div class="b home-main">${esc(e.number || '')} · ${esc(e.title || '')}</div></div>${pill(EST_ST, e.status)}</a>`).join('') || '<div class="small muted">None yet.</div>', leadPipe(l) !== 'marketing' ? `<button class="btn sm ghost" data-act="pvEst" data-id="${l.id}" title="Create proposal">＋</button>` : '')}
+    ${box('Projects', jobs.length, jobs.map(j => { projInit(j); const f = flowOf(j), i = j.ops.closed ? f.length : Math.max(0, stageIdx(j)), pc = f.length ? Math.round(i / f.length * 100) : 0; return `<a class="home-row" href="#/job/${j.id}" style="display:block"><div class="b small">${esc(j.number || '')} · ${esc(j.title || '')}</div><div class="small muted">${j.ops.closed ? '✓ Complete' : f[i] ? `Step ${i + 1} of ${f.length}: ${esc(f[i][1])}` : ''}</div><div class="progress mt"><div style="width:${pc}%;background:var(--ok)"></div></div></a>`; }).join('') || '<div class="small muted">No project yet.</div>')}`
+    : tab==='files'?`    ${box('Documents', `${dealDocTypes(dealDocDiv(l)).filter(t => (l.docs || []).some(d => d.cat === t)).length}/${dealDocTypes(dealDocDiv(l)).length}`, docsCard('lead', l, true).replace(/<h4>Documents[^<]*<span class="muted">[^<]*<\/span><\/h4>/, ''))}
+${linkedJob&&routeAllowed('photos')?photoPackSummary(linkedJob):''}`
+    : tab==='costs'&&canRates()?`<section class="card card-b mb">${dealOperations(l)}${linkedJob?'':'<p class="muted">Payment tracking starts when a project is linked.</p>'}</section>${dealPriceCard(l)||''}`
     : `<div class="card mb"><div class="card-b">${composer}</div></div>
       <div class="card"><div class="card-b"><div class="tl-filters">${[['all', 'All'], ['talk', 'Notes & calls'], ['tasks', 'Tasks'], ['stage', 'Stages & estimates'], ['files', 'Files']].map(([k, lb]) => `<button class="${fil === k ? 'on' : ''}" data-act="dealFilter" data-v="${k}">${lb}<span class="muted"> ${k === 'all' ? ev.length : ev.filter(e => e.cat === k).length}</span></button>`).join('')}</div><div class="tl">${evF.map(evRow).join('') || '<div class="empty">Nothing here yet.</div>'}</div></div></div>`}
   </div>`;
-  const box = (title, count, body, action = '') => `<details class="card deal-box" open><summary><span>${title} <span class="muted">${count}</span></span>${action}</summary><div class="card-b">${body}</div></details>`;
+
   const right = `<div class="deal-side">
     ${box('Contact', '', `<a class="deal-contact b" href="#/customer/${c.id}"><span class="deal-av sm">${initials(c.name)}</span>${esc(c.name)}</a>${c.phone ? `<a class="deal-cline" href="tel:${esc(c.phone)}"><span>✆</span>${esc(c.phone)}</a>` : ''}${c.email ? `<a class="deal-cline" href="mailto:${esc(c.email)}"><span>@</span>${esc(c.email)}</a>` : ''}${c.address ? `<a class="deal-cline" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([c.address, c.city, c.zip].filter(Boolean).join(', '))}"><span>⌖</span>${esc([c.address, c.city].filter(Boolean).join(', '))}</a>` : ''}${on ? `<div class="small muted mt">Owner: ${esc(on)}</div>` : ''}`)}
-    ${box('Open tasks', tasks.length, tasks.map(t => `<label class="check pv-task ${t.due && t.due < ymd(new Date()) ? 'late' : ''}"><input type="checkbox" data-act="dealTaskDone" data-id="${t.id}"><span>${esc(t.title)}${t.due ? ` <span class="small muted">· ${shortDay(t.due)}</span>` : ''}</span></label>`).join('') || '<div class="small muted">No open tasks.</div>')}
-    ${box('Proposals', ests.length, ests.map(e => `<a class="home-row" href="#/estimate/${e.id}"><div style="flex:1;min-width:0"><div class="b home-main">${esc(e.number || '')} · ${esc(e.title || '')}</div></div>${pill(EST_ST, e.status)}</a>`).join('') || '<div class="small muted">None yet.</div>', leadPipe(l) !== 'marketing' ? `<button class="btn sm ghost" data-act="pvEst" data-id="${l.id}" title="Create proposal">＋</button>` : '')}
-    ${box('Projects', jobs.length, jobs.map(j => { projInit(j); const f = flowOf(j), i = j.ops.closed ? f.length : Math.max(0, stageIdx(j)), pc = f.length ? Math.round(i / f.length * 100) : 0; return `<a class="home-row" href="#/job/${j.id}" style="display:block"><div class="b small">${esc(j.number || '')} · ${esc(j.title || '')}</div><div class="small muted">${j.ops.closed ? '✓ Complete' : f[i] ? `Step ${i + 1} of ${f.length}: ${esc(f[i][1])}` : ''}</div><div class="progress mt"><div style="width:${pc}%;background:var(--ok)"></div></div></a>`; }).join('') || '<div class="small muted">No project yet.</div>')}
-    ${box('Documents', `${dealDocTypes(dealDocDiv(l)).filter(t => (l.docs || []).some(d => d.cat === t)).length}/${dealDocTypes(dealDocDiv(l)).length}`, docsCard('lead', l, true).replace(/<h4>Documents[^<]*<span class="muted">[^<]*<\/span><\/h4>/, ''))}
+
+
+
+
     ${others.length ? box('Other deals', others.length, others.map(o => `<a class="home-row" href="#/deal/${o.id}"><div style="flex:1;min-width:0"><div class="b home-main">${esc(o.title || '')}</div><div class="small muted">${esc(leadStageName(o))}</div></div><b class="small">${money(o.value)}</b></a>`).join('')) : ''}
   </div>`;
-  return `<div class="small muted mb"><a href="#/pipeline" data-act="dealBack" data-pipe="${leadPipe(l)}">← ${esc(P.name)}</a></div><div class="deal-grid">${left}${center}${right}</div>`;
+  return `<section class="dealDesk"><header class="card dealHero"><div><a class="small" href="#/pipeline" data-act="dealBack" data-pipe="${leadPipe(l)}">← ${esc(P.name)}</a><h1>${esc(c.name||l.title)}</h1><div class="small muted">${esc([l.title!==c.name?l.title:"",on||"Unassigned"].filter(Boolean).join(" · "))}</div>${c.id?contactBar(c):""}</div><div class="dealTotal"><span class="pill">${esc(leadStageName(l))}</span><strong>${money(l.value)}</strong><button class="btn sm" data-act="pvEdit" data-id="${l.id}">Edit deal</button></div></header><div class="recordGrid">${center}<aside>${left}${right}</aside></div></section>`;
 };
 ROUTES['deal:after'] = id => {
+  const bar=$(".dealDesk .dsb"),current=$(".dealDesk .dsb-step.cur");if(current&&bar)bar.scrollLeft=current.getBoundingClientRect().left-bar.getBoundingClientRect().left-40;
   const l = dealOf(id), f = $('#dealForm'); if (!l || !f) return;
   f.onsubmit = ev => {
     ev.preventDefault(); const t = f.t.value.trim(); if (!t) return; const kind = state.tabs.dealKind || 'note', c = cust(l.customerId), by = (tech(cloud.techId) || {}).name || me();
-    if (kind === 'task') { db.tasks.unshift({ id: uid(), title: t, due: f.d ? f.d.value : ymd(new Date()), assignee: l.owner || cloud.techId || '', done: false, customerId: l.customerId, link: { kind: 'lead', id: l.id }, createdAt: iso(new Date()) }); toast('Task created'); }
+    if (kind === 'task') { if(nxMarketing(l))return toast("Tasks are for operations only");db.tasks.unshift({ id: uid(), title: t, due: f.d ? f.d.value : ymd(new Date()), assignee: l.owner || cloud.techId || '', done: false, customerId: l.customerId, link: { kind: 'lead', id: l.id }, createdAt: iso(new Date()) }); toast('Task created'); }
     else {
       const lbl = { call: 'Call', sms: 'Text', email: 'Email' }[kind];
       l.history = [{ ts: iso(new Date()), by, text: lbl ? `${lbl} · ${t}` : t }, ...(l.history || [])].slice(0, 120);
@@ -5657,7 +6916,7 @@ Object.assign(ACT, {
   dealStage: el => { const l = dealOf(el.dataset.id); if (l && moveLeadStage(l, el.dataset.to)) { render(); toast('Moved to ' + leadStageName(l)); } },
   dealTaskDone: el => { const t = db.tasks.find(x => x.id === el.dataset.id); if (!t) return; t.done = true; t.doneAt = iso(new Date()); save(); render(); toast('Task completed'); },
   dealBack: el => { state.filters.pipe = el.dataset.pipe; PV().open = ''; location.hash = '#/pipeline'; },
-  dealOpen: el => { PV().open = ''; location.hash = '#/deal/' + el.dataset.id; },
+  dealOpen: el => { state.tabs.deal='overview';state.tabs.dealF='all';PV().open = ''; location.hash = '#/deal/' + el.dataset.id; },
 });
 Object.assign(INPUT, {
   dealField: el => { const l = dealOf(el.dataset.id); if (!l) return; const k = el.dataset.k, v = k === 'value' ? num(el.value) : el.value; if (l[k] === v) return; l[k] = v; l.history = [{ ts: iso(new Date()), by: (tech(cloud.techId) || {}).name || me(), text: `${{ value: 'Amount', closeDate: 'Close date', source: 'Source' }[k] || k} → ${k === 'value' ? money(v) : v || '—'}` }, ...(l.history || [])].slice(0, 120); save(); render(); },
@@ -5680,34 +6939,119 @@ const tdDue = due => { if (!due) return ''; const n = tdDays(due); return n < 0 
 const tdBtn = (label, attrs, primary) => `<button class="btn sm ${primary ? 'primary' : ''}" ${attrs}>${label}</button>`;
 const tdLink = (label, href, primary, ext) => `<a class="btn sm ${primary ? 'primary' : ''}" href="${href}"${ext ? ' target="_blank" rel="noopener"' : ''}>${label}</a>`;
 const techName = id => (tech(id) || {}).name || '';
+const proposalViews=new WeakMap();
+let proposalReadBusy=false, proposalReadAfter=0;
+function proposalOpened(e,links) {
+  const sent=Date.parse(e.emails?.slice(-1)[0]?.at || e.sentAt);
+  return links.reduce((last,x)=>{
+    const at=Date.parse(x.last_viewed_at);
+    return x.record_id===e.id && !x.revoked && at>=sent && at<=Date.now() ? Math.max(last,at) : last;
+  },0);
+}
+async function refreshProposalViews() {
+  if (proposalReadBusy || Date.now()<proposalReadAfter) return;
+  const rows=salesQueueContext().proposals.filter(x=>salesOwnerVisible(x.ownerId) && !x.e.pendingEmail);
+  if (!rows.length) return;
+  proposalReadBusy=true;
+  proposalReadAfter=Date.now()+60000;
+  let changed=false;
+  try {
+    for (let i=0;i<rows.length;i+=80) {
+      const page=rows.slice(i,i+80);
+      const {data,error}=await cloud.sb.from('opsboss_portal_links').select('record_id,last_viewed_at,revoked')
+        .eq('kind','estimate').in('record_id',page.map(x=>x.e.id)).order('last_viewed_at',{ascending:false,nullsFirst:false});
+      if (error || !data) break;
+      for (const {e} of page) {
+        const at=proposalOpened(e,data);
+        if ((proposalViews.get(e)||0)!==at) { proposalViews.set(e,at); changed=true; }
+      }
+    }
+  } catch (_) { /* Keep date-based reminders available offline. */ }
+  finally { proposalReadBusy=false; }
+  if (changed && (!location.hash || location.hash.split('?')[0]==='#/home')) remoteRender();
+}
+function salesFocus(e) {
+  const date=e.emails?.slice(-1)[0]?.at || e.sentAt;
+  const age=date && Number.isFinite(Date.parse(date)) ? Math.max(0,daysSince(date)) : null;
+  const left=e.validUntil ? tdDays(e.validUntil) : NaN;
+  const expired=left<0, expiring=left>=0 && left<=3;
+  const label=expired?'Expired · review pricing':left===0?'Expires today':left===1?'Expires tomorrow':expiring?'Expires in '+left+' days':age===null?'Verify send date':'Last sent '+age+'d ago';
+  if (e.pendingEmail) return {label:'Confirm email delivery before following up',expired,expiring,verify:true,grp:'today'};
+  const opened=proposalViews.get(e);
+  const viewed=opened && opened>=Date.parse(date);
+  const reminder=e.followReminder;
+  const deferred=reminder && reminder.sent===date && reminder.day>ymd(new Date()) && !expired && !(left<=1);
+  if (deferred) return {label:'Follow up '+fDate(reminder.day)+' · '+label,grp:'soon',deferred:true,expiring};
+  const due=reminder && reminder.sent===date && reminder.day<=ymd(new Date());
+  const action=expired?'':viewed?'Link viewed · follow up on signature':age===null?'':age>=3?'Check receipt and follow up':due?'Follow up today':'Awaiting signature';
+  return {label:action?label+' · '+action:label,expired,expiring,grp:left<=1 || age>=7?'urgent':expiring || due || viewed || age===null || age>=3?'today':'soon'};
+
+}
+function salesQueueContext() {
+  const sent=db.estimates.filter(e=>e.status==='sent' && !e.archived);
+  const leads=new Map(db.leads.map(l=>[l.id,l]));
+  const links=new Map(db.leads.filter(l=>l.estimateId).map(l=>[l.estimateId,l]));
+  const proposals=sent.map(e=>{
+    const lead=leads.get(e.proposal?.input?.leadId || e.leadId) || links.get(e.id);
+    const l=lead && lead.customerId===e.customerId ? lead : null;
+    return {e,l,ownerId:e.salesRepId || l?.owner || ''};
+  });
+  const busy=new Set(proposals.map(x=>x.l?.id).filter(Boolean));
+  for (const a of db.appts||[]) if (a.status==='booked' && Date.parse(a.start)>=Date.now()) busy.add(a.leadId);
+  return {proposals,busy};
+}
+function stalledDays(l,busy) {
+  if (busy.has(l.id) || l.archived || CLOSED.includes(l.stage) || leadNext(l)) return 0;
+  const ts=[l.createdAt,l.stageAt,leadLastContact(l)].map(x=>Date.parse(x)).filter(Number.isFinite);
+  const days=ts.length?daysSince(Math.max(...ts)):0;
+  return days>=7?days:0;
+}
 function todayItems() {
+  const {proposals,busy}=salesQueueContext();
   const out = [], today = ymd(new Date()), wk = ymd(addDays(new Date(), 7)), add = x => { if (x.grp) out.push(x); };
   const leadTaskIds = new Set();
   // ── Sales ──
-  db.leads.filter(l => !CLOSED.includes(l.stage)).forEach(l => {
+  db.leads.filter(l => !l.archived && !CLOSED.includes(l.stage)).forEach(l => {
     const c = cust(l.customerId), base = { area: 'sales', div: leadDiv(l), ownerId: l.owner || '', owner: leadOwnerName(l) || '', who: esc(c.name), href: '#/deal/' + l.id };
     const call = c.phone ? tdLink('✆ Call', 'tel:' + esc(c.phone)) : '';
     if ((l.stage === leadEntry(l) || ['new', 'warm'].includes(l.stage)) && !leadContacted(l)) {
       const h = Math.max(0, (Date.now() - new Date(l.createdAt || Date.now())) / 36e5);
-      return add({ ...base, key: 'lnew:' + l.id, kind: 'New lead', grp: 'urgent', sort: -h, what: `Not contacted yet · waiting ${h >= 48 ? Math.floor(h / 24) + ' days' : Math.floor(h) + ' h'}${l.source ? ' · ' + esc(srcEN(l.source)) : ''}`, due: '', acts: call + tdBtn('Log call', `data-act="tdLog" data-id="${l.id}"`, true) + tdLink('Open', base.href) });
+      return add({ ...base, key: 'lnew:' + l.id, kind: 'New lead', grp: 'urgent', sort: -h, what: `Not contacted yet · waiting ${h >= 48 ? Math.floor(h / 24) + ' days' : Math.floor(h) + ' h'}${l.source ? ' · ' + esc(srcEN(l.source)) : ''}`, due: '', acts: call + tdBtn('Log call / book visit', `data-act="tdLog" data-id="${l.id}"`, true) + tdLink('Open', base.href) });
     }
-    const n = leadNext(l); if (!n) return;
+    const n = leadNext(l);
+    if (!n) {
+      const idle=stalledDays(l,busy);
+      if (idle) add({...base,key:'idle:'+l.id,kind:'Stalled deal',grp:'today',due:'',what:`${idle} days without activity · no next step · ${money(l.value)}`,acts:call+tdBtn('Log call / book visit',`data-act="tdLog" data-id="${esc(l.id)}"`,true)+tdLink('Open',base.href)});
+      return;
+    }
     if (n.task) leadTaskIds.add(n.task.id);
     const g = tdGrp(n.due); if (!g) return;
-    add({ ...base, key: 'lnext:' + l.id, kind: 'Follow-up', grp: g, what: `${esc(n.text)} · ${esc(leadStageName(l))} · ${money(l.value)}`, due: n.due, acts: call + tdBtn('Log call', `data-act="tdLog" data-id="${l.id}"`, true) + (n.task ? tdBtn('✓ Done', `data-act="tdTaskDone" data-id="${n.task.id}"`) : '') + tdLink('Open', base.href) });
+    add({ ...base, key: 'lnext:' + l.id, kind: 'Follow-up', grp: g, what: `${esc(n.text)} · ${esc(leadStageName(l))} · ${money(l.value)}`, due: n.due, acts: call + tdBtn('Log call / book visit', `data-act="tdLog" data-id="${l.id}" data-task="${esc(n.task?.id || '')}"`, true) + (n.task ? tdBtn('✓ Done', `data-act="tdTaskDone" data-id="${n.task.id}"`) : '') + tdLink('Open', base.href) });
   });
   (db.appts || []).filter(a => a.status === 'booked' && a.start && ymd(new Date(a.start)) >= today && ymd(new Date(a.start)) <= wk).forEach(a => {
     const c = cust(a.customerId), l = db.leads.find(x => x.id === a.leadId);
-    add({ key: 'appt:' + a.id, area: 'sales', kind: 'Visit', grp: sameDay(a.start, new Date()) ? 'today' : 'soon', div: l ? leadDiv(l) : '', ownerId: l ? l.owner || '' : '', owner: a.assignedTo || (l && leadOwnerName(l)) || '', who: esc(c.name), what: `${fDay(a.start)} ${fT(a.start)} · ${esc(a.title || 'Visit')}${c.city ? ' · ' + esc(c.city) : ''}`, due: ymd(new Date(a.start)), href: l ? '#/deal/' + l.id : '#/customer/' + c.id, acts: (c.address ? tdLink('🧭 Directions', mapsUrl(c), false, true) : '') + (c.phone ? tdLink('✆ Call', 'tel:' + esc(c.phone)) : '') + tdLink('Open', l ? '#/deal/' + l.id : '#/customer/' + c.id) });
+    add({ key: 'appt:' + a.id, area: 'sales', kind: 'Visit', grp: sameDay(a.start, new Date()) ? 'today' : 'soon', div: l ? leadDiv(l) : '', ownerId: a.techId || l?.owner || '', owner: techName(a.techId) || a.assignedTo || (l && leadOwnerName(l)) || '', who: esc(c.name), what: `${fDay(a.start)} ${fT(a.start)} · ${esc(a.title || 'Visit')}${c.city ? ' · ' + esc(c.city) : ''}`, due: ymd(new Date(a.start)), href: l ? '#/deal/' + l.id : '#/customer/' + c.id, acts: (c.address ? tdLink('🧭 Directions', mapsUrl(c), false, true) : '') + (c.phone ? tdLink('✆ Call', 'tel:' + esc(c.phone)) : '') + tdLink('Open', l ? '#/deal/' + l.id : '#/customer/' + c.id) });
   });
-  db.estimates.filter(e => e.status === 'sent').forEach(e => {
-    const c = cust(e.customerId), age = daysSince(e.sentAt || e.createdAt), l = db.leads.find(x => x.customerId === e.customerId && !CLOSED.includes(x.stage));
-    add({ key: 'est:' + e.id, area: 'sales', kind: 'Proposal', grp: age >= 7 ? 'urgent' : age >= 3 ? 'today' : 'soon', div: e.division, ownerId: l ? l.owner || '' : '', owner: l ? leadOwnerName(l) || '' : '', who: esc(c.name), what: `${esc(e.number)} sent ${age} day${age === 1 ? '' : 's'} ago · ${money(estMax(e))} · waiting for an answer`, due: '', href: '#/estimate/' + e.id, acts: (c.phone ? tdLink('✆ Call', 'tel:' + esc(c.phone)) : '') + (l ? tdBtn('Log call', `data-act="tdLog" data-id="${l.id}"`, true) : '') + tdLink('Open', '#/estimate/' + e.id) });
+  proposals.forEach(({e,l,ownerId})=>{
+    const c=cust(e.customerId), focus=salesFocus(e), href='#/estimate/'+encodeURIComponent(e.id);
+    const logCall=l && !CLOSED.includes(l.stage) && !l.archived && canManageVisit(l);
+    add({key:'est:'+e.id,area:'sales',kind:'Proposal',grp:focus.grp,div:e.division,ownerId,owner:techName(ownerId),who:esc(c.name),
+      what:`${esc(e.number)} · ${focus.label} · ${money(estMax(e))}`,due:'',href,expiring:focus.expiring,
+      acts:focus.verify?tdLink('Verify send',e.proposal?'#/proposal/'+encodeURIComponent(e.id):href,true):(!focus.expired && c.phone?tdLink('✆ Call','tel:'+esc(c.phone)):'')+
+        (!focus.expired && logCall?tdBtn('Log call / book visit',`data-act="tdLog" data-id="${esc(l.id)}"`,true):'')+tdLink(focus.expired?'Review pricing':'Open',href)+
+        (!focus.expired && !focus.expiring && focus.grp!=='soon' && !['tech','sub'].includes(myRole())?tdBtn('Remind tomorrow',`data-act="tdRemind" data-id="${esc(e.id)}"`):'')});
   });
   // ── Operations ──
   db.jobs.filter(j => !['cancelled', 'completed'].includes(j.status) && !(j.ops && j.ops.closed)).forEach(j => {
     projInit(j);
     const c = cust(j.customerId), base = { area: 'ops', div: j.division, ownerId: (j.techIds || [])[0] || '', owner: ownerName(j), who: `${esc(j.number)} · ${esc(c.name)}`, href: '#/job/' + j.id };
+    for (const [k,plan] of Object.entries(j.ops.plans||{})) {
+      if (!plan.due || !flowOf(j).some(x=>x[0]===k) || flowOf(j).findIndex(x=>x[0]===k)<stageIdx(j)) continue;
+      const s=stageStatus(j,k);
+      if (s.total && !s.left.length) continue;
+      add({...base,key:'stage:'+j.id+':'+k,kind:'Stage deadline',grp:tdGrp(s.due),ownerId:s.owner,owner:techName(s.owner),due:s.due,
+        what:esc(stageLabel(j,k))+' · '+s.left.length+' tasks remaining',acts:tdLink('Review project',base.href)});
+    }
     j.blockers.filter(b => !b.resolvedAt).forEach(b => add({ ...base, key: 'blk:' + j.id + ':' + b.id, kind: 'Blocked', grp: !b.followUp || b.followUp <= today ? 'urgent' : 'today', what: `⛔ ${esc(b.reason)} · resolves: ${esc(b.owner || 'nobody assigned')}${b.followUp ? ' · follow up ' + shortDay(b.followUp) : ''}`, owner: b.owner || base.owner, due: b.followUp || '', acts: tdBtn('✓ Resolved', `data-act="resolveBlocker" data-id="${j.id}" data-b="${b.id}"`, true) + tdLink('Open', base.href) }));
     if (!j.start) return add({ ...base, key: 'sched:' + j.id, kind: 'To schedule', grp: 'today', what: `Ready to schedule · ${esc(j.title)}`, due: '', acts: tdBtn('📅 Schedule', `data-act="editJob" data-id="${j.id}"`, true) + tdLink('Open', base.href) });
     const d = ymd(new Date(j.start));
@@ -5754,18 +7098,19 @@ function todayItems() {
     const covered = /^(task|blk|unbilled|permit|permitrej|lead|inv|disp|appt):/;
     alertsAll().filter(a => !a.acked && !covered.test(a.key)).forEach(a => add({ key: 'al:' + a.key, area: /^(po|exc):/.test(a.key) ? 'fin' : /^cal:/.test(a.key) ? 'ops' : 'task', kind: esc(a.kind), grp: a.sev === 'bad' ? 'urgent' : a.sev === 'warn' ? 'today' : 'soon', div: '', ownerId: '', owner: '', who: esc(a.title || ''), what: esc(a.text || ''), due: '', href: a.href || '#/alerts', acts: tdLink('Open', a.href || '#/alerts', true) + tdBtn('Dismiss', `data-act="alertAck" data-k="${esc(a.key)}" data-l="${a.level || 1}"`) }));
   } catch (e) { /* alerts are optional here */ }
-  return out;
+  return out.filter(x=>x.area!=='sales' || salesOwnerVisible(x.ownerId));
 }
+function salesOwnerVisible(id) { return !cloud.on || cloud.role!=='sales' || (!!cloud.techId && id===cloud.techId); }
 function todayFiltered(items) {
   const f = state.filters, areas = tdAreas(), focus = f.tdArea && areas.includes(f.tdArea) ? [f.tdArea] : areas, mine = f.tdOwner === 'me';
   const meName = (tech(cloud.techId) || {}).name || '';
-  return items.filter(x => focus.includes(x.area) && (!f.tdKind || x.key.startsWith(f.tdKind + ':')) && (state.div === 'all' || !x.div || x.div === state.div)
+  return items.filter(x => focus.includes(x.area) && (!f.tdKind || (f.tdKind==='expires' ? x.expiring : x.key.startsWith(f.tdKind + ':'))) && (state.div === 'all' || !x.div || x.div === state.div)
     && (!f.tdOwner || (mine ? (x.ownerId === cloud.techId || (meName && x.owner === meName)) : f.tdOwner === '__none' ? !x.owner : x.owner === f.tdOwner)));
 }
 const tdRow = x => `<div class="td-row g-${x.grp}" data-td="${esc(x.key)}"><div class="td-main"><div class="td-top"><span class="td-kind">${x.kind}</span>${x.div && DIV[x.div] ? `<span class="div-dot d-${x.div}" title="${DIV[x.div].name}"></span>` : ''}<a class="td-who" href="${x.href}">${x.who}</a></div><div class="td-what">${x.what}</div><div class="td-meta">${x.owner ? '👤 ' + esc(x.owner) : '<span class="muted">No owner</span>'}${x.due ? ' · ' + tdDue(x.due) : ''}</div></div><div class="td-acts">${x.acts}</div></div>`;
 function todayKpis(items) {
   const r = myRole(), k = (l, v, s, kind) => `<button class="card kpi td-kpi ${state.filters.tdKind === kind ? 'on' : ''}" data-act="tdKind" data-v="${kind}"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></button>`, cnt = p => items.filter(x => x.key.startsWith(p + ':'));
-  if (r === 'sales') return [k('New leads not contacted', cnt('lnew').length, 'call them first', 'lnew'), k('Visits', cnt('appt').length, 'today and this week', 'appt'), k('Proposals waiting', cnt('est').length, 'sent, no answer yet', 'est'), k('Follow-ups', cnt('lnext').length, `${cnt('lnext').filter(x => x.grp === 'urgent').length} overdue`, 'lnext'), `<a class="card kpi td-kpi" href="#/mycomm"><div class="l">Commissions owed to you</div><div class="v" id="homeComm">…</div><div class="s">See details →</div></a>`];
+  if (r === 'sales') return [k('New leads not contacted', cnt('lnew').length, 'call them first', 'lnew'), k('Visits', cnt('appt').length, 'today and this week', 'appt'), k('Proposals waiting', cnt('est').length, cnt('est').filter(x=>x.expiring).length+' expire in 3 days or less', 'est'), k('Follow-ups', cnt('lnext').length, `${cnt('lnext').filter(x => x.grp === 'urgent').length} overdue`, 'lnext'), `<a class="card kpi td-kpi" href="#/mycomm"><div class="l">Commissions owed to you</div><div class="v" id="homeComm">…</div><div class="s">See details →</div></a>`, k('Expiring in 0–3 days',cnt('est').filter(x=>x.expiring).length,'review today','expires'), k('Stalled deals',cnt('idle').length,'7+ days · no next step','idle')];
   if (['ops', 'office', 'purchasing'].includes(r)) return [k('To schedule', cnt('sched').length, 'ready, no date', 'sched'), k('Permits', cnt('ptodo').length + cnt('prej').length + cnt('plate').length, `${cnt('prej').length} need corrections`, 'p'), k('Blocked', cnt('blk').length, 'see who resolves it', 'blk'), k('Need a crew', cnt('crew').length, 'next 7 days', 'crew')];
   if (r === 'finance') return [k('Overdue invoices', money(sumBy(db.invoices.filter(i => invStatus(i) === 'overdue'), invBal)), `${cnt('inv').length} invoices`, 'inv'), k('Ready to invoice', cnt('unb').length, 'completed work', 'unb'), k('Expenses without project', cnt('bnp').length, 'assign them', 'bnp'), k('Tasks', cnt('task').length, 'due this week', 'task')];
   const ar = db.invoices.filter(i => !['void', 'draft'].includes(i.status) && invBal(i) > 0.009), act = db.jobs.filter(j => !['cancelled', 'completed'].includes(j.status) && !(j.ops && j.ops.closed));
@@ -5779,7 +7124,7 @@ function todayView() {
   const shown = n => Math.max(TD_PAGE, num(f['tdN_' + n]) || TD_PAGE);
   const listOf = g => all.filter(x => x.grp === g).sort((a, b) => (a.sort || 0) - (b.sort || 0) || String(a.due || '9').localeCompare(String(b.due || '9')));
   const nowN = all.filter(x => ['urgent', 'today'].includes(x.grp)).length;
-  return head(greet(), nowN ? `${nowN} thing${nowN > 1 ? 's' : ''} to do today · most urgent first` : 'You’re all caught up for today', `<button class="btn" data-act="taskNew">＋ Task</button><button class="btn primary" data-act="newLead">＋ New deal</button>`) +
+  return head(greet(), nowN ? `${nowN} thing${nowN > 1 ? 's' : ''} to do today · most urgent first` : 'You’re all caught up for today', `<button class="btn" data-act="taskNew">＋ Task</button><button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>`) +
   `<div class="grid g4 mb">${todayKpis(items.filter(x => areas.includes(x.area) && (state.div === 'all' || !x.div || x.div === state.div))).join('')}</div>
   <div class="card mb"><div class="td-bar">
     <div class="tabs td-tabs">${[['now', 'Today', nowN], ['week', 'Next 7 days', all.filter(x => x.grp !== 'older').length], ['older', 'Older', all.filter(x => x.grp === 'older').length]].map(([k, l, n]) => `<button data-act="tdTab" data-v="${k}" class="${tab === k ? 'on' : ''}">${l} <span class="muted">${n}</span></button>`).join('')}</div>
@@ -5791,26 +7136,136 @@ function todayView() {
     </div></div></div>
   ${groups.map(([g, label]) => { const L = listOf(g), n = shown(g); return `<div class="card mb td-group"><div class="card-h"><h3>${label} <span class="muted small">${L.length}</span></h3></div><div class="td-list">${L.slice(0, n).map(tdRow).join('') || `<div class="empty small">${g === 'urgent' ? 'Nothing overdue 🎉' : g === 'older' ? 'No old tasks.' : 'Nothing here.'}</div>`}</div>${L.length > n ? `<div class="card-b"><button class="btn sm" data-act="tdMore" data-g="${g}">Show ${Math.min(TD_PAGE, L.length - n)} more of ${L.length - n}</button></div>` : ''}</div>`; }).join('')}`;
 }
-function tdLogModal(l) {
+const visitLabel = a => a.status === 'noshow' ? 'missed' : a.status || 'scheduled';
+function canManageVisit(l) {
+  return !cloud.on || ['owner','admin','sales_manager','ops_manager','ops','scheduler'].includes(cloud.role) ||
+    (cloud.role === 'sales' && !!cloud.techId && l.owner === cloud.techId);
+}
+function visitEndMs(a) {
+  const start=Date.parse(a.start), end=Date.parse(a.end);
+  return end>start?end:start+36e5;
+}
+function visitConflict(l,start,minutes=60) {
+  const rep=l.owner || cloud.techId, from=Date.parse(start), to=from+minutes*60000;
+  const overlaps=(s,end)=>Date.parse(s)<to && end>from;
+  const owners=new Map(db.leads.map(x=>[x.id,x.owner]));
+  return (db.appts||[]).some(a=>a.status==='booked' && overlaps(a.start,visitEndMs(a)) &&
+    (a.leadId===l.id || (l.customerId && a.customerId===l.customerId) || (rep && (a.techId || owners.get(a.leadId))===rep))) ||
+    db.jobs.some(j=>j.start && !['completed','cancelled'].includes(j.status) && rep && j.techIds?.includes(rep) &&
+      overlaps(j.start,Date.parse(j.start)+(num(j.duration)>0?num(j.duration):1)*36e5));
+}
+function calendarJobVisible(j) {
+  return divOK(j) && !j.archived && (!ownCalOnly() || (!!cloud.techId && j.techIds?.includes(cloud.techId)));
+}
+function scheduledVisits(from,to) {
+  const leads=new Map(db.leads.map(l=>[l.id,l]));
+  return (db.appts||[]).filter(a=>{
+    const l=leads.get(a.leadId), id=a.techId || l?.owner;
+    if (ownCalOnly() && (!cloud.techId || (a.techId || (cloud.role==='sales' && l?.owner))!==cloud.techId)) return false;
+    return Date.parse(a.start)>=+from && Date.parse(a.start)<+to && (!id || !SCH().hide[id]) &&
+      (state.div==='all'||(l && divOK(l)));
+  }).sort((a,b)=>Date.parse(a.start)-Date.parse(b.start));
+}
+function scheduleList(day,jobs) {
+  const from=parseLocal(day),to=addDays(from,1), rows=[];
+  const leads=new Map(db.leads.map(l=>[l.id,l]));
+  for(const j of jobs.filter(j=>sameDay(j.start,from) && calendarJobVisible(j) && j.status!=='cancelled')) {
+    const ids=j.techIds||[];
+    const route=ownCalOnly() && navOK('wo')?'wo':navOK('job')?'job':'';
+    rows.push({start:Date.parse(j.start),end:Date.parse(j.start)+(num(j.duration)>0?num(j.duration):1)*36e5,
+      title:j.title||j.number,div:j.division,kind:j.status==='completed'?'Completed':'Job',ids,
+      who:ids.map(techName).filter(Boolean).join(', '),href:route?'#/'+route+'/'+encodeURIComponent(j.id):''});
+  }
+  for(const a of scheduledVisits(from,to).filter(a=>a.status==='booked')) {
+    const l=leads.get(a.leadId),id=a.techId||l?.owner;
+    rows.push({start:Date.parse(a.start),end:visitEndMs(a),title:a.title||'Visit',div:l?.division,kind:'Visit',ids:id?[id]:[],
+      who:techName(id)||a.assignedTo,href:l && navOK('deal') && (!ownCalOnly()||l.owner===cloud.techId)?'#/deal/'+encodeURIComponent(l.id):''});
+  }
+  rows.sort((a,b)=>a.start-b.start);
+  const last=new Map();
+  for(const row of rows) if(row.kind!=='Completed') for(const id of row.ids) {
+    const prev=last.get(id);
+    if(prev && prev.end>row.start) prev.conflict=row.conflict=true;
+    if(!prev || prev.end<=row.end) last.set(id,row);
+  }
+  const count=rows.filter(r=>r.conflict).length;
+  return `<section class="card day-list"><div class="card-h"><h3>Agenda · ${rows.length}</h3>${count?`<span class="pill bad">${count} overlapping events</span>`:''}</div>
+    ${rows.map(r=>`<div class="day-event" style="--trade:${DIV_COLOR[r.div]||'var(--brand)'}">
+    <div><b>${fTime(r.start)}</b><small>${fTime(r.end)}${sameDay(r.start,r.end)?'':' · '+fDay(r.end)}</small></div>
+    <div><b>${r.href?`<a href="${r.href}">${esc(r.title)}</a>`:esc(r.title)}</b><small>${esc(r.who||'Unassigned')} · ${esc(DIV[r.div]?.name||'General')}</small></div>
+    <span class="pill ${r.conflict?'bad':''}">${r.kind}${r.conflict?' · Overlap':''}</span></div>`).join('')||'<p class="empty">No jobs or visits for this day.</p>'}
+    <div class="card-b small muted">Local time · Events without an end time or duration are shown as one hour.</div></section>`;
+}
+function visitTools(l) {
+  if (!canManageVisit(l)) return '';
+  const visits = (db.appts || []).filter(a => a.leadId === l.id && a.source === 'opsboss' && a.status === 'booked');
+  const control = (a,k,label) => `<button class="btn sm" data-act="visitResult" data-id="${esc(a.id)}" data-result="${k}">${label}</button>`;
+  return `<div class="visit-tools"><button class="btn" data-act="tdLog" data-id="${esc(l.id)}">Log call / book visit</button>
+    ${visits.map(a => `<div class="visit-slot"><strong>${esc(fDay(a.start))} · ${esc(fT(a.start))}</strong>
+      <div class="row">${Date.parse(a.start) <= Date.now() ? control(a,'completed','Completed') + control(a,'noshow','No-show') : ''}${control(a,'cancelled','Cancel visit')}</div></div>`).join('')}</div>`;
+}
+function recordVisitResult(a, result) {
+  if (!a || a.source !== 'opsboss' || a.status !== 'booked' || !['completed','cancelled','noshow'].includes(result)) return false;
+  const l = db.leads.find(r => r.id === a.leadId && r.customerId === a.customerId);
+  if (!l || !canManageVisit(l) || (result !== 'cancelled' && !(Date.parse(a.start) <= Date.now()))) return false;
+  a.status = result; a.updatedAt = iso(new Date());
+  l.history = [{ ts:a.updatedAt, by:me(), text:`Visit ${visitLabel(a)} · ${fDay(a.start)} ${fT(a.start)}` }, ...(l.history || [])].slice(0,120);
+  const tasks = db.tasks || (db.tasks = []);
+  const prep = a.prepTaskId && tasks.find(t => t.id === a.prepTaskId && t.customerId === a.customerId);
+  if (prep && !prep.done) prep.archived = true;
+  if (result !== 'completed') {
+    const key = 'reschedule:' + l.id;
+    if (!CLOSED.includes(l.stage) && !db.appts.some(x => x.leadId === l.id && x.status === 'booked' && Date.parse(x.start) >= Date.now()) &&
+        !tasks.some(t => t.dedupe === key && !t.done && !t.archived)) {
+      tasks.unshift({ id:uid(), dedupe:key, title:'Reschedule visit · ' + cust(l.customerId).name, customerId:l.customerId,
+        due:ymd(new Date()), assignee:l.owner || a.techId || '', done:false, link:{kind:'lead', id:l.id}, createdAt:a.updatedAt });
+    }
+    emit('appointment.' + result, 'lead', l, { calendar:'Tasquill', appointmentId:a.id });
+  }
+  leadTaskIdx = null;
+  return true;
+}
+ACT.visitResult = el => {
+  const { id, result } = el.dataset;
+  confirmDlg('Update the local visit to ' + esc(visitLabel({status:result})) + '? Active workflows may run.', () => {
+    if (!recordVisitResult((db.appts || []).find(a => a.id === id), result)) return toast('Visit changed or unavailable');
+    save(); render(); toast('Visit updated');
+  });
+};
+function tdLogModal(l, taskId) {
   const c = cust(l.customerId), by = (tech(cloud.techId) || {}).name || me();
   form({
     title: `Log call · ${esc(c.name)}`,
     fields: [
       { type: 'html', html: `<div class="f full small muted">${esc(c.phone || 'No phone')} · ${esc([c.address, c.city].filter(Boolean).join(', '))} · ${esc(l.title || '')}${c.phone ? ` · <a href="tel:${esc(c.phone)}">✆ Call now</a>` : ''}</div>` },
       { k: 'outcome', label: 'Result', type: 'select', options: ['Reached — interested', 'Reached — call back later', 'Left voicemail', 'No answer', 'Not interested', 'Wrong number'] },
-      { k: 'next', label: 'Next step', type: 'select', options: [['visit', 'Book a visit'], ['task', 'Follow up (task)'], ['', 'No next step']] },
+      { k: 'next', label: 'Next step', type: 'select', options: [['', 'No next step'], ['visit', 'Book a visit'], ['task', 'Follow up (task)']] },
       { k: 'date', label: 'Date', type: 'date', value: ymd(addDays(new Date(), 1)) }, { k: 'time', label: 'Time', type: 'time', value: '10:00' },
+      { k:'minutes', label:'Visit duration (minutes)', type:'select', options:['15','30','45','60','90','120'], value:'60' },
       { k: 'note', label: 'Notes', type: 'textarea', full: true },
     ],
     saveLabel: 'Save',
     onSave(v) {
+      if (v.next && !v.date) { toast('Select a date for the next step'); return false; }
+      if (v.next === 'visit') {
+        if (!canManageVisit(l) || CLOSED.includes(l.stage)) { toast('Select an active deal you manage'); return false; }
+        const when = parseLocal(v.date, v.time || '10:00');
+        if (!(when > new Date())) { toast('Choose a future visit time'); return false; }
+        if (visitConflict(l, iso(when),num(v.minutes)||60)) { toast('Overlapping visit or assigned job. Choose another time.'); return false; }
+      }
       const text = v.outcome + (v.note ? ' — ' + v.note : ''), now = iso(new Date());
       l.history = [{ ts: now, by, text: `Call · ${text}` }, ...(l.history || [])].slice(0, 120);
       if (c.id) c.log = [{ ts: now, by, kind: 'call', text }, ...(c.log || [])].slice(0, 500);
-      const lt = leadTasks(l)[0]; if (lt && lt.due <= ymd(new Date())) { lt.done = true; lt.doneAt = now; }
+      const lt = taskId && leadTasks(l).find(t => t.id === taskId); if (lt && lt.due <= ymd(new Date())) { lt.done = true; lt.doneAt = now; }
       if (v.next === 'visit' && v.date) {
         const start = iso(parseLocal(v.date, v.time || '10:00'));
-        db.appts = db.appts || []; db.appts.unshift({ id: uid(), customerId: l.customerId, leadId: l.id, title: `Visit — ${c.name}`, start, status: 'booked', assignedTo: leadOwnerName(l) || by, techId: l.owner || cloud.techId || '', source: 'opsboss', createdAt: now });
+        db.appts = db.appts || []; db.appts.unshift({ id: uid(), customerId: l.customerId, leadId: l.id, title: `Visit — ${c.name}`, start, end:iso(new Date(Date.parse(start)+(num(v.minutes)||60)*60000)), status: 'booked', assignedTo: leadOwnerName(l) || by, techId: l.owner || cloud.techId || '', source: 'opsboss', createdAt: now });
+        const appt = db.appts[0];
+        for (const t of db.tasks || []) if (t.dedupe === 'reschedule:' + l.id && !t.done && !t.archived) { t.done = true; t.doneAt = now; }
+        const pipeline = PIPELINES[leadPipe(l)], stage = pipeline?.marketing ? 'mappt' : 'visit';
+        if (pipeline?.stages.some(([k]) => k === stage) && ['new','warm','contacted','mcontacted','qualified'].includes(l.stage)
+            && !stageNeeds(l, stage).length) moveLeadStage(l, stage);
+        emit('appointment.booked','lead',l,{calendar:'Tasquill',appointmentId:appt.id});
         l.history.unshift({ ts: now, by, text: `Visit booked for ${fDay(start)} ${fT(start)}` }); toast('Call logged · visit booked');
       } else if (v.next === 'task' && v.date) { db.tasks.unshift({ id: uid(), title: `Follow up with ${c.name}`, due: v.date, assignee: l.owner || cloud.techId || '', done: false, customerId: l.customerId, link: { kind: 'lead', id: l.id }, createdAt: now }); toast('Call logged · follow-up created'); }
       else toast('Call logged');
@@ -5818,10 +7273,18 @@ function tdLogModal(l) {
   });
 }
 Object.assign(ACT, {
+  tdRemind: el => {
+    const row=salesQueueContext().proposals.find(x=>x.e.id===el.dataset.id && salesOwnerVisible(x.ownerId));
+    if (!row || ['tech','sub'].includes(myRole())) return;
+    const e=row.e, focus=salesFocus(e);
+    if (focus.expiring || focus.expired || focus.verify || focus.grp==='soon') return;
+    e.followReminder={day:ymd(addDays(new Date(),1)),sent:e.emails?.slice(-1)[0]?.at || e.sentAt,by:me()};
+    save(); render(); toast('Follow-up moved to tomorrow');
+  },
   tdTab: el => { state.filters.tdTab = el.dataset.v; render(); },
   tdKind: el => { state.filters.tdKind = state.filters.tdKind === el.dataset.v ? '' : el.dataset.v; if (state.filters.tdKind) state.filters.tdTab = 'week'; render(); },
   tdMore: el => { const k = 'tdN_' + el.dataset.g; state.filters[k] = (num(state.filters[k]) || TD_PAGE) + TD_PAGE; render(); },
-  tdLog: el => { const l = db.leads.find(x => x.id === el.dataset.id); if (l) tdLogModal(l); },
+  tdLog: el => { const l = db.leads.find(x => x.id === el.dataset.id); if (l) tdLogModal(l, el.dataset.task); },
   tdTaskDone: el => { const t = byId('tasks', el.dataset.id); if (!t) return; t.done = true; t.doneAt = iso(new Date()); save(); render(); toast('Done'); },
   tdFin: el => { state.tabs.proj = 'financials'; location.hash = '#/job/' + el.dataset.id; },
 });
@@ -6184,13 +7647,13 @@ const PR_DEF = {
   bundle: { per: 500, max: 1000 }, discountCapPct: 5,
   brand: { color: '#0b2545', accent: '#f5a524', logo: '', web: 'nexispower.com' },
   // Fotos del proposal: portada por servicio y equipos. Claves planas; las de marca son hvac.<Marca>.<tipo|out|hero>.
-  photos: { 'hero.solar': 'img/proposal/solar-cover.jpg', 'hero.roofing': 'img/proposal/hero-roofing.jpg', 'hero.hvac': 'img/proposal/hvac-cover.jpg', 'solar.panel': 'img/proposal/eq-panel.jpg', 'solar.inverter': 'img/proposal/eq-inverter.jpg', 'solar.battery': 'img/proposal/eq-battery.jpg', 'roofing.material': '', 'hvac.w': 'img/proposal/eq-indoor.jpg', 'hvac.out': 'img/proposal/eq-outdoor.jpg' },
+  photos: { 'hero.solar':'img/proposal/cover-solar-v3.jpg', 'hero.roofing':'img/proposal/cover-roofing-v3.jpg', 'hero.hvac':'img/proposal/cover-hvac-v3.jpg', 'solar.panel':'', 'solar.inverter':'', 'solar.battery':'', 'roofing.material':'', 'hvac.w':'', 'hvac.out':'' },
   solar: { floor: 3.10, ppw: 3.50, panelW: 440, panelModel: 'JA Solar JAM54D41 440 W all-black', inverter: 'Enphase IQ8+ microinverters', battery: 'Enphase IQ Battery 10C', batteryPrice: 15000, deposit: 2000, prodPerKw: 1150, rate: 0.30, escalation: 3, apr: 7.99, termYears: 25,
     warranty: '25-year Enphase microinverter warranty and 25-year panel product & performance warranty from the manufacturers, plus Nexis Power workmanship warranty.' },
   roofing: { waste: 10, cost: 450, band: 50, deposit: 1000, materials: [['GAF Timberline HDZ architectural shingles', 700, 643]], tiers: [[40, 13.5], [35, 10], [0, 8]],
     warranty: 'GAF manufacturer shingle warranty plus Nexis Power workmanship warranty.' },
   hvac: { marginStd: 35, marginPrem: 40, comm: 8, premBonus: 2, tax: 6.25, laborBase: 300, laborHead: 400, laborCond: 650, lineSet: 285.82, lineHide: 367, cable: 65, drain: 6.22, pump: 160,
-    wholeTon: 2650, partialTon: 1125, rebateCap: 8500, heatTerm: 84, heatMax: 50000, deposit: 0,
+    wholeTon: 2650, partialTon: 1125, rebateCap: 8500, heatTerm: 84, heatMax: 25000, deposit: 0,
     warranty: 'Manufacturer parts and compressor warranty (typically 10–12 years when registered), plus Nexis Power workmanship warranty.' },
 };
 // Adders: [clave, nombre, unidad, precio, nota]. Unidades: w ($/W), fix, ea (por unidad), ft (por pie), var (precio a mano), sq ($/square)
@@ -6208,7 +7671,8 @@ const PR_INC = {
 };
 const PR_STEPS = { solar: ['Site survey', 'We confirm roof, electrical and shading.'], roofing: ['Measure & materials', 'We confirm measurements and order your roof.'], hvac: ['Home visit', 'We confirm placement of every unit with you.'] };
 const PR = () => { const o = db.settings.pricing || {}, r = {}, D = coSwap(PR_DEF); for (const k of Object.keys(D)) r[k] = typeof D[k] === 'object' && !Array.isArray(D[k]) ? { ...D[k], ...(o[k] || {}) } : (o[k] ?? D[k]); return r; };
-const prAdders = d => { const o = ((db.settings.pricing || {}).adders || {})[d] || {}; return PR_ADD[d].map(a => { const x = [...a]; if (o[a[0]] != null && o[a[0]] !== '') x[3] = num(o[a[0]]); return x; }); };
+const prAdders = d => { const o = ((db.settings.pricing || {}).adders || {})[d] || {}; const extra = d==='solar' ? [['smallSystem','Small system','fix',0,'Below 4.5 kW'],['guardPanel','Standalone critter guard','ea',0,'Per panel'],['roofReplacement','Roof replacement','var',0]] : d==='roofing' ? [['cdxSq','CDX layover','sq',0],['deckSq','Re-deck','sq',0],['smallSky','Fixed skylight · small','ea',0],['largeSky','Fixed skylight · large','ea',0]] : [];
+  return [...PR_ADD[d],...extra.filter(x=>Object.hasOwn(o,x[0]) || x[0]==='roofReplacement'&&Object.hasOwn(o,'smallSystem'))].map(a => { const x = [...a]; if (o[a[0]] != null && o[a[0]] !== '') x[3] = num(o[a[0]]); return x; }); };
 const canPricing = () => !cloud.on || ['owner', 'admin', 'finance'].includes(cloud.role);
 const kw = w => (w / 1000).toLocaleString('en-US', { maximumFractionDigits: 2 });
 const btuT = b => num(b).toLocaleString('en-US') + ' BTU';
@@ -6287,57 +7751,93 @@ function calcHvac(h, P) {
   const cogs = materials + tax + labor + addCost, m = (prem ? H.marginPrem : H.marginStd) / 100, c = (H.comm + (prem ? H.premBonus : 0)) / 100;
   const price = heads ? Math.round(cogs / (1 - m - c)) : 0, k = cogs ? price / cogs : 0;
   const btu = rows.reduce((a, r) => a + r.unit.btu, 0), tons = btu / 12000;
-  const rebate = h.scope === 'none' || !heads ? 0 : Math.min(H.rebateCap, tons * (h.scope === 'partial' ? H.partialTon : H.wholeTon));
+  const rating = num(h.ahriCooling)>0 ? num(h.ahriCooling)/12000 : tons;
+  const nextYear = h.installYear==='2027';
+  const regular = nextYear ? Math.min(7500,rating*(h.scope==='partial'?1000:2350)) :
+    Math.min(H.rebateCap,8500,rating*(h.scope==='partial'?H.partialTon:H.wholeTon));
+  if (heads && ['whole','partial'].includes(h.scope) && !num(h.ahriCooling)) warn.push('Preliminary rebate based on indoor BTUs. Verify AHRI cooling capacity before quoting.');
+  const rebate = !heads || h.scope === 'none' ? 0 : Math.max(0, h.scope === 'enhanced' ? Math.min(16000,num(h.enhancedAmount ?? 16000)) : regular);
+  const pricedAdders = adders.map(a => ({ name: a.name, qty: 1, price: Math.round(a.amt * k), cost: a.amt }));
   const eqName = `${h.brand} heat pump system — ${heads} indoor unit${heads === 1 ? '' : 's'} / ${conds} outdoor unit${conds === 1 ? '' : 's'}`;
   return { div: 'hvac', rows, out, heads, conds, prem, indoor, outdoor, acc, tax, labor, adders, cogs, price, cost: cogs, comm: price * c, margin: price * m, btu, tons, rebate, warn, deposit: H.deposit,
-    items: [{ name: eqName + ' (equipment, materials & installation)', qty: 1, price: Math.round((cogs - addCost) * k), cost: cogs - addCost }, ...adders.map(a => ({ name: a.name, qty: 1, price: Math.round(a.amt * k), cost: a.amt }))] };
+    items: [{ name: eqName + ' (equipment, materials & installation)', qty: 1, price: price - sumBy(pricedAdders, a => a.price), cost: cogs - addCost }, ...pricedAdders] };
+}
+function pricedExtras(q) {
+  return ['ev', 'electric'].filter(k => q.extras?.includes(k)).map(k => {
+    const entry = q.extraPrices?.[k] || {};
+    return { k, name: QB_EXTRA_LABEL[k], qty: 1,
+      price: Math.round(num(entry.price) * 100) / 100, cost: Math.round(num(entry.cost) * 100) / 100 };
+  });
+}
+function qbExtrasCard(q) {
+  const lines = pricedExtras(q);
+  if (!lines.length) return '';
+  return `<section class="card mb qb-svc"><div class="card-h"><h3>Additional work</h3></div>
+    <div class="card-b"><p class="small muted">Enter separate amounts only for work outside the selected equipment and adders. Unselect any duplicate scope.</p>
+    ${lines.map(x => `<div class="qb-h">${esc(x.name)}</div><div class="qb-grid">
+      <label class="f">Customer price ($)${qNum('extraPrices.' + x.k + '.price', q.extraPrices?.[x.k]?.price, 'min="0"')}</label>
+      <label class="f">Internal cost ($)${qNum('extraPrices.' + x.k + '.cost', q.extraPrices?.[x.k]?.cost, 'min="0"')}</label>
+    </div>`).join('')}</div></section>`;
 }
 function qbCalc(q) {
   const P = PR(), sv = [];
   if (q.svc.solar) sv.push(calcSolar(q.solar, P)); if (q.svc.roofing) sv.push(calcRoof(q.roofing, P)); if (q.svc.hvac) sv.push(calcHvac(q.hvac, P));
-  const sub = sv.reduce((a, s) => a + s.price, 0), bundle = Math.min(P.bundle.max, Math.max(0, sv.length - 1) * P.bundle.per), extra = num(q.discount);
-  const total = Math.max(0, sub - bundle - extra), rebate = sv.reduce((a, s) => a + (s.rebate || 0), 0), warn = sv.flatMap(s => s.warn);
+  const extras = pricedExtras(q);
+  const sub = sv.reduce((a, s) => a + s.price, 0) + sumBy(extras, x => x.price), bundle = Math.min(P.bundle.max, Math.max(0, sv.length - 1) * P.bundle.per), extra = num(q.discount);
+  const gross = Math.max(0, sub - bundle - extra), warn = sv.flatMap(s => s.warn);
+  const heat = sv.find(s=>s.div==='hvac');
+  const eligible = heat && sub ? Math.max(0,Math.round(heat.price * (gross/sub) * 100)/100) : 0;
+  const incentive = Math.round(Math.min(eligible,heat?.rebate || 0)*100)/100;
+  if (heat) heat.rebate = incentive;
+  const credit = q.hvac?.applyRebate==='yes' ? incentive : 0;
+  const rebate = incentive-credit, total = gross-credit;
+  const rebateName = 'Mass Save · ' + ({whole:'Regular whole-home',partial:'Regular partial-home',enhanced:'Enhanced'}[q.hvac?.scope] || 'Heat pump');
   if (extra && sub && extra > sub * P.discountCapPct / 100) warn.push(`Extra discount is over the ${P.discountCapPct}% cap — needs manager approval.`);
   const deposit = Math.min(total, sv.reduce((a, s) => Math.max(a, s.deposit || 0), 0));
-  return { P, sv, sub, bundle, extra, total, rebate, net: Math.max(0, total - rebate), deposit, comm: sv.reduce((a, s) => a + s.comm, 0), cost: sv.reduce((a, s) => a + s.cost, 0), warn };
+  return { offerHeat:q.hvac?.payment!=='cash', gross, eligible, credit, rebateName, P, sv, extras, sub, bundle, extra, total, rebate, net: Math.max(0, total - rebate), deposit, comm: sv.reduce((a, s) => a + s.comm, 0), cost: sv.reduce((a, s) => a + s.cost, 0) + sumBy(extras, x => x.cost), warn };
 }
 // Lo que ve el cliente (sin costos ni comisiones).
 function qbPub(q, c) {
-  const P = c.P, pub = { brand: P.brand, services: [], discount: c.bundle + c.extra, discountLabel: c.extra && c.bundle ? 'Bundle & special savings' : c.extra ? 'Special savings' : 'Bundle savings (multiple services)', total: c.total, rebate: c.rebate, net: c.net, deposit: c.deposit, notes: q.notes || '', payments: [], fine: [] };
+  const P = c.P, pub = { credit:c.credit, rebateName:c.rebateName, brand: P.brand, services: [], discount: c.bundle + c.extra, discountLabel: c.extra && c.bundle ? 'Bundle & special savings' : c.extra ? 'Special savings' : 'Bundle savings (multiple services)', total: c.total, rebate: c.rebate, net: c.net, deposit: c.deposit, notes: q.notes || '', payments: [], fine: [] };
   for (const s of c.sv) {
     if (s.div === 'solar') pub.services.push({ div: 'solar', short: 'Solar', title: `${kw(s.W)} kW solar energy system`, headline: `${num(q.solar.panels)} × ${q.solar.panelModel || P.solar.panelModel} with ${P.solar.inverter}`, price: s.price,
       specs: [['System size', `${kw(s.W)} kW DC`], ['Solar panels', `${num(q.solar.panels)} panels`], ['Inverters', P.solar.inverter.replace(' microinverters', '')], ...(num(q.solar.batteries) ? [['Battery backup', `${num(q.solar.batteries)} × ${P.solar.battery}`]] : []), ['Est. production', `${Math.round(s.prod).toLocaleString('en-US')} kWh/yr`], ...(s.offset ? [['Covers your usage', `${Math.round(s.offset * 100)}%`]] : [])],
       included: [...coSwap(PR_INC).solar, ...((q.solar.adders || {}).smart ? ['SMART 3.0 incentive enrollment'] : []), ...((q.solar.adders || {}).align ? ['Align Solar Protection Plan'] : [])], warranty: P.solar.warranty,
       lines: [[`Solar system (${kw(s.W)} kW)`, s.base], ...s.adders.map(a => [a.name, a.amt])],
-      savings: [['Est. first-year savings', money(s.y1)], ['Est. 25-year savings', money(s.y25)], ...(s.y1 ? [['Est. payback', `${(Math.max(0, s.price) / s.y1).toFixed(1)} years`]] : [])] });
+      solarValue: {first:s.y1, rate:P.solar.rate, escalation:P.solar.escalation},
+      savings: [['Year 1 energy value', money(s.y1)], ['25-year energy value', money(s.y25)], ...(s.y1 ? [['Est. payback', `${(Math.max(0, s.price) / s.y1).toFixed(1)} years`]] : [])] });
     if (s.div === 'roofing') pub.services.push({ div: 'roofing', short: 'Roof', title: 'Full roof replacement', headline: s.mat[0], price: s.price,
       specs: [['Roof area', `${s.sq} squares`], ['Material ordered', `${s.adj} squares`], ['Shingles', s.mat[0].replace(/ shingles$/, '')], ['Scope', 'Full tear-off & replace']],
       included: coSwap(PR_INC).roofing, warranty: P.roofing.warranty, lines: [['Roof replacement', s.base], ...s.adders.map(a => [a.name, a.amt])] });
     if (s.div === 'hvac') pub.services.push({ div: 'hvac', short: 'Heat pumps', title: `${q.hvac.brand} heat pump system`, headline: `${s.heads} indoor unit${s.heads === 1 ? '' : 's'} · ${s.conds} outdoor unit${s.conds === 1 ? '' : 's'} · ${s.tons.toFixed(1)} tons`, price: s.price,
       specs: [...s.rows.map(r => [r.room || HV_TYPE[r.type], `${(r.unit.btu / 1000).toFixed(0)}K BTU ${HV_TYPE[r.type].toLowerCase()}`]), ...s.out.map((o, i) => [`Outdoor unit ${s.out.length > 1 ? i + 1 : ''}`.trim(), `${o.unit.m}${o.unit.hyper ? ' · cold-climate' : ''}`])],
       included: [...coSwap(PR_INC).hvac, ...s.adders.map(a => a.name)], warranty: P.hvac.warranty, lines: s.items.map((it, i) => [i ? it.name : 'Heat pump system — equipment & installation', it.price]),
-      rebate: s.rebate ? { label: `Mass Save heat pump rebate (${q.hvac.scope === 'partial' ? 'partial' : 'whole'}-home)`, amount: s.rebate } : null });
+      rebate: s.rebate ? {label:c.rebateName + (c.credit ? ' (already applied)' : ' (paid separately)'), amount:s.rebate} : null });
   }
-  const apr = num(db.settings.apr), term = num(db.settings.term), net = c.net;
-  pub.payments.push({ title: 'Pay in full', big: money(c.total), sub: c.deposit ? `${money(c.deposit)} deposit to start, balance at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` : `Due at completion${c.rebate ? '. Rebates are paid to you after the install.' : ''}` });
-  if (q.svc.hvac && c.sv.find(s => s.div === 'hvac')?.price) { const h = c.sv.find(s => s.div === 'hvac'); const amt = Math.min(h.price - h.rebate, P.hvac.heatMax); pub.payments.push({ title: 'Mass Save HEAT Loan · 0% APR', big: `${money(amt / P.hvac.heatTerm)}/mo`, sub: `0% interest for ${P.hvac.heatTerm / 12} years on the heat pump portion (up to ${money(P.hvac.heatMax)}), subject to approval.`, rec: true }); }
-  if (apr && term && c.total) { const mo = monthly(c.total, apr, term); pub.payments.push({ title: `Finance · ${term / 12} years`, big: `${money(mo)}/mo`, sub: `Estimated at ${apr}% APR for ${term} months, subject to credit approval.`, rec: !q.svc.hvac }); pub.payFrom = { amount: mo, label: 'financing' }; }
+  if (pub.services.length) for (const x of c.extras) pub.services[0].lines.push([x.name, x.price]);
+  const loan = qbFinance(c);
+  pub.payments.push({title:'Pay in full',big:money2(c.total),sub:(c.deposit ? money2(c.deposit)+' deposit, balance at completion.' : 'Due at completion.') + (c.credit ? ' Rebate already applied.' : c.rebate ? ' Rebate paid separately if approved.' : '')});
+  if (loan) pub.heatLoan = { principal:loan.principal, outside:loan.outside, months:loan.months, amount:loan.amount };
+  if (loan) pub.payments.push({ title:'Mass Save HEAT Loan · 0% APR', big:money2(loan.amount)+'/mo', sub:heatTerms(loan), rec:true });
+
+
   if (q.svc.solar && !q.svc.hvac && c.sv[0]) { const s = c.sv.find(x => x.div === 'solar'); if (s && s.y1) pub.payments.push({ title: 'Value of your solar power', big: `${money(s.y1 / 12)}/mo`, sub: 'Estimated electricity your system makes each month, at today’s utility rates.' }); }
   pub.steps = [['Sign your proposal', 'Approve online in a minute — your price is locked in.'], ...c.sv.map(s => PR_STEPS[s.div]), ['Permits', 'We handle the paperwork and approvals.'], ['Installation', 'Our crews install, clean up and walk you through it.'], ...(q.svc.solar ? [['Turn on & save', 'After utility approval your system goes live.']] : [])];
   pub.why = [['Licensed & insured', 'Massachusetts-licensed for solar, roofing and HVAC.'], ['One team, start to finish', 'Design, permits, installation and support in-house.'], ['Local service', 'A Massachusetts team you can call after the install.']];
   pub.headline = c.sv.length > 1 ? 'Your home energy upgrade' : { solar: 'Your solar energy proposal', roofing: 'Your new roof proposal', hvac: 'Your heat pump proposal' }[c.sv[0]?.div] || 'Your proposal';
   if (q.svc.solar) pub.fine.push(`Solar production and savings are estimates based on ${P.solar.prodPerKw.toLocaleString('en-US')} kWh per kW per year and a ${money2(P.solar.rate)}/kWh utility rate rising ${P.solar.escalation}% a year; actual results vary with weather, shading and utility rates.`);
-  if (c.rebate) pub.fine.push('Rebate amounts are estimates and subject to program approval and funding.');
+  if (c.credit || c.rebate) pub.fine.push(c.rebateName + (c.credit ? ' already deducted once. Do not subtract again.' : ' is not deducted from your contract.') + ' Subject to program eligibility, verification and funding.');
   if (q.svc.roofing) pub.fine.push('Decking or wood replacement beyond what is listed is billed at the listed unit rates after tear-off.');
-  pub.fine.push('Financing is subject to credit approval; monthly amounts are estimates.');
+  if (c.sv.some(x=>x.div==='hvac' && x.rebate) && q.hvac.scope!=='enhanced' && !num(q.hvac.ahriCooling)) pub.fine.push('Preliminary rebate based on indoor capacity. Final amount depends on certified AHRI cooling capacity.');
+  if (loan) pub.fine.push('Financing is subject to credit approval; monthly amounts are estimates.');
   return pub;
 }
 
 /* ---- Estado del cotizador ---- */
-const qbNew = () => { const P = PR(); return { id: null, customerId: '', leadId: '', svc: { solar: true, roofing: false, hvac: false }, solar: { panels: 20, panelW: P.solar.panelW, panelModel: P.solar.panelModel, ppw: P.solar.ppw, batteries: 0, batteryPrice: P.solar.batteryPrice, usage: '', adders: {} }, roofing: { sq: '', waste: P.roofing.waste, mat: 0, pps: '', adders: {} }, hvac: { brand: 'Mitsubishi', tier: 'auto', scope: 'whole', hyper: true, rows: [{ room: 'Living room', type: 'w', btu: 12000 }, { room: 'Primary bedroom', type: 'w', btu: 9000 }], od: [], pumps: 0, adders: {} }, discount: 0, notes: '', tab: 'build' }; };
+const qbNew = () => { const P = PR(); return { id: null, customerId: '', leadId: '', svc: { solar: true, roofing: false, hvac: false }, solar: { panels: 20, panelW: P.solar.panelW, panelModel: P.solar.panelModel, ppw: P.solar.ppw, batteries: 0, batteryPrice: P.solar.batteryPrice, usage: '', adders: {} }, roofing: { sq: '', waste: P.roofing.waste, mat: 0, pps: '', adders: {} }, hvac: { brand: 'Mitsubishi', tier: 'auto', scope: 'whole', applyRebate:'no', enhancedAmount:16000, payment:'heat', hyper: true, rows: [{ room: 'Living room', type: 'w', btu: 12000 }, { room: 'Primary bedroom', type: 'w', btu: 9000 }], od: [], pumps: 0, adders: {} }, discount: 0, notes: '', tab: 'build' }; };
 let QB = null;
 function qbLoad(id, params) {
-  if (id) { const e = db.estimates.find(x => x.id === id); if (e && e.proposal && e.proposal.input && (!QB || QB.id !== id)) QB = { ...qbNew(), ...JSON.parse(JSON.stringify(e.proposal.input)), id }; else if (e && (!QB || QB.id !== id)) { QB = qbNew(); QB.id = id; QB.customerId = e.customerId; QB.svc = { solar: e.division === 'solar', roofing: e.division === 'roofing', hvac: e.division === 'hvac' }; } }
+  if (id) { const e = db.estimates.find(x => x.id === id); if (e && e.proposal && e.proposal.input && (!QB || QB.id !== id)) { QB = { ...qbNew(), ...JSON.parse(JSON.stringify(e.proposal.input)), id }; qbRestore(QB,e.proposal.internal?.alternatives); } else if (e && (!QB || QB.id !== id)) { QB = qbNew(); QB.id = id; QB.customerId = e.customerId; QB.svc = { solar: e.division === 'solar', roofing: e.division === 'roofing', hvac: e.division === 'hvac' }; } }
   if (!id && QB && QB.id) QB = null;
   if (!QB) QB = qbNew();
   if (params) { const lead = params.get('lead') && db.leads.find(l => l.id === params.get('lead')); if (lead && QB.leadId !== lead.id) { QB = qbNew(); QB.leadId = lead.id; QB.customerId = lead.customerId; if (lead.division && QB.svc[lead.division] != null) QB.svc = { solar: false, roofing: false, hvac: false, [lead.division]: true }; } const cid = params.get('customer'); if (cid && !QB.id && QB.customerId !== cid) { QB = qbNew(); QB.customerId = cid; } }
@@ -6350,7 +7850,7 @@ const qbHeadTxt = s => !s || !s.price ? '' : s.div === 'solar' ? `${kw(s.W)} kW 
 const qIn = (path, val, attrs = '') => `<input class="inp" data-q="${path}" value="${esc(val ?? '')}" ${attrs}>`;
 const qNum = (path, val, attrs = '') => qIn(path, val, `type="number" step="any" inputmode="decimal" ${attrs}`);
 function qbAdderList(d, sel, W) {
-  return `<div class="qb-adders">${prAdders(d).map(([k, name, unit, price, note]) => { const v = (sel || {})[k], on = v !== undefined && v !== '' && v !== 0 && v !== false;
+  return `<input type="search" class="inp qb-search" aria-label="Filter ${d} adders" placeholder="Find an extra by name or description"><div class="qb-adders">${prAdders(d).map(([k, name, unit, price, note]) => { const v = (sel || {})[k], on = v !== undefined && v !== '' && v !== 0 && v !== false;
     const unitTxt = unit === 'w' ? `${money2(price)}/W${W ? ` · ${money(price * W)}` : ''}` : unit === 'fix' ? money(price) : unit === 'var' ? 'enter price' : `${money(price)} ${unit === 'ft' ? '/ft' : unit === 'sq' ? '/sq' : 'each'}`;
     const ctl = unit === 'w' || unit === 'fix' ? `<input type="checkbox" data-q="${d}.adders.${k}" ${on ? 'checked' : ''}>` : `<input class="inp sm" type="number" min="0" step="any" data-q="${d}.adders.${k}" value="${on ? esc(v) : ''}" placeholder="${unit === 'var' ? '$' : 'qty'}">`;
     return `<label class="qb-ad ${on ? 'on' : ''}">${ctl}<span class="n">${esc(name)}${note ? `<small>${esc(note)}</small>` : ''}</span><span class="p">${unitTxt}</span></label>`; }).join('')}</div>`;
@@ -6378,56 +7878,281 @@ function qbHvacCard(q, c) {
   return `<div class="card mb qb-svc"><div class="card-h"><h3>❄ HVAC — heat pumps</h3><span class="small muted" id="qbP-hvac">${qbHeadTxt(x)}</span></div><div class="card-b">
     <div class="qb-grid"><label class="f">Brand<select class="inp" data-q="hvac.brand">${HV_BRANDS.map(b => `<option ${h.brand === b ? 'selected' : ''}>${b}</option>`).join('')}</select></label>
     <label class="f">Pricing tier<select class="inp" data-q="hvac.tier">${[['auto', 'Auto (Mitsubishi = premium)'], ['standard', 'Standard'], ['premium', 'Premium']].map(([k, v]) => `<option value="${k}" ${h.tier === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
-    <label class="f">Mass Save rebate<select class="inp" data-q="hvac.scope">${[['whole', 'Whole-home'], ['partial', 'Partial-home'], ['none', 'Not eligible']].map(([k, v]) => `<option value="${k}" ${h.scope === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+    <label class="f">Mass Save rebate<select class="inp" data-q="hvac.scope">${[['whole','Regular · Whole-home'],['partial','Regular · Partial-home'],['enhanced','Enhanced · up to $16,000'],['none','No rebate']].map(([k, v]) => `<option value="${k}" ${h.scope === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+    ${h.scope==='enhanced' ? `<label class="f">Enhanced amount · verify income eligibility<input class="inp" type="number" min="0" max="16000" step="0.01" data-q="hvac.enhancedAmount" value="${num(h.enhancedAmount ?? 16000)}"></label>` : ''}
+    ${h.scope!=='none' ? `<label class="f">Apply rebate to price?<select class="inp" data-q="hvac.applyRebate"><option value="no">No · customer claims separately</option><option value="yes" ${h.applyRebate==='yes'?'selected':''}>Yes · deduct once from price</option></select></label>` : ''}
+    <label class="f">Payment options<select class="inp" data-q="hvac.payment"><option value="heat">Cash + Mass Save HEAT Loan · 0%</option><option value="cash" ${h.payment==='cash'?'selected':''}>Cash only</option></select></label>
+    ${['whole','partial'].includes(h.scope) ? `<label class="f">Installation year<select class="inp" data-q="hvac.installYear"><option value="2026">2026</option><option value="2027" ${h.installYear==='2027'?'selected':''}>2027</option></select></label>
+    <label class="f">AHRI cooling capacity (BTU/h)<input type="number" class="inp" min="1" data-q="hvac.ahriCooling" placeholder="Estimate from indoor units" value="${num(h.ahriCooling)||''}"></label>` : ''}
+    <small>Verify eligible capacity and rebate approval. Enhanced terms shown for 2026 installations only.</small>
     <label class="f">Condensate pumps${qNum('hvac.pumps', h.pumps, 'min="0"')}</label><label class="check full"><input type="checkbox" data-q="hvac.hyper" ${h.hyper ? 'checked' : ''}><span>Prefer cold-climate (hyper-heat) outdoor units</span></label></div>
     <div class="qb-h">Indoor units — one per room/zone</div>
-    <div class="qb-rows">${(h.rows || []).map((r, i) => { const u = x.rows.find(y => y.i === i); return `<div class="qb-row"><input class="inp" data-q="hvac.rows.${i}.room" value="${esc(r.room || '')}" placeholder="Room">
-      <select class="inp" data-q="hvac.rows.${i}.type">${types.map(([t, l]) => `<option value="${t}" ${r.type === t ? 'selected' : ''}>${l}</option>`).join('')}${types.some(t => t[0] === r.type) ? '' : `<option selected value="${r.type}">${HV_TYPE[r.type]} (n/a)</option>`}</select>
-      <select class="inp" data-q="hvac.rows.${i}.btu">${hvBtus(h.brand, r.type).map(b => `<option value="${b}" ${num(r.btu) === b ? 'selected' : ''}>${b / 1000}K BTU</option>`).join('')}</select>
-      <span class="small muted qb-model">${u ? esc(u.unit.m) : '—'}</span><button class="btn ghost sm danger" data-act="qbRowDel" data-i="${i}" title="Remove">✕</button></div>`; }).join('')}</div>
+    <div class="qb-rows">${(h.rows || []).map((r, i) => { const u = x.rows.find(y => y.i === i); return `<div class="qb-row"><input class="inp" aria-label="Room for zone ${i+1}" data-q="hvac.rows.${i}.room" value="${esc(r.room || '')}" placeholder="Room">
+      <select class="inp" aria-label="Unit type for zone ${i+1}" data-q="hvac.rows.${i}.type">${types.map(([t, l]) => `<option value="${t}" ${r.type === t ? 'selected' : ''}>${l}</option>`).join('')}${types.some(t => t[0] === r.type) ? '' : `<option selected value="${r.type}">${HV_TYPE[r.type]} (n/a)</option>`}</select>
+      <select class="inp" aria-label="Capacity for zone ${i+1}" data-q="hvac.rows.${i}.btu">${hvBtus(h.brand, r.type).map(b => `<option value="${b}" ${num(r.btu) === b ? 'selected' : ''}>${b / 1000}K BTU</option>`).join('')}</select>
+      <span class="small muted qb-model">${u ? esc(u.unit.m) : '—'}</span><div class="qb-zone-actions"><button class="btn sm" data-act="qbDuplicate" data-i="${i}" aria-label="Duplicate zone ${i+1}">Copy</button><button class="btn ghost sm danger" data-act="qbRowDel" data-i="${i}" aria-label="Remove zone ${i+1}">✕</button></div></div>`; }).join('')}</div>
     <div class="row mt"><button class="btn sm" data-act="qbRowAdd" data-t="w">＋ Wall unit</button>${types.some(t => t[0] === 'a') ? '<button class="btn sm" data-act="qbRowAdd" data-t="a">＋ Ducted air handler</button>' : ''}${types.some(t => t[0] === 'f') ? '<button class="btn sm" data-act="qbRowAdd" data-t="f">＋ Floor console</button>' : ''}</div>
     ${x.out.length ? `<div class="qb-h">Outdoor units <span class="small muted">picked automatically — change if needed</span></div>${x.out.map((o, i) => `<div class="qb-row od"><select class="inp" data-q="hvac.od.${i}">${HV_CAT.filter(y => y.b === h.brand && ['s', 'm', 'd'].includes(y.c)).sort((a, b) => a.c.localeCompare(b.c) || a.btu - b.btu).map(y => `<option value="${y.m}" ${y.m === o.unit.m ? 'selected' : ''}>${y.m} · ${y.btu / 1000}K · ${y.c === 'm' ? y.z + ' zones' : y.c === 'd' ? 'ducted' : 'single'}${y.hyper ? ' · hyper' : ''}</option>`).join('')}</select><span class="small muted">serves ${o.rows.map(i2 => esc((h.rows[i2] || {}).room || 'unit ' + (i2 + 1))).join(', ')}</span></div>`).join('')}` : ''}
     <details ${Object.keys(h.adders || {}).some(k => h.adders[k]) ? 'open' : ''}><summary class="b">Adders (entered at cost)</summary>${qbAdderList('hvac', h.adders, 0)}</details></div></div>`;
 }
+// A comparison is private, ephemeral and scoped to the current draft and customer.
+const qbComparisons = new WeakMap();
+const qbInputs = new WeakMap();
+function qbFinance(c) {
+  if (!c.offerHeat || !c.eligible) return null;
+  const months=Math.min(84,Math.floor(num(c.P.hvac.heatTerm)));
+  const principal=Math.max(0,Math.min(25000,num(c.P.hvac.heatMax),c.eligible-c.credit-c.rebate,c.net-c.deposit));
+  return principal>0 && months>0 ? {principal,amount:principal/months,months,rate:0,outside:c.total-c.deposit-principal} : null;
+}
+function heatTerms(f) {
+  return money2(f.principal)+' for eligible HVAC after incentives · '+f.months+' months. '+money2(f.outside)+' outside loan after deposit. Subject to approval.';
+}
+function qbKeep(q,options,slot=options.length) {
+  if (!options.length) { qbComparisons.delete(q); return; }
+  qbComparisons.set(q,{customer:q.customerId, options, slot, net:options[0].net,
+    label:options[0].services.map(s=>s.title+' · '+s.headline).join(' / ')});
+}
+function qbArchive(q) {
+  const base=qbComparisons.get(q);
+  if (!base || base.customer !== q.customerId) return;
+  return {slot:base.slot, drafts:base.options.map(o=>qbInputs.get(o))};
+}
+function qbRestore(q,archive) {
+  if (!archive?.drafts?.length) return;
+  const options=[];
+  for (const draft of archive.drafts.slice(0,2)) {
+    if (!draft || draft.customerId !== q.customerId) continue;
+    const input=JSON.parse(JSON.stringify(draft));
+    const calc=qbCalc(input);
+    if (!qbReview(input,calc).length) options.push(qbOption(input,calc));
+  }
+  if (options.length) qbKeep(q,options,archive.slot);
+}
+function qbSelect(q,options,index) {
+  const input=qbInputs.get(options[index]);
+  if (!input || input.customerId !== q.customerId) return false;
+  const next={...JSON.parse(JSON.stringify(input)), id:q.id, leadId:q.leadId, notes:q.notes, tab:q.tab};
+  const calc=qbCalc(next);
+  if (qbReview(next,calc).length || JSON.stringify(qbOption(next,calc)) !== JSON.stringify(options[index])) return false;
+  Object.assign(q,next);
+  qbKeep(q,options.filter((_,i)=>i!==index),index);
+  return true;
+}
+function qbOption(q,c) {
+  const preview = qbPub(q,c);
+  const services = preview.services.map(({title,headline,lines,specs,warranty,savings}) =>
+    ({title,headline,lines:lines.map(([name])=>name),specs,warranty:warranty||'',savings:(savings||[]).slice(0,2)}));
+  const option={ services, logos:[...new Set([...preview.services.map(s=>s.product?.logo),...preview.equipment.map(x=>x.logo)].filter(v=>/^https:\/\//i.test(v)))], hero:preview.hero || '', photos:(preview.equipment||[]).flatMap(x=>[x,...(x.gallery||[]).map(img=>({name:x.name,img}))]).filter(x=>/^https:\/\//i.test(x.img)).map(x=>[x.name,x.img]), total:c.total, rebate:c.rebate, net:c.net, discount:c.bundle+c.extra, deposit:c.deposit, credit:c.credit, rebateName:c.rebateName, finance:qbFinance(c) };
+  qbInputs.set(option,JSON.parse(JSON.stringify(q)));
+  return option;
+}
+function qbChoices(q,c) {
+  const base = qbComparisons.get(q);
+  const options = base?.customer === q.customerId ? [...base.options] : [];
+  const current = qbOption(q,c);
+  if (!options.some(o => JSON.stringify(o) === JSON.stringify(current))) options.splice(base?.customer === q.customerId ? base.slot ?? options.length : options.length,0,current);
+  return options;
+}
+function qbRebatePreview(option,mode) {
+  const source=qbInputs.get(option);
+  if (!source?.svc.hvac || !['yes','no'].includes(mode)) return null;
+  const input=JSON.parse(JSON.stringify(source));
+  input.hvac.applyRebate=mode;
+  const calc=qbCalc(input);
+  return qbReview(input,calc).length ? null : qbOption(input,calc);
+}
+function qbBoard(options) {
+  const row=(label,v)=>`<div class="qo-line"><span>${esc(label)}</span><b>${esc(String(v))}</b></div>`;
+  return `<header><h2 id="qoTitle">${options.length===1?'Your proposal':'Compare your options'}</h2><button class="btn" type="button" data-exit>Close</button></header>
+    <div class="qo-switch" role="group" aria-label="Compare by">${['Pricing','Equipment','Warranties'].map((name,i)=>`<button type="button" data-section="${i}" aria-pressed="${!i}">${name}</button>`).join('')}</div>
+    ${options.length>1 ? `<nav class="qo-focus" aria-label="View options"><button data-focus="all" aria-pressed="true">All options</button>${options.map((_,i)=>`<button data-focus="${i}" aria-pressed="false">Option ${'ABC'[i]}</button>`).join('')}</nav>` : ''}
+    <div class="qo-grid">${options.map((o,i)=>{
+      const diff=Math.round((o.net-options[0].net)*100)/100;
+      return `<article data-card="${i}">
+      ${/^https?:\/\//i.test(o.hero)?`<img class="qo-cover" alt="" referrerpolicy="no-referrer" src="${esc(o.hero)}">`:''}
+      <small>OPTION ${'ABC'[i]}</small>
+      <div>${(o.logos||[]).map(url=>`<img src="${esc(url)}" alt="" referrerpolicy="no-referrer" style="max-width:112px;height:36px;object-fit:contain;background:white;padding:5px;border-radius:6px;margin:6px 6px 0 0">`).join('')}</div>
+      ${o.services.map(s=>`<h3>${esc(s.title)}</h3><p>${esc(s.headline)}</p>`).join('')}
+      <div data-pane="0">
+        <strong>${money2(o.net)}</strong> Estimated net
+        <p class="qo-diff">${options.length===1?'':!i?'Comparison baseline':diff===0?'Same net as A':money2(Math.abs(diff))+(diff>0?' more':' less')+' than A'}</p>
+        ${o.discount ? row('Discount included',money2(o.discount)) : ''}
+        ${row('Contract total',money2(o.total))}${o.credit || o.rebate ? row(o.rebateName+(o.credit?' · already applied':' · separate'),money2(o.credit||o.rebate)) : ''}
+        ${o.credit||o.rebate ? `<label class="qo-mode">Rebate handling<select class="inp" data-mode="${i}"><option value="no">Claim separately</option><option value="yes" ${o.credit?'selected':''}>Apply to price</option></select></label>` : ''}
+        ${o.deposit ? row('Deposit toward total',money2(o.deposit)) : ''}
+        ${o.finance ? `<div class="qo-loan"><b>${money2(o.finance.amount)}/mo</b><br>Mass Save HEAT Loan · 0% APR · ${o.finance.months} months<br>${esc(heatTerms(o.finance))}</div>` : ''}
+        ${o.services.filter(s=>s.savings.length).map(s=>`<h4>Solar savings estimates</h4>${s.savings.map(pair=>row(...pair)).join('')}`).join('')}
+      </div>
+      <div data-pane="1" hidden>${(o.photos||[]).map(([name,url])=>`<img src="${esc(url)}" alt="${esc(name)}" referrerpolicy="no-referrer" loading="lazy" style="width:100%;height:130px;object-fit:contain"><small>${esc(name)} · series reference</small>`).join('')}${o.services.map(s=>`<h4>${esc(s.title)}</h4>${s.specs.map(pair=>row(...pair)).join('')}<ul>${s.lines.map(name=>`<li>${esc(name)}</li>`).join('')}</ul>`).join('')}</div>
+      <div data-pane="2" hidden>${o.services.map(s=>`<h4>${esc(s.title)}</h4><p>${esc(s.warranty || 'Ask your representative for coverage details.')}</p>`).join('')}<p>Confirm coverage and registration requirements in the final agreement.</p></div>
+      <button type="button" class="btn" aria-pressed="false" data-prefer="${i}">Select option ${'ABC'[i]}</button>
+    </article>`;
+    }).join('')}</div>
+    <p>Estimated net equals the contract total less only rebates paid separately. Discounts are already included. Savings are estimates. Selecting an option does not sign an agreement or place an order.</p>
+    <footer><span role="status" id="qoChoice">Select an option to review.</span><button type="button" class="btn primary" data-apply disabled>Return to editor</button></footer>`;
+}
+function qbBoardControls(dialog,draft,options) {
+  let selected=-1;
+  dialog.querySelector('[data-exit]').onclick=()=>dialog.close();
+  const apply=dialog.querySelector('[data-apply]'), status=dialog.querySelector('#qoChoice');
+  const switches=dialog.querySelectorAll('[data-section]'), buttons=dialog.querySelectorAll('[data-prefer]');
+  switches.forEach(b=>b.onclick=()=>{
+    switches.forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
+    dialog.querySelectorAll('[data-pane]').forEach(x=>x.hidden=x.dataset.pane!==b.dataset.section);
+  });
+  const focus=dialog.querySelectorAll('[data-focus]') || [];
+  focus.forEach(b=>b.onclick=()=>{
+    focus.forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
+    dialog.querySelectorAll('[data-card]').forEach(x=>x.hidden=b.dataset.focus!=='all' && x.dataset.card!==b.dataset.focus);
+  });
+  dialog.querySelectorAll('[data-mode]')?.forEach(el=>el.onchange=()=>{
+    const i=Number(el.dataset.mode), next=qbRebatePreview(options[i],el.value);
+    if (!next || draft!==QB || draft.customerId!==qbInputs.get(next).customerId) {
+      el.value=options[i].credit?'yes':'no';
+      status.textContent='Review the rebate and customer in the editor.';
+      return;
+    }
+    const revised=options.slice();
+    revised[i]=next;
+    const top=dialog.scrollTop, active=dialog.querySelector('[data-focus][aria-pressed=true]')?.dataset.focus;
+    dialog.innerHTML=qbBoard(revised);
+    qbBoardControls(dialog,draft,revised);
+    if (active) dialog.querySelector('[data-focus="'+active+'"]')?.click();
+    dialog.querySelector('[data-mode="'+i+'"]').focus({preventScroll:true});
+    dialog.scrollTop=top;
+    dialog.querySelector('#qoChoice').textContent='Preview updated. Select an option to keep it.';
+  });
+  buttons.forEach((b,i)=>b.onclick=()=>{
+    selected=i;
+    buttons.forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
+    status.textContent='Option '+'ABC'[i]+' · '+money2(options[i].net)+' estimated net';
+    apply.disabled=false;
+    apply.textContent='Use '+'ABC'[i]+' in editor';
+  });
+  apply.onclick=()=>{
+    if (selected<0) return;
+    if (draft!==QB || !qbSelect(draft,options,selected)) {
+      status.textContent='Pricing or customer changed. Close and review the options again.';
+      return;
+    }
+    dialog.close();
+    render();
+    toast('Draft updated. Review and save to keep this selection.');
+  };
+}
+function qbCompare(q, c) {
+  const base = qbComparisons.get(q);
+  if (!base || base.customer !== q.customerId) return '<button class="btn primary qo-pin" data-act="qbShowOptions">Present proposal</button><button class="btn qo-pin" data-act="qbPin">Keep A and compare options</button>';
+  const delta = Math.round((c.net - base.net) * 100) / 100;
+  return `<div class="qb-compare"><strong>Compare configurations</strong><div>${esc(base.label)}</div>
+    <div class="qb-l">Original net <b>${money2(base.net)}</b></div>
+    <div class="qb-l">Change in net <b>${delta > 0 ? '+' : ''}${money2(delta)}</b></div>
+    <p>Save to keep alternatives. Only the active option is shared. Prices refresh on reopening.</p>
+    ${base.options?.length === 1 ? '<button class="btn" data-act="qbPin">Keep B and edit C</button>' : ''}
+    <button class="btn primary" data-act="qbShowOptions">Present options</button>
+    <button class="linkbtn" data-act="qbClear">End comparison</button></div>`;
+}
+function qbReview(q, c) {
+  const issues = [];
+  if (!db.customers.some(x => x.id === q.customerId)) issues.push('Select a customer.');
+  if (!c.sv.length) issues.push('Choose a service.');
+  if (q.svc.solar && (!Number.isInteger(num(q.solar.panels)) || num(q.solar.panels) <= 0)) issues.push('Enter a positive whole panel count.');
+  if (q.svc.solar && (!Number.isInteger(num(q.solar.batteries)) || num(q.solar.batteries) < 0)) issues.push('Check battery quantity.');
+  for (const item of c.sv) {
+    if (!(item.price > 0)) issues.push('Complete pricing for ' + DIV[item.div].name + '.');
+  }
+  for (const line of c.extras) {
+    const raw = q.extraPrices?.[line.k]?.cost;
+    if (line.price <= 0 || line.cost < 0 || raw == null || raw === '') issues.push('Enter price and cost for ' + line.name + '.');
+  }
+  if (q.extras?.includes('battery') && (!q.svc.solar || num(q.solar.batteries) < 1)) issues.push('Select solar and enter battery quantity or remove Battery.');
+  if (c.extra < 0 || c.total <= 0 || !Number.isFinite(c.total)) issues.push('Check the discount and total.');
+  if (q.svc.hvac && q.hvac.scope==='enhanced') {
+    const value=Number(q.hvac.enhancedAmount ?? 16000);
+    if (!(value>0 && value<=16000 && value<=c.eligible && Number(value.toFixed(2))===value)) issues.push('Enter an Enhanced amount up to $16,000 within the eligible HVAC cost.');
+  }
+  if (c.rebate > c.total) issues.push('Estimated rebates exceed the contract. Review eligibility.');
+  return issues;
+}
 function qbNums(q, c) {
-  const rep = c.sv.length ? `<div class="qb-int"><div class="small b">Internal — not shown to the customer</div>
-    ${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name} ${s.div === 'roofing' ? `· ${s.tier}% tier (${s.netM.toFixed(0)}% net)` : s.div === 'hvac' ? `· ${s.prem ? 'premium' : 'standard'} · cost ${money(s.cogs)}` : `· floor ${money2(c.P.solar.floor)}/W`}</span><b>${money2(s.comm)}</b></div>`).join('')}
-    <div class="qb-l"><span>Your commission (est.)</span><b class="up">${money2(c.comm)}</b></div><div class="qb-l"><span>Gross margin</span><b>${c.total ? Math.round((c.total - c.cost) / c.total * 100) + '%' : '—'}</b></div></div>` : '';
-  return `${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name}</span><b>${money(s.price)}</b></div>`).join('') || '<div class="small muted">Pick at least one service.</div>'}
-    ${c.bundle ? `<div class="qb-l up"><span>Bundle savings</span><b>−${money(c.bundle)}</b></div>` : ''}
-    ${c.extra ? `<div class="qb-l up"><span>Extra discount</span><b>−${money(c.extra)}</b></div>` : ''}
-    <div class="qb-tot"><span>Total</span><b>${money(c.total)}</b></div>
-    ${c.rebate ? `<div class="qb-l up"><span>Est. rebates</span><b>−${money(c.rebate)}</b></div><div class="qb-l b"><span>After rebates</span><b>${money(c.net)}</b></div>` : ''}
-    ${c.deposit ? `<div class="qb-l small muted"><span>Deposit to start</span><span>${money(c.deposit)}</span></div>` : ''}
-    ${c.warn.map(w => `<div class="qb-warn">⚠ ${esc(w)}</div>`).join('')}
+  const issues = qbReview(q, c);
+  const count = issues.length + c.warn.length;
+  const status = `<div class="qb-status" role="status">${count ? count + ' to review' : 'Inputs complete'} · ${c.sv.length} service${c.sv.length === 1 ? '' : 's'}</div>`;
+
+  const rep = c.sv.length ? `<details class="qb-int"><summary>Internal · margin &amp; commission</summary>
+    ${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name} ${s.div === 'roofing' ? `· ${s.tier}% tier (${s.netM.toFixed(0)}% net)` : s.div === 'hvac' ? `· ${s.prem ? 'premium' : 'standard'} · cost ${money2(s.cogs)}` : `· floor ${money2(c.P.solar.floor)}/W`}</span><b>${money2(s.comm)}</b></div>`).join('')}
+    ${serviceMargins(c.sv,c.total,c.sub,priceRules().minimums).map(r=>`<div class="qb-l"><span>${DIV[r.div].name} after discounts</span><b>${pct2(r.pct)}${r.below?' · approval required':''}</b></div>`).join('')}
+    <div class="small muted">Discounts allocated by share of price. Solar cost uses the configured floor.</div>
+    <div class="qb-l"><span>Your commission (est.)</span><b class="up">${money2(c.comm)}</b></div><div class="qb-l"><span>Gross margin</span><b>${c.total ? Math.round((c.total - c.cost) / c.total * 100) + '%' : '—'}</b></div></details>` : '';
+  return `${status}${c.sv.map(s => `<div class="qb-l"><span>${DIV[s.div].name}</span><b>${money2(s.price)}</b></div>`).join('') || '<div class="small muted">Pick at least one service.</div>'}
+    ${c.extras.map(x => `<div class="qb-l"><span>${esc(x.name)}</span><b>${money2(x.price)}</b></div>`).join('')}
+    ${c.bundle ? `<div class="qb-l up"><span>Bundle savings</span><b>−${money2(c.bundle)}</b></div>` : ''}
+    ${c.extra ? `<div class="qb-l up"><span>Extra discount</span><b>−${money2(c.extra)}</b></div>` : ''}
+    ${c.credit ? `<div class="qb-l"><span>Before rebate</span><b>${money2(c.gross)}</b></div><div class="qb-l up"><span>${esc(c.rebateName)}</span><b>−${money2(c.credit)}</b></div>` : ''}
+    <div class="qb-tot"><span>Contract total</span><b>${money2(c.total)}</b></div>
+    ${qbFinance(c) ? `<div class="qb-l"><span>HEAT Loan · 0%</span><b>${money2(qbFinance(c).amount)}/mo</b></div><small>${esc(heatTerms(qbFinance(c)))}</small>` : ''}
+    ${c.rebate ? `<div class="qb-l up"><span>Est. rebates</span><b>−${money2(c.rebate)}</b></div><div class="qb-l b"><span>Estimated net</span><b>${money2(c.net)}</b></div>` : ''}
+    ${c.deposit ? `<div class="qb-l small muted"><span>Deposit to start</span><span>${money2(c.deposit)}</span></div>` : ''}
+    ${[...issues, ...c.warn].map(w => `<div class="qb-warn">⚠ ${esc(w)}</div>`).join('')}
+    <div class="qb-private">${qbCompare(q, c)}</div>
     ${rep}`;
 }
+function qbNeedsCopy(q) {
+  const e = q.id && db.estimates.find(x => x.id === q.id);
+  return !!e && (!e.proposal || e.options.length > 1 || e.status !== 'draft' || !!e.sentAt || !!e.pendingEmail || !!e.signingLinkCreatedAt || !!e.agreement);
+}
+function qbCommit() {
+  if (!qbNeedsCopy(QB)) return qbSave('#/proposal/{id}');
+  const draft = QB;
+  if (qbReview(draft, qbCalc(draft)).length) return toast('Review the highlighted fields first.');
+  confirmDlg('Create a separate proposal using the current builder values? Original line items and options stay in the original estimate.', () => {
+    QB = { ...draft, id: null, leadId: '' };
+    qbRestore(QB,qbArchive(draft));
+    if (!qbSave('#/proposal/{id}')) QB = draft;
+  });
+}
 function qbSummary(q, c) {
-  return `<div class="card qb-sum"><div class="card-h"><h3>Customer price</h3></div><div class="card-b"><div id="qbNums">${qbNums(q, c)}</div>
+  return `<div class="card qb-sum"><div class="card-h"><h3>Price review</h3><span class="small muted">USD</span></div><div class="card-b"><div id="qbNums">${qbNums(q, c)}</div>
     <label class="f mt">Extra discount ($) <span class="small muted">up to ${c.P.discountCapPct}% without approval</span><input class="inp" type="number" min="0" step="any" data-q="discount" value="${num(q.discount) || ''}" placeholder="0"></label>
     <label class="f mt">Note for the customer<textarea class="inp" data-q="notes" rows="2" placeholder="Optional">${esc(q.notes || '')}</textarea></label>
-    <div class="qb-act"><button class="btn" data-act="qbPreview">👁 Preview</button><button class="btn primary" data-act="qbSave">${q.id ? 'Update proposal' : 'Save proposal'}</button></div>
+    <div class="qb-act"><button class="btn" data-act="qbPreview">Customer view</button><button class="btn primary" data-act="qbSave">${qbNeedsCopy(q) ? 'Save as new' : q.id ? 'Update proposal' : 'Save proposal'}</button></div>
   </div></div>`;
 }
 ROUTES.quote = id => {
   const q = qbLoad(id, qbParams()), c = qbCalc(q);
   if (q.tab === 'pricing' && canPricing()) return qbHead(q) + qbPricing();
-  const svcBtn = (k, l) => `<button class="qb-chip ${q.svc[k] ? 'on' : ''}" data-act="qbSvc" data-k="${k}">${q.svc[k] ? '✓ ' : ''}${l}</button>`;
+  const svcBtn = (k, l) => `<button class="qb-chip ${q.svc[k] ? 'on' : ''}" data-act="qbSvc" aria-pressed="${!!q.svc[k]}" data-k="${k}">${q.svc[k] ? '✓ ' : ''}${l}</button>`;
   return qbHead(q) + `<div class="card mb"><div class="card-b qb-top">
       <label class="f" style="flex:1;min-width:220px">Customer<select class="inp" data-q="customerId"><option value="">Choose a customer…</option>${custOptions().map(([k, v]) => `<option value="${k}" ${q.customerId === k ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>
       <div><div class="small muted" style="margin-bottom:4px">Services ${c.sv.length > 1 ? `<span class="up">· bundle saves ${money(c.bundle)}</span>` : '· add another for a bundle discount'}</div><div class="row">${svcBtn('solar', '☀ Solar')}${svcBtn('roofing', '⌂ Roofing')}${svcBtn('hvac', '❄ HVAC')}</div></div></div></div>
-    <div class="qb-wrap"><div>${q.svc.solar ? qbSolarCard(q, c) : ''}${q.svc.roofing ? qbRoofCard(q, c) : ''}${q.svc.hvac ? qbHvacCard(q, c) : ''}</div><div id="qbSum">${qbSummary(q, c)}</div></div>`;
+    <button class="btn qb-jump" data-act="qbJump">Review pricing ↓</button><div class="qb-wrap"><div class="qb-config">
+      ${qbNeedsCopy(q) ? '<div class="qb-warn mb">Save as new to preserve the original. Existing signing links remain unchanged. Review pricing before sharing.</div>' : ''}
+      ${!c.sv.length ? '<div class="card card-b">Select Solar, Roofing or HVAC to configure this proposal.</div>' : ''}
+      ${q.svc.solar ? qbSolarCard(q, c) : ''}${q.svc.roofing ? qbRoofCard(q, c) : ''}${q.svc.hvac ? qbHvacCard(q, c) : ''}${qbExtrasCard(q)}</div><div id="qbSum" tabindex="-1">${qbSummary(q, c)}</div></div>`;
 };
-const qbHead = q => head(q.id ? `Proposal · ${esc((db.estimates.find(e => e.id === q.id) || {}).number || '')}` : 'New proposal', 'Price solar, roofing and HVAC in one place — the customer gets a clean, branded proposal',
+const qbHead = q => head(q.id ? `Proposal · ${esc((db.estimates.find(e => e.id === q.id) || {}).number || '')}` : 'New proposal', '1. Select customer and services   /   2. Configure equipment   /   3. Review customer view',
   `${q.id ? `<a class="btn" href="#/estimate/${q.id}">Open estimate</a>` : ''}<button class="btn" data-act="qbNew">＋ Start over</button>${canPricing() ? `<button class="btn ${q.tab === 'pricing' ? 'primary' : ''}" data-act="qbTab" data-t="${q.tab === 'pricing' ? 'build' : 'pricing'}">${q.tab === 'pricing' ? '← Back to builder' : '⚙ Pricing'}</button>` : ''}`);
 function qbSetPath(o, path, v) { const p = path.split('.'); let t = o; for (let i = 0; i < p.length - 1; i++) { if (t[p[i]] == null) t[p[i]] = /^\d+$/.test(p[i + 1]) ? [] : {}; t = t[p[i]]; } t[p[p.length - 1]] = v; }
 function qbVal(el) { if (el.type === 'checkbox') return el.checked ? 1 : 0; if (el.type === 'number') return el.value === '' ? '' : num(el.value); return el.value; }
 ROUTES['quote:after'] = () => {
   const root = $('#view'); if (!root || !QB) return;
-  root.oninput = e => { const el = e.target.closest('[data-q]'); if (!el || el.tagName === 'SELECT' || el.type === 'checkbox') return; qbSetPath(QB, el.dataset.q, qbVal(el)); const c = qbCalc(QB), box = $('#qbNums'); if (box) box.innerHTML = qbNums(QB, c); c.sv.forEach(s => { const h = $('#qbP-' + s.div); if (h) h.textContent = qbHeadTxt(s); }); };
+  root.oninput = e => {
+    if (e.target.matches('.qb-search')) {
+      const term = e.target.value.trim().toLowerCase();
+      const grid = e.target.nextElementSibling;
+      for (const row of grid.querySelectorAll('.qb-ad')) row.hidden = !row.textContent.toLowerCase().includes(term);
+      grid.classList.toggle('qb-empty', !grid.querySelector('.qb-ad:not([hidden])'));
+      return;
+    }
+    const el = e.target.closest('[data-q]'); if (!el || el.tagName === 'SELECT' || el.type === 'checkbox') return; qbSetPath(QB, el.dataset.q, qbVal(el)); const c = qbCalc(QB), box = $('#qbNums'); if (box) {
+      const expanded = box.querySelector('.qb-int[open]');
+      box.innerHTML = qbNums(QB, c);
+      if (expanded && box.querySelector('.qb-int')) box.querySelector('.qb-int').open = true;
+    } c.sv.forEach(s => { const h = $('#qbP-' + s.div); if (h) h.textContent = qbHeadTxt(s); }); };
   root.onchange = e => { const el = e.target.closest('[data-q]'); if (!el) return; qbSetPath(QB, el.dataset.q, qbVal(el));
     // Los campos de texto ya actualizaron los totales al escribir; re-dibujar aquí se comería el siguiente clic.
-    if (el.tagName !== 'SELECT' && el.type !== 'checkbox' && el.dataset.q !== 'solar.batteries') { const a = el.closest('.qb-ad'); if (a) a.classList.toggle('on', !!num(el.value)); return; } if (el.dataset.q === 'hvac.brand') { QB.hvac.od = []; QB.hvac.rows.forEach(r => { if (!hvTypes(QB.hvac.brand).some(t => t[0] === r.type)) r.type = 'w'; const b = hvBtus(QB.hvac.brand, r.type); if (!b.includes(num(r.btu))) r.btu = b.find(x => x >= num(r.btu)) || b[b.length - 1]; }); }
+    if (el.tagName !== 'SELECT' && el.type !== 'checkbox' && el.dataset.q !== 'solar.batteries') { const a = el.closest('.qb-ad'); if (a) a.classList.toggle('on', !!num(el.value)); return; } if (/^hvac\.(brand|hyper|rows|od)/.test(el.dataset.q) && !el.dataset.q.endsWith('.room')) QB.hvac.ahriCooling='';
+    if (el.dataset.q === 'hvac.brand') { QB.hvac.od = []; QB.hvac.rows.forEach(r => { if (!hvTypes(QB.hvac.brand).some(t => t[0] === r.type)) r.type = 'w'; const b = hvBtus(QB.hvac.brand, r.type); if (!b.includes(num(r.btu))) r.btu = b.find(x => x >= num(r.btu)) || b[b.length - 1]; }); }
     if (/^hvac\.rows\.\d+\.type$/.test(el.dataset.q)) { const r = QB.hvac.rows[+el.dataset.q.split('.')[2]], b = hvBtus(QB.hvac.brand, r.type); if (!b.includes(num(r.btu))) r.btu = b.find(x => x >= num(r.btu)) || b[b.length - 1]; QB.hvac.od = []; }
     if (/^hvac\.rows/.test(el.dataset.q) || el.dataset.q === 'hvac.hyper') QB.hvac.od = el.dataset.q.startsWith('hvac.od') ? QB.hvac.od : [];
     const y = scrollY; render(); scrollTo(0, y); };
@@ -6436,19 +8161,35 @@ function qbSave(go) {
   const q = QB, c = qbCalc(q);
   if (!q.customerId) { toast('Choose a customer first'); return null; }
   if (!c.sv.length || !c.total) { toast('Add a service with a price first'); return null; }
+  const issues = qbReview(q, c);
+  if (issues.length) { toast(issues[0]); return null; }
+  const previous=q.id && db.estimates.find(e=>e.id===q.id);
+  if (previous && previous.customerId!==q.customerId && proposalDeal(previous)) { toast('Use a new proposal for a different customer.'); return null; }
+  if (previous && proposalDeal(previous)) q.leadId=proposalDeal(previous).id;
+  if (q.leadId && !db.leads.some(l=>l.id===q.leadId && l.customerId===q.customerId && (!l.estimateId || l.estimateId===q.id))) q.leadId='';
   const pub = qbPub(q, c), items = c.sv.flatMap(s => s.items).map(it => ({ id: uid(), ...it, price: Math.round(it.price * 100) / 100, cost: Math.round(it.cost * 100) / 100 }));
+  for (const x of c.extras) items.push({ id: uid(), name: x.name, price: x.price, cost: x.cost, qty: 1 });
   if (c.bundle) items.push({ id: uid(), name: 'Bundle savings (multiple services)', qty: 1, price: -c.bundle, cost: 0 });
   if (c.extra) items.push({ id: uid(), name: 'Special savings', qty: 1, price: -c.extra, cost: 0 });
+  if (c.credit) items.push({id:uid(),name:c.rebateName+' rebate already applied',qty:1,price:-c.credit,cost:0});
   const title = c.sv.map(s => s.div === 'solar' ? `Solar ${kw(s.W)} kW` : s.div === 'roofing' ? `Roof replacement ${s.sq} sq` : `Heat pumps ${s.heads} zone${s.heads === 1 ? '' : 's'}`).concat((q.extras || []).filter(x => !(x === 'battery' && c.sv.some(s => s.div === 'solar' && num(q.solar && q.solar.batteries)))).map(x => QB_EXTRA_LABEL[x] || x)).join(' + ');
   let e = q.id && db.estimates.find(x => x.id === q.id);
   if (e && e.status === 'approved') { toast('This proposal is already signed — start a new one to change it'); return null; }
+  if (e && qbNeedsCopy(q)) {
+    toast('Original preserved. Save as new to create a separate proposal.');
+    return null;
+  }
   if (!e) { e = createEstimate({ customerId: q.customerId, division: c.sv[0].div, title, items }); q.id = e.id; }
   else { e.customerId = q.customerId; e.division = c.sv[0].div; e.title = title; e.options = [{ id: e.options[0]?.id || uid(), name: 'Proposal', items }]; }
   e.options[0].name = 'Proposal';
   e.deposit = c.total ? Math.round(c.deposit / c.total * 1e8) / 1e6 : 0; // % exacto para que el depósito salga en dólares redondos
+  finishMarginTask(e);
+  delete e.marginOk;
+  delete e.marginReq;
   e.notes = q.notes || '';
   const author = (cloud.on && (db.techs.find(t => t.id === cloud.techId) || {}).name) || '';
-  e.proposal = { v: 1, input: JSON.parse(JSON.stringify({ ...q, id: undefined, tab: 'build' })), pub, internal: { comm: Math.round(c.comm * 100) / 100, cost: Math.round(c.cost * 100) / 100, rebate: c.rebate, services: c.sv.map(s => ({ div: s.div, price: s.price, comm: s.comm })) }, by: author || me(), at: iso(new Date()) };
+  if (!e.proposal || !e.salesRepId) e.salesRepId=db.leads.find(l=>l.id===q.leadId && l.customerId===q.customerId)?.owner || e.salesRepId || '';
+  e.proposal = { v: 1, input: JSON.parse(JSON.stringify({ ...q, id: undefined, tab: 'build' })), pub, internal: { review:{extra:c.extra,sub:c.sub,rows:c.sv.map(({div,price,cost})=>({div,price,cost}))}, alternatives: qbArchive(q), comm: Math.round(c.comm * 100) / 100, cost: Math.round(c.cost * 100) / 100, credit:c.credit, rebate: c.rebate, services: c.sv.map(s => ({ div: s.div, price: s.price, comm: s.comm })) }, by: author || me(), at: iso(new Date()) };
   if (q.leadId) { const l = db.leads.find(x => x.id === q.leadId); if (l) { l.estimateId = e.id; l.value = c.total; if (!CLOSED.includes(l.stage)) { l.stage = 'proposal'; l.stageAt = iso(new Date()); } } }
   log(`Proposal ${e.number} saved for ${cust(e.customerId).name} — ${money(c.total)}`); save(); toast(`Proposal ${e.number} saved`);
   if (go) location.hash = go.replace('{id}', e.id);
@@ -6468,9 +8209,93 @@ const PR_FIELDS = [
   ['HVAC', [['hvac.marginStd', 'Target margin — standard (%)'], ['hvac.marginPrem', 'Target margin — premium (%)'], ['hvac.comm', 'Rep commission (%)'], ['hvac.premBonus', 'Premium commission bonus (%)'], ['hvac.tax', 'Sales tax on materials (%)'], ['hvac.laborBase', 'Labor — per job ($)'], ['hvac.laborHead', 'Labor — per indoor unit ($)'], ['hvac.laborCond', 'Labor — per outdoor unit ($)'], ['hvac.lineSet', 'Line set per indoor unit ($)'], ['hvac.lineHide', 'Line-hide per indoor unit ($)'], ['hvac.cable', 'Cable per indoor unit ($)'], ['hvac.drain', 'Drain per indoor unit ($)'], ['hvac.pump', 'Condensate pump ($)'], ['hvac.wholeTon', 'Mass Save whole-home ($/ton)'], ['hvac.partialTon', 'Mass Save partial-home ($/ton)'], ['hvac.rebateCap', 'Rebate cap ($)'], ['hvac.heatTerm', 'HEAT Loan term (months)'], ['hvac.deposit', 'Deposit ($)'], ['hvac.warranty', 'Warranty text', 'text']]],
   ['Bundle & brand', [['bundle.per', 'Bundle discount per extra service ($)'], ['bundle.max', 'Bundle discount max ($)'], ['discountCapPct', 'Extra discount cap (%)'], ['brand.web', 'Website', 'text']]],
 ];
+const nxLabels={
+ hvac:['Standard margin %','Premium margin %','Plan A commission %','A per point %','A minimum %','Plan B commission %','B per point %','B minimum %'],
+ solar:['Dealer EPC $/W','Internal EPC $/W','Sungage fee % (reference only)','Sungage term (years)'],
+ roof:['Subcontract $/sq','Net margin %','Base override $/sq (0 = auto)','Base commission %','Commission at 35%','Commission at 40%','Plywood commission %','Commission per chimney $','Rep band $/sq','CDX $/sheet','CDX $/sq','Ledger $/ft','Re-deck $/sheet','Re-deck $/sq','Flashing $/chimney','Small skylight $','Large skylight $'],
+ savings:['Fuel escalation %','Heat pump operating cost %'], payments:['30/40/30 minimum $'],
+ roi:['Seasonal COP','Electricity $/kWh','Maintenance $/year','Labor warranty years','Buyout $'],
+ extras:['Bundle per service $','Bundle cap $','Discount cap %','Align rep $/W']
+};
+const nxKeys=['ground','trench','trenchFt','struct','metalRoof','smallSystem','critter','guardPanel','rafter','roofReplacement','steep','tech','consump','story3','align','smart','premium','mpu100','mpu200','swap100','swap200','meter','reloc','subpanel','ev'];
+function nxCatalog(v){
+  if(v?.adders?.length!==25||!Object.entries(nxLabels).every(([k,labels])=>v[k]?.length===labels.length&&v[k].every(n=>Number.isFinite(n)&&n>=0)))throw Error('Incomplete pricing version');
+  const roof=v.roof;
+  return {solar:{floor:v.solar[1]},roofing:{cost:roof[0],band:roof[8],tiers:[[40,roof[5]],[35,roof[4]],[0,roof[3]]]},
+    hvac:{marginStd:v.hvac[0],marginPrem:v.hvac[1],comm:v.hvac[2],premBonus:(v.hvac[1]-v.hvac[0])*v.hvac[3]},
+    bundle:{per:v.extras[0],max:v.extras[1]},discountCapPct:v.extras[2],
+    adders:{solar:Object.fromEntries(v.adders.map((a,i)=>[nxKeys[i],a[2]]).filter((_,i)=>v.adders[i][1]!=='variable')),
+      roofing:{cdx:roof[9],cdxSq:roof[10],boards:roof[11],fullDeck:roof[12],deckSq:roof[13],chimney:roof[14],smallSky:roof[15],largeSky:roof[16]}}};
+}
+function nxPricingView(v,admin){
+  const row=(l,x)=>`<div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)"><span>${esc(l)}</span><b>${esc(String(x))}</b></div>`;
+  return `<p>Nexis Power · Version 2 snapshot · No active discounts</p>
+    ${Object.entries(nxLabels).map(([k,labels])=>`<details class="mb"><summary class="b">${k.toUpperCase()}</summary>${labels.map((l,i)=>row(l,v[k][i])).join('')}</details>`).join('')}
+    ${admin?row('Domestic content holdback $/W · platform admin',admin.holdback):''}
+    <details class="mb"><summary class="b">Adders (${v.adders.length})</summary>${v.adders.map(([l,u,n])=>row(l,u==='variable'?'Per job':money2(n)+' / '+u)).join('')}</details>
+    <p class="small">Apply replaces matching solar floor, adders, roof costs and commission tiers, HVAC Plan A margins and bundle settings. Other fields are reference only. Saved contracts stay unchanged.</p>
+    <button class="btn primary" id="nxApply">Apply matching rates to pricing settings</button>`;
+}
+function nxEstimate(data,town,zone,kind,price){
+  const matched=data.towns.map(line=>line.split('|')).find(a=>a[0].toLowerCase()===town.trim().toLowerCase());
+  if(matched && ((kind==='solar'&&price===30000)||(kind==='battery'&&price===17000))){
+    const start=kind==='solar'?3:7;
+    return {total:Number(matched[start+3]),detail:matched.slice(start,start+3).map(Number),sample:true};
+  }
+  const layer=Number(matched?.[2]||zone),rates=data.zones[layer-1];
+  if(!rates||!Number.isFinite(price)||price<=0)return null;
+  const [rate,electric,battery,added]=rates;
+  const building=Math.round(price*rate/10)/100;
+  return {layer,total:kind==='solar'?building+electric:kind==='battery'?battery:added};
+}
+function nxPermitView(data,box){
+  box.innerHTML=`<form class="form"><label class="f">Town<input class="inp" name="town" list="nxTowns" placeholder="Woburn"><datalist id="nxTowns">${data.towns.map(s=>`<option value="${esc(s.split('|')[0])}"></option>`).join('')}</datalist></label>
+    <label class="f">Fallback distance from Boston City Hall<select class="inp" name="zone"><option value="">Select if town is missing</option>${['Under 6 mi','6–12 mi','12–20 mi','20–35 mi','35–60 mi','60+ mi'].map((l,i)=>`<option value="${i+1}">${l}</option>`).join('')}</select></label>
+    <label class="f">Job<select class="inp" name="kind"><option value="solar">Solar</option><option value="battery">Battery only</option><option value="added">Battery added to solar</option></select></label>
+    <label class="f">Contract value ($)<input class="inp" type="number" name="price" min="0.01" step="0.01" required value="30000"></label>
+    <button class="btn primary" type="submit">Estimate fees</button><div class="full" aria-live="polite" id="nxAmount"></div></form>
+    <p class="small muted">Budget estimates only · Dec 12, 2026. Town examples assume 8 kW, 20 panels at $30,000 or one $17,000 battery. Other values use distance bands. Use Nexis for ZIP codes, custom sizes and local rules.</p>`;
+  const form=box.querySelector('form'),out=box.querySelector('#nxAmount');
+  form.oninput=()=>out.textContent='';
+  form.elements.kind.onchange=()=>{form.elements.price.value=form.elements.kind.value==='solar'?30000:17000;};
+  form.onsubmit=e=>{
+    e.preventDefault();
+    const f=form.elements,r=nxEstimate(data,f.town.value,f.zone.value,f.kind.value,Number(f.price.value));
+    out.textContent=!r?'Choose a listed town or a distance band.':money2(r.total)+(r.sample?' · Town example · Building '+money2(r.detail[0])+' · Electrical '+money2(r.detail[1])+' · Fire '+money2(r.detail[2]):' · Zone '+r.layer+' estimate');
+  };
+}
+function nxSection(section){
+  if(!cloud.on||!cloud.company?.home||section==='pricing'&&!canAdmin())return '';
+  return `<div class="card mb"><div class="card-h"><button class="btn" data-act="nxReference" data-section="${section}">${section==='pricing'?'Pricing settings · Nexis':'Permit estimator'}</button><a target="_blank" rel="noopener noreferrer" href="https://portal.nexispower.com/admin/${section}">Open live Nexis ↗</a></div><div class="card-b" hidden></div></div>`;
+}
+ACT.nxReference=async el=>{
+  const section=el.dataset.section, box=el.closest('.card').querySelector('.card-b');
+  if(!nxSection(section))return;
+  if(!box.hidden){box.hidden=true;return;}
+  box.hidden=false;box.textContent='Loading…';
+  const company=cloud.company.id;
+  try{
+    const {data,error}=await cloud.sb.from('nexis_reference_v2').select('section,payload').eq('company_id',company).in('section',section==='pricing'?['pricing','admin']:['permits']);
+    if(error||!data?.length||company!==cloud.company.id)throw Error('Reference unavailable for this account.');
+    const rows=Object.fromEntries(data.map(x=>[x.section,x.payload]));
+    if(section==='permits')return nxPermitView(rows.permits,box);
+    const cfg=nxCatalog(rows.pricing);
+    box.innerHTML=nxPricingView(rows.pricing,rows.admin);
+    box.querySelector('#nxApply').onclick=()=>confirmDlg('Replace the matching pricing fields for Nexis Power? This affects future quotes and edits.',()=>{
+      if(!canAdmin()||!cloud.company?.home||company!==cloud.company.id)return;
+      const p=prStore();
+      for(const k of ['hvac','roofing','solar','bundle'])p[k]={...p[k],...cfg[k]};
+      p.adders=p.adders||{};
+      for(const k of ['solar','roofing'])p.adders[k]={...p.adders[k],...cfg.adders[k]};
+      p.discountCapPct=cfg.discountCapPct;
+      runLog('settings','Nexis V2 pricing applied');save();render();
+    });
+  }catch(e){box.textContent=e.message;}
+};
+
 function qbPricing() {
   const P = PR(), get = p => p.split('.').reduce((o, k) => o == null ? o : o[k], P);
-  return `<div class="auth-msg mb">${cloud.company && !cloud.company.home ? 'Set your own prices here.' : 'Prices come from the Nexis Command Center.'} Changes apply to new and edited proposals; saved proposals keep their price.</div>
+  return nxSection('pricing')+`<div class="auth-msg mb">Set your own prices here. Changes apply to new and edited proposals; saved proposals keep their price.</div>
   <div class="grid g2">${PR_FIELDS.map(([t, fs]) => `<div class="card mb"><div class="card-h"><h3>${t}</h3></div><div class="card-b qb-grid">${fs.map(([p, l, ty]) => `<label class="f ${ty === 'text' ? 'full' : ''}">${l}<input class="inp" data-act-input="prSet" data-p="${p}" ${ty === 'text' ? '' : ty === 'color' ? 'type="color"' : 'type="number" step="any"'} value="${esc(get(p))}"></label>`).join('')}</div></div>`).join('')}
   <div class="card mb"><div class="card-h"><h3>Roofing materials</h3><button class="btn sm" data-act="prMat">＋ Material</button></div><div class="card-b">${P.roofing.materials.map((m, i) => `<div class="qb-row"><input class="inp" data-act-input="prMatSet" data-i="${i}" data-f="0" value="${esc(m[0])}"><label class="small">$/sq<input class="inp sm" type="number" data-act-input="prMatSet" data-i="${i}" data-f="1" value="${m[1]}"></label><label class="small">floor<input class="inp sm" type="number" data-act-input="prMatSet" data-i="${i}" data-f="2" value="${m[2]}"></label>${i ? `<button class="btn ghost sm danger" data-act="prMatDel" data-i="${i}">✕</button>` : ''}</div>`).join('')}</div></div>
   ${['solar', 'roofing', 'hvac'].map(d => `<div class="card mb"><div class="card-h"><h3>${DIV[d].name} adders</h3></div><div class="card-b">${prAdders(d).filter(a => a[2] !== 'var').map(([k, n, u, p]) => `<div class="qb-l"><span>${esc(n)} <span class="small muted">${u === 'w' ? '$/W' : u === 'fix' ? 'flat $' : u === 'sq' ? '$/sq' : u === 'ft' ? '$/ft' : '$ each'}</span></span><input class="inp sm" style="width:100px;text-align:right" type="number" step="any" data-act-input="prAdd" data-d="${d}" data-k="${k}" value="${p}"></div>`).join('')}</div></div>`).join('')}</div>`;
@@ -6482,18 +8307,54 @@ Object.assign(INPUT, {
   prMatSet: el => { const s = prStore(); s.roofing = s.roofing || {}; const m = s.roofing.materials = JSON.parse(JSON.stringify(PR().roofing.materials)); m[+el.dataset.i][+el.dataset.f] = el.dataset.f === '0' ? el.value : num(el.value); save(); toast('Pricing saved'); },
 });
 Object.assign(ACT, {
+  qbJump: () => { const area = $('#qbSum'); area.focus(); area.scrollIntoView({ block: 'start' }); },
+  qbPin: () => {
+    const c = qbCalc(QB), issues = qbReview(QB, c);
+    if (issues.length) return toast(issues[0]);
+    const base = qbComparisons.get(QB), options = qbChoices(QB,c);
+    if (base?.customer === QB.customerId && options.length <= base.options.length) return toast('Change the draft before keeping another option.');
+    if (options.length > 2) return;
+    qbComparisons.set(QB, { customer: QB.customerId, net: options[0].net, options,
+      label: options[0].services.map(s=>s.title+' · '+s.headline).join(' / ') });
+    render();
+    toast('Option kept in the draft. Edit the draft to compare.');
+  },
+  qbShowOptions: () => {
+    const c = qbCalc(QB), issues = qbReview(QB,c);
+    if (issues.length) return toast(issues[0]);
+    const options = qbChoices(QB,c);
+    if (!options.length) return;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'qo-board';
+    dialog.innerHTML = qbBoard(options);
+    dialog.setAttribute('aria-labelledby','qoTitle');
+    qbBoardControls(dialog,QB,options);
+    dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+    document.body.appendChild(dialog);
+    dialog.showModal();
+  },
+  qbClear: () => { qbComparisons.delete(QB); render(); },
+  qbDuplicate: el => {
+    const h = QB.hvac, i = Number(el.dataset.i);
+    h.rows.splice(i + 1, 0, { ...h.rows[i], room: 'Room ' + (h.rows.length + 1) });
+    h.od = [];
+    render();
+  },
   qbSvc: el => { QB.svc[el.dataset.k] = !QB.svc[el.dataset.k]; render(); },
   qbSet: el => { qbSetPath(QB, el.dataset.p, num(el.dataset.v)); render(); },
-  qbRowAdd: el => { const t = el.dataset.t, b = hvBtus(QB.hvac.brand, t); QB.hvac.rows.push({ room: t === 'a' ? 'Whole floor (ducted)' : 'Room ' + (QB.hvac.rows.length + 1), type: t, btu: t === 'a' ? (b.find(x => x >= 24000) || b[0]) : (b.find(x => x >= 9000) || b[0]) }); QB.hvac.od = []; render(); },
-  qbRowDel: el => { QB.hvac.rows.splice(+el.dataset.i, 1); QB.hvac.od = []; render(); },
-  qbNew: () => { QB = qbNew(); location.hash = '#/quote'; render(); },
+  qbRowAdd: el => { const t = el.dataset.t, b = hvBtus(QB.hvac.brand, t); QB.hvac.rows.push({ room: t === 'a' ? 'Whole floor (ducted)' : 'Room ' + (QB.hvac.rows.length + 1), type: t, btu: t === 'a' ? (b.find(x => x >= 24000) || b[0]) : (b.find(x => x >= 9000) || b[0]) }); QB.hvac.ahriCooling=""; QB.hvac.od = []; render(); },
+  qbRowDel: el => { QB.hvac.rows.splice(+el.dataset.i, 1); QB.hvac.ahriCooling=""; QB.hvac.od = []; render(); },
+  qbNew: () => confirmDlg('Discard unsaved changes and start a new proposal?', () => { QB = qbNew(); location.hash = '#/quote'; render(); }),
   qbTab: el => { QB.tab = el.dataset.t; render(); },
-  qbSave: () => qbSave('#/proposal/{id}'),
-  qbPreview: () => { const c = qbCalc(QB); if (!c.sv.length) { toast('Pick a service first'); return; } const fake = { number: 'DRAFT', createdAt: iso(new Date()), validUntil: ymd(addDays(new Date(), 30)), customerId: QB.customerId, proposal: { by: '' } };
-    modal({ title: 'Customer view (draft)', wide: true, body: `<div class="qb-doc">${window.NexisProposal.html(qbPub(QB, c), propCtx(fake))}</div>`, foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" id="qbPvSave">Save proposal</button>`, onMount(bg, close) { $('#qbPvSave', bg).onclick = () => { close(); qbSave('#/proposal/{id}'); }; } }); },
+  qbSave: qbCommit,
+  qbPreview: () => { const c = qbCalc(QB); if (!c.sv.length) { toast('Pick a service first'); return; }
+    const priceIssues = qbReview(QB, c).filter(x => x !== 'Select a customer.');
+    if (priceIssues.length) return toast(priceIssues[0]);
+    const fake = { number: 'DRAFT', createdAt: iso(new Date()), validUntil: ymd(addDays(new Date(), 30)), customerId: QB.customerId, proposal: { by: '' } };
+    modal({ title: 'Customer view (draft)', wide: true, body: `<div class="qb-doc">${window.NexisProposal.html(qbPub(QB, c), propCtx(fake))}</div>`, foot: `<button class="btn" data-dismiss>Close</button><button class="btn primary" id="qbPvSave">${qbNeedsCopy(QB) ? 'Save as new' : 'Save proposal'}</button>`, onMount(bg, close) { $('#qbPvSave', bg).onclick = () => { close(); qbCommit(); }; } }); },
   prMat: () => { const s = prStore(); s.roofing = s.roofing || {}; s.roofing.materials = [...JSON.parse(JSON.stringify(PR().roofing.materials)), ['New material', 700, 643]]; save(); render(); },
   prMatDel: el => { const s = prStore(); s.roofing = s.roofing || {}; const m = JSON.parse(JSON.stringify(PR().roofing.materials)); m.splice(+el.dataset.i, 1); s.roofing.materials = m; save(); render(); },
-  qbFromLead: el => { QB = null; location.hash = '#/quote?lead=' + el.dataset.id; },
+  qbFromLead: el => { if (!propsOn()) return openNexisProposal(); QB = null; location.hash = '#/quote?lead=' + el.dataset.id; },
 });
 // La vista previa de un estimado con propuesta abre la propuesta con marca.
 const _previewEstimate = previewEstimate;
@@ -6584,7 +8445,51 @@ function propEmailText(e) {
   const c = cust(e.customerId), first = String(c.name || '').split(' ')[0] || 'there', pub = e.proposal && e.proposal.pub, rn = repName();
   return `Hi ${first},\n\nThank you for the time you spent with us. Your ${pub ? (pub.services || []).map(s => s.short.toLowerCase()).join(' + ') : ''} proposal from ${db.settings.company} is ready. It shows exactly what's included, your price${pub && num(pub.rebate) ? ', the rebates you can expect' : ''} and your payment options.\n\nWhen you're ready, click the button below to review it and sign your agreement online — it only takes a minute. If you have any questions, just reply to this email or call me${db.settings.phone ? ' at ' + db.settings.phone : ''}.\n\n${rn ? 'Best,\n' + rn : 'Best regards'}`;
 }
+function proposalShared(e) {
+  if (!e?.proposal || e.status!=='draft') return false;
+  e.status='sent'; e.sentAt=iso(new Date());
+  log(`Proposal ${e.number} shared by signing link`);
+  emit('estimate.sent','estimate',e);
+  return true;
+}
+function proposalDelivery(e,mail,confirmed) {
+  if (!e || !['draft','sent'].includes(e.status)) return false;
+  if (!confirmed) { e.pendingEmail=mail; return true; }
+  delete e.pendingEmail;
+  const at=iso(new Date());
+  (e.emails ||= []).push({...mail,at});
+  if (e.status==='draft') {
+    e.status='sent'; e.sentAt=at;
+    emit('estimate.sent','estimate',e);
+  }
+  return true;
+}
+function proposalProgress(e) {
+  const pending=e.pendingEmail, sent=e.emails?.slice(-1)[0];
+  const open=['draft','sent'].includes(e.status);
+  const expired=e.validUntil && e.validUntil < ymd(new Date());
+  const label=!open ? (e.status==='approved'?'Approved':'Declined') : expired ? 'Expired · review pricing before sharing' : e.status==='sent' ? 'Awaiting decision' : e.signingLinkCreatedAt ? 'Signing link created · sharing unconfirmed' : 'Draft';
+  return `<div class="card mb no-print"><div class="card-b"><b>${label}</b> ${proposalAction(e)}
+    ${open && e.validUntil ? ' · Valid through '+fDate(e.validUntil) : ''}
+    ${sent ? `<div class="small muted">Last email · ${esc(sent.to)} · ${fDate(sent.at)} ${fTime(sent.at)} (${esc(sent.via)})</div>` : ''}
+    ${open && pending ? `<div class="row mt">Email app opened for ${esc(pending.to)}. Check your Sent folder.
+      <button class="btn sm primary" data-act="propConfirmMail" data-id="${esc(e.id)}">I sent it</button>
+      <button class="btn sm" data-act="propDiscardMail" data-id="${esc(e.id)}">Not sent</button></div>` : ''}
+    </div></div>`;
+}
+function resolveProposalEmail(id,confirmed) {
+  const e=byId('estimates',id);
+  if (!e?.pendingEmail || !['sent','draft'].includes(e.status)) return;
+  if (confirmed) proposalDelivery(e,{...e.pendingEmail,via:'email app · manually confirmed'},true);
+  else delete e.pendingEmail;
+  log(`Proposal ${e.number} · email ${confirmed?'confirmed by seller':'marked unsent'}`);
+  save(); render();
+}
+ACT.propConfirmMail=el=>resolveProposalEmail(el.dataset.id,true);
+ACT.propDiscardMail=el=>resolveProposalEmail(el.dataset.id,false);
 async function propEmailModal(e) {
+  if (e.pendingEmail) { location.hash='#/proposal/'+e.id; return toast('Resolve the previous email first.'); }
+  if (!['sent','draft'].includes(e.status)) return toast('This proposal is closed.');
   const c = cust(e.customerId), subj = `Your ${db.settings.company} proposal ${e.number}`;
   let status = null;
   if (cloud.on) { try { status = await emailCall('status'); } catch (err) { status = { configured: false }; } }
@@ -6601,6 +8506,10 @@ async function propEmailModal(e) {
       (async () => {
         const btn = $('.modal [data-save]'); if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
         try {
+          if (byId('estimates',e.id)!==e || e.pendingEmail || !['draft','sent'].includes(e.status)) throw new Error('Reopen this proposal before sending.');
+          if (!marginState(e).ok) throw new Error('Pricing approval required.');
+          if (c.consent?.email === false) throw new Error('Customer opted out of email.');
+          if (!direct && ghlOn() && c.id && (v.cc || v.to.trim().toLowerCase() !== (c.email||'').trim().toLowerCase())) throw new Error('HighLevel uses the contact email only. Check the address and remove CC.');
           let how = '', link = '';
           if (direct) { const r = await emailCall('send', { estimateId: e.id, to: v.to, cc: v.cc, subject: v.subject, message: v.message, base: portalBase(), repName: repName() }); how = 'email'; link = r.link; }
           else {
@@ -6609,10 +8518,14 @@ async function propEmailModal(e) {
             if (ghlOn() && c.id) { await ghlSend(c, 'Email', body, v.subject); how = 'HighLevel'; }
             else { location.href = `mailto:${encodeURIComponent(v.to)}?${v.cc ? 'cc=' + encodeURIComponent(v.cc) + '&' : ''}subject=${encodeURIComponent(v.subject)}&body=${encodeURIComponent(body)}`; how = 'email app'; }
           }
-          if (e.status === 'draft') { e.status = 'sent'; e.sentAt = iso(new Date()); emit('estimate.sent', 'estimate', e); }
-          (e.emails = e.emails || []).push({ at: iso(new Date()), to: v.to, cc: v.cc || '', subject: v.subject, via: how, by: me() });
-          log(`Proposal ${e.number} emailed to ${v.to} (${how})`); save(); m.close(); render();
-          toast(how === 'email app' ? 'Email app opened — press send there' : `✉ Proposal sent to ${v.to}`);
+          const manual=how==='email app';
+          if (!proposalDelivery(e,{at:iso(new Date()),to:v.to,cc:v.cc || '',subject:v.subject,via:how,by:me()},!manual)) {
+            m.close(); render(); return toast('Proposal closed during sending. Verify delivery before retrying.');
+          }
+          log(`Proposal ${e.number} · ${manual?'email app opened for':'emailed to'} ${v.to} (${how})`); save(); m.close();
+          if (manual) location.hash='#/proposal/'+e.id;
+          render();
+          toast(manual ? 'Confirm here after sending in your email app.' : `✉ Proposal sent to ${v.to}`);
         } catch (err) { if (btn) { btn.disabled = false; btn.textContent = direct ? '✉ Send email' : 'Try again'; } toast('Not sent: ' + err.message); }
       })();
       return false;
@@ -6623,9 +8536,9 @@ Object.assign(ACT, { propEmail: el => propEmailModal(byId('estimates', el.datase
 // Botones: email y contrato en la propuesta y en el estimado.
 const _propRoute = ROUTES.proposal;
 ROUTES.proposal = id => { const html = _propRoute(id), e = db.estimates.find(x => x.id === id); if (!e || !e.proposal) return html;
-  const sent = (e.emails || []).slice(-1)[0];
+
   return html.replace('<button class="btn primary" onclick="window.print()">', `<a class="btn" href="#/agreement/${e.id}">📄 Agreement${e.status === 'approved' ? ' ✓' : ''}</a>${e.status !== 'approved' && e.status !== 'declined' ? `<button class="btn ok" data-act="propEmail" data-id="${e.id}">✉ Email to customer</button>` : ''}<button class="btn primary" onclick="window.print()">`)
-    .replace('<div id="portalInfo"', `${sent ? `<div class="small muted mb no-print">Last emailed to ${esc(sent.to)} · ${fDate(sent.at)} ${fTime(sent.at)} (${esc(sent.via)})</div>` : ''}<div id="portalInfo"`); };
+    .replace('<div id="portalInfo"', `${proposalProgress(e)}<div id="portalInfo"`); };
 const _estRoute2 = ROUTES.estimate;
 ROUTES.estimate = id => { const html = _estRoute2(id), e = db.estimates.find(x => x.id === id); if (!e || !e.proposal) return html;
   return html.replace('<a class="btn" href="#/proposal/', `${e.status !== 'approved' && e.status !== 'declined' ? `<button class="btn ok" data-act="propEmail" data-id="${e.id}">✉ Email proposal</button>` : ''}<a class="btn" href="#/agreement/${e.id}">📄 Agreement${e.status === 'approved' ? ' ✓' : ''}</a><a class="btn" href="#/proposal/`); };
@@ -6649,15 +8562,39 @@ const PH_SLOTS = [
   ['Roofing & HVAC (generic)', [['roofing.material', 'Roofing material'], ['hvac.w', 'Wall unit (any brand)'], ['hvac.out', 'Outdoor unit (any brand)']]],
 ];
 const phAbs = u => { u = String(u || '').trim(); if (!u) return ''; try { return new URL(u, location.href).href; } catch (e) { return ''; } };
-const phGet = (P, k) => phAbs((P.photos || {})[k]);
+const phGet = (P,k) => {
+  const url=P.photos?.[k];
+  return phAbs(/^img\/proposal\/(?:eq-(?:panel|inverter|battery|indoor|outdoor)|solar-cover|hero-roofing|hvac-cover)\.jpg$/.test(url) ? PR_DEF.photos[k] : url);
+};
+const seriesPhotos = {
+  'Mitsubishi MXZ-3D30NLHZ': 'https://www.mitsubishicomfort.com/_next/image?q=90&url=https%3A%2F%2Fdw2p0k56b2hr9.cloudfront.net%2FME_MXZ_3_D30_NLHZ_U1_individual_ea89ba3eaa.png&w=384',
+  'Fujitsu ASUH09KPAS': 'https://skipthewarehouse.com/wp-content/uploads/2025/03/fujitsu-asuh09kpas-075-ton-r-32-ductless-mini-split-indoor-wall-mounted-unit.webp',
+  'Midea MO1HE-H24B-2A': 'https://cdn11.bigcommerce.com/s-p59otkdku4/images/stencil/500x500/products/179/621/Midea_MO1HE-H24B-2A_Extreme_AHU_Heat_Pump_-_2_Ton__60135.1758471631.png?c=1',
+  'Fujitsu ASUH12KPAS': 'https://hirschcontent.com/images/Fujitsu_ASUH12KPAS.jpg',
+  'Mitsubishi MSZ-FX12NL': 'https://www.acunitsforless.com/cdn/shop/files/mitsubishi-msz-fx12nl-muz-fx12nlhz-12000-btu-299-seer2-wall-mounted-hyper-heating-heat-pump-systemmitsubishiacunitsforless-9508376.png?v=1768335135&width=1214',
+  'JA Solar JAM54D41 440': 'https://solarscouts.de/media/image/product/6142/lg/ja-solar-440w-jam54d41-bifazial-fullblack-n-type-glas-glas.png',
+  'Midea MSEHU-': 'https://productcatalog.sheret.com/DocServer/DSAnonDownloadServlet?action=image&key=DS02881f7a-f31a-444d-8b7d-2b4004ba73b9&page=1&type=product-images',
+  'Enphase IQ8+': 'https://enphase.com/sites/default/files/2023-03/IQ8PLUS-72-M-US_1.png',
+  'Enphase IQ Battery 10C': 'https://enphase.com/sites/default/files/styles/max_size_2800xauto_/public/2025-04/5.png?itok=b53UA3CY',
+  'GAF Timberline HDZ': 'https://www.gaf.ca/-/media/images/content/card-with-link/card-image/gaf/plan-design/tile_charcoal-high-res.png?as=0&hash=09E1AEE3B269EA8BDEC4710152E39492&width=509',
+  'Quilt QI1-': 'https://quilt-pumps.transforms.svdcdn.com/production/general/Slideshow-Better-Climate/Slideshow-idu-square-3.png?auto=format&crop=focalpoint&dm=1745332453&fit=crop&fp-x=0.5&fp-y=0.5&h=1920&q=80&s=e33c56b2492249215b0dbd754b45bd3e&w=2880',
+  'Mitsubishi MSZ-GX': 'https://gotductless.com/cdn/shop/files/GX-small_chassis_on_wall-1000x667_150.png?v=1743134132&width=4096',
+  'Mitsubishi MXZ-SM': 'https://mitsubishicomfort.com/_next/image?q=90&url=https%3A%2F%2Fmetus-cms-dev.s3.us-east-2.amazonaws.com%2FSMART_MULTI_Heat_Pump_MXZ_SM_5ecc997103.webp&w=3840',
+  'Fujitsu AOUH18KWAS2': 'https://d3nq8rpsskbdh6.cloudfront.net/userfiles/product/images/ao/uh/18/aouh18kwas2-fujimg1_medium.jpg',
+  'Midea MO4HX-H27B-2A': 'https://cdn11.bigcommerce.com/s-p59otkdku4/images/stencil/1000x1000/products/209/616/Midea_MO4HX-H27B-2A_-_Heat_Pump_Outdoor_Unit_-_2.25_Ton__70777.1758327400.jpg?c=1',
+};
+function seriesPhoto(model) {
+  const key=Object.keys(seriesPhotos).find(k=>String(model).toLowerCase().startsWith(k.toLowerCase()));
+  return key ? seriesPhotos[key] : '';
+}
 function phEquipment(q, c) {
   const P = c.P, eq = []; let hero = '';
   for (const s of c.sv) {
     if (s.div === 'solar') {
       hero = hero || phGet(P, 'hero.solar');
-      eq.push({ div: 'solar', label: 'Solar panels', name: q.solar.panelModel || P.solar.panelModel, spec: `${num(q.solar.panels)} panels · ${kw(s.W)} kW system`, img: phGet(P, 'solar.panel') });
-      eq.push({ div: 'solar', label: 'Inverters', name: P.solar.inverter, spec: /micro/i.test(P.solar.inverter) ? 'One under every panel — panel-level monitoring' : 'Converts solar power for your home', img: phGet(P, 'solar.inverter') });
-      if (num(q.solar.batteries)) eq.push({ div: 'solar', label: 'Battery backup', name: P.solar.battery, spec: `${num(q.solar.batteries)} batter${num(q.solar.batteries) === 1 ? 'y' : 'ies'} · keeps power on in an outage`, img: phGet(P, 'solar.battery') });
+      eq.push({ div: 'solar', label: 'Solar panels', name: q.solar.panelModel || P.solar.panelModel, spec: `${num(q.solar.panels)} panels · ${kw(s.W)} kW system`, img: phGet(P, 'solar.panel') || seriesPhoto(q.solar.panelModel || P.solar.panelModel) });
+      eq.push({ div: 'solar', label: 'Inverters', name: P.solar.inverter, spec: /micro/i.test(P.solar.inverter) ? 'One under every panel — panel-level monitoring' : 'Converts solar power for your home', img: phGet(P, 'solar.inverter') || seriesPhoto(P.solar.inverter) });
+      if (num(q.solar.batteries)) eq.push({ div: 'solar', label: 'Battery backup', name: P.solar.battery, spec: `${num(q.solar.batteries)} batter${num(q.solar.batteries) === 1 ? 'y' : 'ies'} · keeps power on in an outage`, img: phGet(P, 'solar.battery') || seriesPhoto(P.solar.battery) });
     }
     if (s.div === 'roofing') {
       hero = hero || phGet(P, 'hero.roofing');
@@ -6667,14 +8604,15 @@ function phEquipment(q, c) {
       const b = q.hvac.brand, bk = `hvac.${b}.`;
       hero = hero || phGet(P, bk + 'hero') || phGet(P, 'hero.hvac');
       const byType = {};
-      s.rows.forEach(r => { (byType[r.type] = byType[r.type] || []).push(r); });
-      for (const [t, rs] of Object.entries(byType)) {
+      s.rows.forEach(r => { const key = r.type + '|' + r.unit.m; (byType[key] ||= []).push(r); });
+      for (const rs of Object.values(byType)) {
+        const t = rs[0].type;
         const models = [...new Set(rs.map(r => r.unit.m))];
-        eq.push({ div: 'hvac', label: `Indoor · ${HV_TYPE[t] || t}${rs.length > 1 ? ` × ${rs.length}` : ''}`, name: `${b} ${models.join(' / ')}`, spec: rs.map(r => `${(r.unit.btu / 1000).toFixed(0)}K BTU${r.room ? ' · ' + r.room : ''}`).join(', '), img: phGet(P, bk + t) || (t === 'w' ? phGet(P, 'hvac.w') : '') });
+        eq.push({ div: 'hvac', label: `Indoor · ${HV_TYPE[t] || t}${rs.length > 1 ? ` × ${rs.length}` : ''}`, name: `${b} ${models.join(' / ')}`, spec: rs.map(r => `${(r.unit.btu / 1000).toFixed(0)}K BTU${r.room ? ' · ' + r.room : ''}`).join(', '), img: phGet(P, bk + t) || (models.every(m=>seriesPhoto(b+' '+m)===seriesPhoto(b+' '+models[0])) ? seriesPhoto(b+' '+models[0]) : '') });
       }
       const byM = {};
       s.out.forEach(o => { (byM[o.unit.m] = byM[o.unit.m] || []).push(o); });
-      for (const [m, os] of Object.entries(byM)) eq.push({ div: 'hvac', label: `Outdoor unit${os.length > 1 ? ` × ${os.length}` : ''}`, name: `${b} ${m}`, spec: [os[0].unit.z > 1 ? `Multi-zone (up to ${os[0].unit.z} rooms)` : 'Single-zone', os[0].unit.hyper ? 'cold-climate heat pump' : 'heat pump'].join(' · '), img: phGet(P, bk + 'out') || phGet(P, 'hvac.out') });
+      for (const [m, os] of Object.entries(byM)) eq.push({ div: 'hvac', label: `Outdoor unit${os.length > 1 ? ` × ${os.length}` : ''}`, name: `${b} ${m}`, spec: [os[0].unit.z > 1 ? `Multi-zone (up to ${os[0].unit.z} rooms)` : 'Single-zone', os[0].unit.hyper ? 'cold-climate heat pump' : 'heat pump'].join(' · '), img: phGet(P, bk + 'out') || seriesPhoto(b+' '+m) });
     }
   }
   return { hero, equipment: eq };
@@ -6730,7 +8668,7 @@ const CO_DEF = {
   workRoofing: '10', workSolar: '', workHvac: '',
 };
 const LIB_DEF = [
-  { key: 'gaf-hdz', match: 'Timberline HDZ', div: 'roofing', brand: 'GAF', name: 'Timberline HDZ®', kind: 'Shingle', logo: 'img/proposal/logo-gaf.png', photo: 'img/proposal/roof-shingle-detail.jpg', cover: 'img/proposal/roof-cover.jpg',
+  { key: 'gaf-hdz', match: 'Timberline HDZ', div: 'roofing', brand: 'GAF', name: 'Timberline HDZ®', kind: 'Shingle', logo: 'img/proposal/logo-gaf.png', photo: seriesPhoto('GAF Timberline HDZ'), cover: '',
     desc: 'Timberline HDZ® architectural shingles from GAF, made with LayerLock™ Technology and the StrikeZone™ nailing area for a more secure installation, with a Class A fire rating and wind protection with no maximum wind speed limit.',
     why: { title: 'Why Timberline HDZ®', sub: 'Timberline HDZ® · LayerLock™ Technology', kicker: 'LayerLock™ Technology', head: 'Every nail where it belongs, and layers that hold together',
       body: 'LayerLock™ mechanically fuses the common bond between the overlapping layers of each shingle. That added strength makes room for the StrikeZone™ nailing area, which GAF calls the industry’s widest, so our crew can nail each shingle exactly where it should be.',
@@ -6749,21 +8687,21 @@ const LIB_DEF = [
       foot: 'Source: enphase.com. See Enphase’s limited warranty for complete coverage and restrictions.' },
     mfg: { brand: 'Enphase', title: 'Enphase 25-year limited warranty', body: 'Your IQ8 microinverters are covered by Enphase’s 25-year limited warranty.', bullets: [] },
     warr: [['Enphase IQ8 microinverters', '25 years']] },
-  { key: 'mitsubishi', match: 'Mitsubishi', div: 'hvac', brand: 'Mitsubishi Electric', name: 'Hyper-Heat heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-mitsubishi.png', photo: 'img/proposal/hvac-outdoor-winter.jpg',
+  { key: 'mitsubishi', match: 'Mitsubishi', div: 'hvac', brand: 'Mitsubishi Electric', name: 'Hyper-Heat heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-mitsubishi.png', photo: '',
     desc: 'Ductless and ducted heat pumps from Mitsubishi Electric that heat and cool your home room by room, with inverter-driven compressors that adjust their speed instead of switching on and off.',
     why: { title: 'Why Mitsubishi Electric', sub: 'Hyper-Heat (H2i®) technology', kicker: 'Hyper-Heat technology', head: 'Built for New England winters',
       body: 'Mitsubishi Electric Hyper-Heat (H2i®) outdoor units are designed to keep heating your home on the coldest days, while the same system cools in summer.',
       bullets: ['Hyper-Heat models are designed to heat in outdoor temperatures as low as -13°F', 'Inverter-driven compressors run quietly and efficiently', 'Each room can have its own temperature', 'One system for heating and cooling'],
       tiles: [['-13°F', 'Cold-climate heating', 'Hyper-Heat outdoor units are designed to operate in temperatures down to -13°F.'], ['Room by room', 'Zoned comfort', 'Each indoor unit has its own controls and setpoint.']],
       foot: 'Performance varies by model, installation and conditions. Source: mitsubishicomfort.com. See Mitsubishi Electric’s limited warranty for coverage and registration requirements.' } },
-  { key: 'midea', match: 'Midea', div: 'hvac', brand: 'Midea', name: 'ductless heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-midea.png', photo: 'img/proposal/hvac-outdoor-winter.jpg',
+  { key: 'midea', match: 'Midea', div: 'hvac', brand: 'Midea', name: 'ductless heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-midea.png', photo: '',
     desc: 'Ductless heat pumps from Midea that heat and cool your home room by room, with inverter compressors that adjust their speed to hold a steady temperature.',
     why: { title: 'Why Midea', sub: 'Inverter heat pumps', kicker: 'Inverter heat pump technology', head: 'Efficient comfort in every season',
       body: 'Midea heat pumps use variable-speed inverter compressors, so they heat in winter and cool in summer with one quiet, efficient system.',
       bullets: ['Inverter compressors adjust speed instead of switching on and off', 'Cold-climate models available for New England winters', 'Each room can have its own temperature', 'One system for heating and cooling'],
       tiles: [['Inverter', 'Variable speed', 'The compressor ramps up and down to match what each room needs.'], ['Room by room', 'Zoned comfort', 'Each indoor unit has its own controls and setpoint.']],
       foot: 'Performance varies by model, installation and conditions. Source: midea.com. See Midea’s limited warranty for coverage and registration requirements.' } },
-  { key: 'fujitsu', match: 'Fujitsu', div: 'hvac', brand: 'Fujitsu General', name: 'AIRSTAGE heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-fujitsu.png', photo: 'img/proposal/hvac-outdoor-winter.jpg',
+  { key: 'fujitsu', match: 'Fujitsu', div: 'hvac', brand: 'Fujitsu General', name: 'AIRSTAGE heat pumps', kind: 'Heat pump', logo: 'img/proposal/logo-fujitsu.png', photo: '',
     desc: 'Ductless and ducted heat pumps from Fujitsu General that heat and cool your home room by room, with inverter compressors and cold-climate models built for New England.',
     why: { title: 'Why Fujitsu General', sub: 'Inverter heat pumps', kicker: 'Inverter heat pump technology', head: 'Quiet, efficient heating and cooling',
       body: 'Fujitsu General heat pumps use inverter-driven compressors, and their cold-climate models are designed to keep heating through New England winters while the same system cools in summer.',
@@ -6771,7 +8709,7 @@ const LIB_DEF = [
       tiles: [['Cold climate', 'Winter heating', 'Cold-climate outdoor units are designed for New England winters.'], ['Room by room', 'Zoned comfort', 'Each indoor unit has its own controls and setpoint.']],
       foot: 'Performance varies by model, installation and conditions. Source: fujitsugeneral.com. See Fujitsu General’s limited warranty for coverage and registration requirements.' } },
 ];
-const BRAND_LOGOS = [[/Enphase/i, 'img/proposal/logo-enphase.png'], [/Mitsubishi/i, 'img/proposal/logo-mitsubishi.png'], [/Midea/i, 'img/proposal/logo-midea.png'], [/Fujitsu/i, 'img/proposal/logo-fujitsu.png'], [/GAF|Timberline/i, 'img/proposal/logo-gaf.png']];
+const BRAND_LOGOS = [[/JA Solar/i, 'https://images.seeklogo.com/logo-png/37/1/ja-solar-logo-png_seeklogo-371198.png'], [/Quilt/i, 'https://cdn.prod.website-files.com/6703e8bdc6de90af81588659/68082c7beddfab3ab44fe125_Quilt.png'], [/Enphase/i, 'img/proposal/logo-enphase.png'], [/Mitsubishi/i, 'img/proposal/logo-mitsubishi.png'], [/Midea/i, 'img/proposal/logo-midea.png'], [/Fujitsu/i, 'img/proposal/logo-fujitsu.png'], [/GAF|Timberline/i, 'img/proposal/logo-gaf.png']];
 const brandLogo = name => { const t = String(name || ''); const L = libAll().find(x => x.logo && x.match && t.toLowerCase().includes(String(x.match).toLowerCase())); if (L) return phAbs(L.logo); const m = BRAND_LOGOS.find(([re]) => re.test(t)); return m ? phAbs(m[1]) : ''; };
 const ROOF_LAYERS = m => [['Tear-off', 'Old shingles and underlayment removed to the deck and hauled away'], ['Deck check', 'Deck inspected; any rotted wood replaced at your agreement’s unit prices'], ['Leak barrier', 'Ice & water barrier along the eaves and in the valleys'], ['Underlayment', 'Synthetic roof deck protection over the rest of the roof'], ['Starter strip', 'Starter shingles at the eaves and rakes for a sealed first course'], ['Shingles', `${m}, nailed to the manufacturer’s instructions`], ['Ridge & flashing', 'Ridge cap shingles, new drip edge, step and headwall flashing']];
 const INCL = {
@@ -6785,21 +8723,24 @@ const lines2 = t => String(t || '').split('\n').map(l => l.split('|').map(x => x
 const brandTheme = () => ({ ...THEME_DEF, ...((db.settings.pricing || {}).theme || {}) });
 const coProfile = () => ({ ...CO_DEF, ...((db.settings.pricing || {}).profile || {}) });
 const libAll = () => { const o = (db.settings.pricing || {}).lib || {}, custom = Array.isArray(o._custom) ? o._custom : []; return [...LIB_DEF.map(x => ({ ...x, ...(o[x.key] || {}) })), ...custom]; };
-const libFind = (div, text) => { const t = String(text || '').toLowerCase(); return libAll().find(x => x.match && (!x.div || x.div === div) && t.includes(String(x.match).toLowerCase())) || null; };
+const libFind = (div, text) => { const t = String(text || '').toLowerCase(); return libAll().reverse().sort((a,b)=>String(b.match||"").length-String(a.match||"").length).find(x => x.match && (!x.div || x.div === div) && t.includes(String(x.match).toLowerCase())) || null; };
 const fillCo = (v, co) => typeof v === 'string' ? v.replace(/\{company\}/g, co) : Array.isArray(v) ? v.map(x => fillCo(x, co)) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fillCo(x, co)])) : v;
 function propV2(q, c, pub) {
   const P = c.P, coName = db.settings.company || 'Our company', C = coProfile(), T = brandTheme();
-  pub.theme = { ...T, ...(q && q.color ? { accent: q.color } : {}), logo: phAbs(T.logo || db.settings.logo || '') };
+  const identity = coInfo();
+  pub.theme = { ...T, name:identity.name, accent:q?.color || identity.color || T.accent, logo:identity.logo || phAbs(T.logo || pub.brand?.logo || '') };
+  pub.brand = { ...pub.brand, logo:pub.theme.logo, color:identity.color || pub.brand?.color };
   pub.co = fillCo({ headline: C.headline, place: C.place, intro: C.intro, stats: lines2(C.stats), creds: C.creds, lic: C.lic, photo: phAbs(C.photo), photoCap: C.photoCap, reviews: lines2(C.reviews) }, coName);
   const rn = repName(); pub.rep = { name: rn, email: cloud.on && cloud.user ? cloud.user.email : '', phone: ((db.techs.find(t => t.id === cloud.techId) || {}).phone) || '' };
   const work = d => { const y = { roofing: C.workRoofing, solar: C.workSolar, hvac: C.workHvac }[d]; return { years: y || '', title: 'If our installation fails, we fix it', body: y ? `Every ${d === 'roofing' ? 'roof' : d === 'solar' ? 'system' : 'system'} we install is backed by a ${y}-year workmanship warranty from the date of completion. It covers defects in the installation, on top of the manufacturer’s warranty on the materials.` : 'Your installation is backed by our workmanship warranty, as set out in your agreement, on top of the manufacturer’s warranty on the materials.', bullets: [...(y ? [`${y} years from completion`] : []), 'Covers installation defects', 'One local team to call, no runaround', 'Manufacturer claims coordinated by ' + coName], fine: 'Workmanship warranty terms are set out in your agreement. It doesn’t cover damage from storms, hail, falling objects, foot traffic, alterations by others or lack of maintenance. Manufacturer warranties cover manufacturing defects and are governed by the manufacturer’s written warranty.' }; };
-  const prodOf = (L, fb) => L ? { brand: L.brand, name: L.name, kind: L.kind, logo: phAbs(L.logo), photo: phAbs(L.photo), desc: L.desc } : fb;
+  const prodOf = (L, fb) => L ? { brand: L.brand, name: L.name, kind: L.kind, logo: phAbs(L.logo), photo: phAbs(L.photo), gallery: [L.angle,L.installed].filter(Boolean).map(v=>phAbs(v)), desc: L.desc } : fb;
   let hero = '';
   for (const s of pub.services) {
     const sv = c.sv.find(x => x.div === s.div) || {};
     s.work = fillCo(work(s.div), coName); s.incl = fillCo(INCL[s.div], coName); s.notIncl = NOT_INCL[s.div];
     if (s.div === 'roofing') {
       const L = libFind('roofing', sv.mat[0]), pr = prodOf(L, { brand: '', name: sv.mat[0], kind: 'Shingle', desc: '' });
+      pr.photo = phGet(P,'roofing.material') || pr.photo;
       s.noun = 'roof'; s.pageTitle = 'Your new roof'; s.coverKick = 'Roof replacement'; s.product = pr;
       s.glance = [['Your roof', pr.brand || 'New roof', pr.brand ? pr.name : pr.name], ['Roof area', `${sv.sq} sq`, 'full replacement'], ['Your price', money(s.price), 'installed']];
       s.stats = [['Roof area', `${sv.sq} squares`, 'measured from your roof report'], ['Material ordered', `${sv.adj} squares`, 'includes cutting waste'], ['Scope', 'Full replacement', 'tear-off to the deck']];
@@ -6807,12 +8748,12 @@ function propV2(q, c, pub) {
       s.lines = s.lines.map((l, i) => i ? l : [`Roof replacement · ${[pr.brand, pr.name].filter(Boolean).join(' ')}`, l[1], `${sv.sq} squares of roof area`]);
       if (L) { s.why = L.why; s.mfg = L.mfg; s.warr = [...(L.warr || [])]; }
       s.warr = [...(s.warr || []), [`${coName} workmanship`, C.workRoofing ? `${C.workRoofing} years` : 'Per agreement']];
-      hero = hero || (L && L.cover ? phAbs(L.cover) : '') || pr.photo || phGet(P, 'hero.roofing');
+      hero = hero || (L && L.cover ? phAbs(L.cover) : '') || phGet(P, 'hero.roofing');
     }
     if (s.div === 'solar') {
       const L = libFind('solar', P.solar.inverter), panel = libFind('solar', q.solar.panelModel || P.solar.panelModel);
       s.noun = 'solar system'; s.pageTitle = s.title.replace(/^\w/, ch => ch.toUpperCase()); s.coverKick = 'Solar energy system';
-      s.product = prodOf(panel || L, { brand: '', name: q.solar.panelModel || P.solar.panelModel, kind: 'Solar panels', desc: `${num(q.solar.panels)} high-efficiency panels with ${P.solar.inverter}.` });
+      s.product = prodOf(panel, { brand: '', name: q.solar.panelModel || P.solar.panelModel, kind: 'Solar panels', desc: `${num(q.solar.panels)} high-efficiency panels with ${P.solar.inverter}.` });
       s.glance = [['Your system', `${kw(sv.W)} kW`, `${num(q.solar.panels)} panels`], ['Est. production', `${Math.round(sv.prod).toLocaleString('en-US')} kWh`, 'per year'], ['Your price', money(s.price), 'installed']];
       s.stats = s.specs.map(([l, v]) => [l, v]);
       s.layersTitle = 'Your system, piece by piece'; s.layers = [['Solar panels', `${num(q.solar.panels)} × ${q.solar.panelModel || P.solar.panelModel}`], ['Racking & flashing', 'Rails and flashed roof attachments that keep your roof watertight'], ['Inverters', P.solar.inverter], ...(num(q.solar.batteries) ? [['Battery backup', `${num(q.solar.batteries)} × ${P.solar.battery}`]] : []), ['Monitoring', 'Production monitoring app on your phone'], ['Utility connection', 'Interconnection and net metering with your utility']];
@@ -6825,7 +8766,6 @@ function propV2(q, c, pub) {
       const L = libFind('hvac', q.hvac.brand);
       s.noun = 'heat pump system'; s.pageTitle = s.title; s.coverKick = 'Heat pump system';
       s.product = prodOf(L, { brand: q.hvac.brand, name: 'heat pump system', kind: 'Heat pump', desc: s.headline });
-      if (L && !s.product.photo) s.product.photo = phGet(P, `hvac.${q.hvac.brand}.hero`);
       s.glance = [['Your system', q.hvac.brand, `${sv.heads} indoor · ${sv.conds} outdoor`], ['Capacity', `${sv.tons.toFixed(1)} tons`, `${sv.heads} room${sv.heads === 1 ? '' : 's'}`], ['Your price', money(s.price), s.rebate ? `before ${money(s.rebate.amount)} rebate` : 'installed']];
       s.stats = [['Indoor units', String(sv.heads), 'one per zone'], ['Outdoor units', String(sv.conds), q.hvac.hyper ? 'cold-climate' : ''], ['Capacity', `${sv.tons.toFixed(1)} tons`, `${(sv.btu / 1000).toFixed(0)}K BTU`]];
       s.layersTitle = 'Your rooms'; s.layers = sv.rows.map(r => [r.room || HV_TYPE[r.type], `${(r.unit.btu / 1000).toFixed(0)}K BTU ${HV_TYPE[r.type].toLowerCase()} · ${q.hvac.brand} ${r.unit.m}`]);
@@ -6834,11 +8774,29 @@ function propV2(q, c, pub) {
       hero = hero || phGet(P, `hvac.${q.hvac.brand}.hero`) || phGet(P, 'hero.hvac');
     }
   }
+  // The cover must reflect the agreed discount, just like the investment page.
+  pub.priceLayout = 2;
+  if (pub.services.length === 1 && pub.services[0].glance) {
+    pub.services[0].glance[2] = ['Contract price', money2(pub.total),
+      pub.credit ? 'rebate already applied' : pub.rebate ? 'before estimated rebates' : pub.discount ? 'discount included' : 'installed'];
+  }
   if (pub.services.length === 1 || !pub.hero) pub.hero = hero || pub.hero;
   else if (pub.services[0].div === 'roofing') pub.hero = hero;
   { const d0 = pub.services[0] && pub.services[0].div, k = d0 === 'solar' ? 'photoSolar' : d0 === 'hvac' ? 'photoHvac' : '';
     if (k && phAbs(C[k])) { pub.co.photo = phAbs(C[k]); pub.co.photoCap = fillCo(C[k + 'Cap'] || '', coName); } }
-  pub.equipment = (pub.equipment || []).filter(x => x.div !== 'roofing').map(x => ({ ...x, logo: x.logo || brandLogo(x.name) }));
+  for (const s of pub.services) {
+    const completed = C['completed_' + s.div];
+    if (completed) s.completed = phAbs(completed);
+    if (s.product && !s.product.logo) s.product.logo = brandLogo([s.product.brand,s.product.name].join(' '));
+  }
+  pub.equipment = (pub.equipment || []).filter(x => x.div !== 'roofing').map(x => {
+    const item = libFind(x.div, x.name) || {};
+    const specific = item.match && (x.div !== 'hvac' || item.match.toLowerCase() !== q.hvac.brand.toLowerCase());
+    const custom = (db.settings.pricing?.lib || {})[item.key];
+    const img = (specific && phAbs(custom?.photo || (!item.key ? item.photo : ''))) || x.img || (specific && phAbs(item.photo)) || '';
+    const gallery = specific ? [...new Set([item.angle,item.installed].filter(Boolean).map(v=>phAbs(v)).filter(v=>v && v!==img))] : [];
+    return { ...x, img, gallery, logo: phAbs(item.logo) || x.logo || brandLogo(x.name) };
+  });
   pub.steps = pub.services.length === 1 ? STEPS2[pub.services[0].div] : [['Sign & schedule', 'E-sign your agreement; your deposit holds your dates and price.'], ['Site visit', 'We confirm measurements and placement for every part of the project.'], ['Permits & materials', 'We pull permits and order your materials.'], ['Install', 'One team installs each part of your project in the right order.'], ['Walkthrough', 'Final walkthrough, warranty documents and turn-on.']];
   pub.payNote = pub.deposit ? 'Pay the deposit by card or ACH when you sign; the balance is due when the job is complete. Financing is subject to credit approval.' : '';
   return pub;
@@ -6855,13 +8813,14 @@ const imgField = (path, label, val) => `<div class="qb-ph" style="grid-column:1/
 const _qbPricingV2 = qbPricing;
 qbPricing = () => { const T = brandTheme(), C = coProfile(), L = libAll();
   return `<div class="card mb"><div class="card-h"><h3>Proposal branding</h3><button class="btn sm" data-act="pvPreview">👁 Preview a sample proposal</button></div><div class="card-b"><p class="small muted" style="margin-top:0">Logo and colors on every proposal. Each account can use its own brand; leave the logo empty to use the ${esc(THEME_DEF.name)} wordmark.</p><div class="qb-grid">
-    ${pf('theme.name', 'Brand name (wordmark)', T.name)}${pf('theme.accent', 'Accent color', T.accent, 'color')}${pf('theme.dark', 'Dark color', T.dark, 'color')}${pf('theme.highlight', 'Highlight color', T.highlight, 'color')}${imgField('theme.logo', 'Logo (PNG with transparent background)', T.logo)}</div></div></div>
+    ${pf('theme.name', 'Brand name (wordmark)', T.name)}${pf('theme.accent', 'Accent color', T.accent, 'color')}${pf('theme.dark', 'Dark color', T.dark, 'color')}${pf('theme.highlight', 'Highlight color', T.highlight, 'color')}${imgField('theme.logo', 'Fallback logo when the company has none', T.logo)}</div></div></div>
   <div class="card mb"><div class="card-h"><h3>Company profile (“Why us” page)</h3></div><div class="card-b"><p class="small muted" style="margin-top:0">Use {company} for your company name. Stats: one per line as <code>LABEL | value | detail</code>. Reviews: <code>quote | name | town | tag</code>.</p><div class="qb-grid">
     ${pf('profile.headline', 'Headline', C.headline)}${pf('profile.place', 'Location line', C.place)}${pf('profile.intro', 'Intro paragraph', C.intro, 'area')}${pf('profile.stats', 'Stats (up to 4)', C.stats, 'area')}${pf('profile.creds', 'Credentials', C.creds, 'text', true)}${pf('profile.lic', 'Licenses line', C.lic, 'text', true)}${imgField('profile.photo', 'Job photo — roofing', C.photo)}${pf('profile.photoCap', 'Photo caption — roofing', C.photoCap, 'text', true)}${imgField('profile.photoSolar', 'Job photo — solar', C.photoSolar)}${pf('profile.photoSolarCap', 'Photo caption — solar', C.photoSolarCap, 'text', true)}${imgField('profile.photoHvac', 'Job photo — HVAC', C.photoHvac)}${pf('profile.photoHvacCap', 'Photo caption — HVAC', C.photoHvacCap, 'text', true)}${pf('profile.reviews', 'Reviews', C.reviews, 'area')}
+    ${['hvac','solar','roofing'].map(d=>imgField('profile.completed_'+d, 'Completed project — '+d+' (approved customer photo)', C['completed_'+d])).join('')}
     ${pf('profile.workRoofing', 'Workmanship warranty — roofing (years)', C.workRoofing)}${pf('profile.workSolar', 'Workmanship warranty — solar (years)', C.workSolar)}${pf('profile.workHvac', 'Workmanship warranty — HVAC (years)', C.workHvac)}</div></div></div>
   <div class="card mb"><div class="card-h"><h3>Product library</h3></div><div class="card-b"><p class="small muted" style="margin-top:0">Real product photos and brand logos for the materials you sell. A product is used when its “match” text appears in the roofing material, panel/inverter model or HVAC brand. Upload official photos from each manufacturer’s dealer marketing kit.</p>
     ${L.map((x, i) => { const base = x.custom ? `lib._custom.${i - LIB_DEF.length}` : `lib.${x.key}`; return `<details class="mt"><summary class="b">${esc([x.brand, x.name].filter(Boolean).join(' ') || x.match)} <span class="small muted">· ${esc(DIV[x.div] ? DIV[x.div].name : 'Any')} · matches “${esc(x.match)}”</span></summary><div class="qb-grid mt">
-      ${pf(base + '.match', 'Match text', x.match)}${pf(base + '.brand', 'Brand', x.brand)}${pf(base + '.name', 'Product name', x.name)}${pf(base + '.kind', 'Type label', x.kind)}${pf(base + '.desc', 'Description', x.desc, 'area')}${imgField(base + '.logo', 'Brand logo', x.logo)}${imgField(base + '.photo', 'Product photo (shown large)', x.photo)}</div></details>`; }).join('')}
+      ${pf(base + '.match', 'Match text', x.match)}${pf(base + '.brand', 'Brand', x.brand)}${pf(base + '.name', 'Product name', x.name)}${pf(base + '.kind', 'Type label', x.kind)}${pf(base + '.desc', 'Description', x.desc, 'area')}${imgField(base + '.logo', 'Brand logo', x.logo)}${imgField(base + '.photo', 'Product photo (shown large)', x.photo)}${imgField(base + '.angle', 'Second view', x.angle)}${imgField(base + '.installed', 'Installed example', x.installed)}</div></details>`; }).join('')}
     <div class="row mt"><button class="btn sm" data-act="libAdd" data-d="hvac">＋ HVAC brand</button><button class="btn sm" data-act="libAdd" data-d="roofing">＋ Roofing material</button><button class="btn sm" data-act="libAdd" data-d="solar">＋ Solar product</button></div></div></div>` + _qbPricingV2(); };
 Object.assign(INPUT, { propSet: el => { const p = el.dataset.p; if (/^lib\._custom\./.test(p)) { const s = prStore(); s.lib = s.lib || {}; s.lib._custom = s.lib._custom || []; const [, , i, f] = p.split('.'); s.lib._custom[+i] = { ...s.lib._custom[+i], [f]: el.value }; } else prSetPath(p, el.value); runLog('settings', `Proposal ${p} updated (${me()})`); save(); toast('Saved'); if (el.tagName !== 'TEXTAREA' && /logo|photo/.test(p)) render(); } });
 Object.assign(ACT, {
@@ -7144,30 +9103,33 @@ const ico = (n, cls = '') => `<svg class="ico ${cls}" viewBox="0 0 24 24" fill="
 const hydrateIcons = (root = document) => $$('[data-ico]', root).forEach(el => { el.outerHTML = ico(el.dataset.ico); });
 
 // Menu: two fixed groups, then collapsible areas. Each link is shown only if the role may open it.
-const NAV_LABEL = { home: 'Home', schedule: 'Schedule', pipeline: 'Pipeline', customers: 'Customers', leads: 'Leads', estimates: 'Estimates', jobs: 'Jobs', invoices: 'Invoices', pricebook: 'Price book', mywork: 'My work', tasks: 'Tasks', alerts: 'Notifications', money: 'Overview', finance: 'Finance', accounting: 'Accounting (QuickBooks)', exceptions: 'Exceptions', purchasing: 'Purchasing & bills', commissions: 'Commissions', mycomm: 'My commissions', plans: 'Memberships', rebates: 'Rebates & incentives', workflows: 'Workflows', quote: 'Proposal builder', tools: 'Calculators', dashboard: 'Dashboard', boards: 'Team dashboards', reports: 'Reports', runs: 'Automation log', audit: 'Audit log', team: 'Team', field: 'Field work orders', permits: 'Permits & inspections', service: 'Service & warranties', compdocs: 'Company documents', mydocs: 'My documents', setup: 'Setup', settings: 'Settings', companies: 'Companies', platform: 'Platform' };
+const NAV_LABEL = { home: 'Home', schedule: 'Schedule', pipeline: 'Pipeline', customers: 'Customers', leads: 'Leads', estimates: 'Estimates', jobs: 'Projects', invoices: 'Invoices', pricebook: 'Price book', mywork: 'My work', tasks: 'Tasks', alerts: 'Notifications', money: 'Overview', finance: 'Finance', accounting: 'Accounting (QuickBooks)', exceptions: 'Exceptions', purchasing: 'Purchasing & bills', commissions: 'Commissions', mycomm: 'My commissions', plans: 'Memberships', rebates: 'Rebates & incentives', workflows: 'Automations', quote: 'Proposal builder', tools: 'Calculators', dashboard: 'Dashboard', boards: 'Team dashboards', reports: 'Reports', runs: 'Automation log', audit: 'Audit log', team: 'Team', field: 'Field work orders', permits: 'Permits & inspections', service: 'Service & warranties', compdocs: 'Company documents', mydocs: 'My documents', setup: 'Setup', settings: 'Settings', companies: 'Companies', platform: 'Platform' };
 const NAV_ICON = { home: 'home', schedule: 'calendar', pipeline: 'pipeline', customers: 'users', leads: 'userPlus', estimates: 'file', jobs: 'briefcase', invoices: 'receipt', pricebook: 'book' };
 const NAV_GROUPS = [
   { k: 'inbox', label: 'Inbox', ic: 'inbox', items: ['mywork', 'tasks', 'alerts'] },
   { k: 'money', label: 'Money', ic: 'dollar', items: ['money', 'finance', 'accounting', 'exceptions', 'purchasing', 'commissions', 'mycomm', 'plans', 'rebates'] },
   { k: 'marketing', label: 'Marketing', ic: 'megaphone', items: ['leads', 'workflows', 'quote', 'tools'] },
   { k: 'reporting', label: 'Reporting', ic: 'chart', items: ['dashboard', 'boards', 'reports', 'runs', 'audit'] },
-  { k: 'team', label: 'Team', ic: 'team', items: ['team', 'field', 'permits', 'service', 'compdocs', 'mydocs', 'setup', 'settings', 'platform', 'companies'] },
+  {k:'operations',label:'Operations',ic:'briefcase',items:['tasks','field','permits','service','compdocs','subs']},
+  {k:'sales',label:'Sales',ic:'chart',items:['salesReps','salesRank','salesTotal']},
+  {k:'team',label:'Teams',ic:'team',items:['team','mydocs']},
 ];
 const NAV_PARENT = { deal: 'pipeline', workflow: 'workflows', pipelinesEdit: 'pipeline', sheet: 'jobs', customer: 'customers', lead: 'leads', estimate: 'estimates', job: 'jobs', invoice: 'invoices', photos: 'field', wo: 'field', ticket: 'service', duplicates: 'customers', proposal: 'quote' };
-const navOK = r => (ROUTES[r] || r === 'money') && routeAllowed(r);
+const navOK = r => (r==='estimates' && nexisProposals()) || (ROUTES[r] || r === 'money') && routeAllowed(r);
 function navBadges() {
   let exN = 0; try { exN = isFin() ? exceptionsOpen().length : 0; } catch (e) { exN = 0; }
   const today = ymd(new Date());
   return { service: (db.tickets || []).filter(t => t.status === 'new').length, tasks: (db.tasks || []).filter(t => !t.done && !t.archived && t.due <= today).length, schedule: db.jobs.filter(j => j.status === 'unscheduled').length, invoices: db.invoices.filter(i => invStatus(i) === 'overdue').length, leads: db.leads.filter(l => l.stage === 'new').length, permits: db.permits.filter(p => ['todo', 'rejected'].includes(p.status)).length, exceptions: exN, money: exN, runs: (db.runs || []).filter(r => r.status === 'error').length };
 }
 let navOpen = null;
-function renderNav() {
+function renderNav() { if(compactRole())return compactNav();
+  const foot=$("#footSettings");if(foot)foot.href=routeAllowed("settings")?"#/settings":"#/me";
   const route = (location.hash.slice(2).split('?')[0] || 'home').split('/')[0], active = navActive(route), B = navBadges();
   if (!navOpen) { navOpen = {}; try { navOpen = JSON.parse(localStorage.getItem('tasquill.navOpen') || '{}') || {}; } catch (e) { navOpen = {}; } }
   const link = (r, sub) => `<a href="#/${r}" class="${active === r ? 'active' : ''}"${active === r ? ' aria-current="page"' : ''}>${sub ? '' : `<span class="ic">${ico(NAV_ICON[r] || 'more')}</span>`}<span>${NAV_LABEL[r] || (NAV_ITEMS[r] ? NAV_ITEMS[r][2] : r)}</span>${B[r] ? `<span class="badge" aria-label="${B[r]} pending">${B[r]}</span>` : ''}</a>`;
   const g1 = ['home', 'schedule', 'pipeline'].filter(navOK), g2 = ['customers', 'estimates', 'jobs', 'invoices', 'pricebook'].filter(navOK);
   const groups = NAV_GROUPS.map(g => ({ ...g, items: g.items.filter(navOK) })).filter(g => g.items.length);
-  const grp = g => { const has = g.items.includes(active), open = state.navG === undefined ? has : state.navG === g.k; return `<details class="nav-g${has ? ' has-active' : ''}" data-navg="${g.k}" ${open ? 'open' : ''}><summary><span class="ic">${ico(g.ic)}</span><span>${g.label}</span><span class="chev">${ico('chev')}</span></summary><div class="sub">${g.items.map(r => link(r, true)).join('')}</div></details>`; };
+  const grp = g => { const has = g.items.includes(active), open = state.navG === undefined ? has : state.navG === g.k; return `<details class="nav-g${has ? ' has-active' : ''}" data-navg="${g.k}" ${open ? 'open' : ''}><summary><span class="ic">${ico(g.ic)}</span><span>${g.label}</span><span class="chev">${ico('chev')}</span></summary><div class="sub">${g.items.map(r => link(r, true)+(r==='team'?teamLinks():'')).join('')}</div></details>`; };
   $('#nav').innerHTML = g1.map(r => link(r)).join('') + (g1.length && g2.length ? '<div class="nav-sep" role="separator"></div>' : '') + g2.map(r => link(r)).join('') + (groups.length ? '<div class="nav-sep" role="separator"></div>' : '') + groups.map(grp).join('');
   $$('#nav .nav-g').forEach(d => { d.ontoggle = () => { const k = d.dataset.navg; if (d.open) { state.navG = k; $$('#nav .nav-g').forEach(o => { if (o !== d && o.open) o.open = false; }); } else if (state.navG === k) state.navG = null; }; });
   $('#divFilter').innerHTML = [['all', 'All'], ...divOptions()].map(([k, v]) => `<button data-div="${k}" class="${state.div === k ? 'on' : ''}" aria-pressed="${state.div === k}">${k !== 'all' ? `<span class="div-dot d-${k}"></span> ` : ''}${v}</button>`).join('');
@@ -7185,7 +9147,7 @@ function renderNav() {
 // ── Chats panel (right): conversations from HighLevel replies, messages to send and website leads ──
 const chatState = { ch: 'all', unread: false };
 const chatOpenPref = () => { try { const v = localStorage.getItem('tasquill.chats'); return v === null ? null : v === '1'; } catch (e) { return null; } };
-const chatAllowed = () => !cloud.on || !['sub'].includes(cloud.role);
+const chatAllowed = () => !cloud.on || !['sub','sales'].includes(cloud.role);
 function chatThreads() {
   const by = {}, add = (key, m) => { (by[key] = by[key] || { key, cid: m.cid || '', name: m.name, msgs: [] }).msgs.push(m); };
   (db.tasks || []).forEach(t => {
@@ -7292,24 +9254,113 @@ function techDay(t, day) {
   return { st, jobs, appts, cur };
 }
 const addrOf = c => [c.address, c.city, c.zip].filter(Boolean).join(', ');
+function ownerWorkload(tasks,range,today) {
+  const people=new Map();
+  for (const t of tasks) {
+    if (t.archived) continue;
+    const done=t.done && inR(t.doneAt,range);
+    if (t.done && !done) continue;
+    const id=t.assignee||'';
+    const row=people.get(id)||{id,done:0,open:0,late:0};
+    if (done) row.done++;
+    else { row.open++; if (t.due && String(t.due).slice(0,10)<today) row.late++; }
+    people.set(id,row);
+  }
+  return [...people.values()].sort((a,b)=>b.late-a.late || b.open-a.open);
+}
+function ownerOverview() {
+  if (myRole()!=='owner' || !canRates()) return '';
+  const period=state.filters.ownerRange || '30', range=hmRange(period);
+  const deals=db.estimates.filter(e=>divOK(e) && !e.archived && e.status==='approved' && inR(e.approvedAt,range));
+  const pending=salesQueueContext().proposals.filter(({e})=>divOK(e) && !e.pendingEmail && salesFocus(e).expiring);
+  const jobs=db.jobs.filter(j=>divOK(j) && !j.archived && j.status!=='cancelled');
+  const blocked=jobs.filter(j=>!isDone(j) && blockersOf(j).length);
+  const projects=jobs.map(j=>({j,F:finOf(j)}));
+  const groups=divisionResults(projects);
+  const gross=sumBy(groups,g=>g.gross), revenue=sumBy(groups,g=>g.revenue);
+  const invoices=openInvoices(db.invoices.filter(divOK));
+  const ar=receivableSummary(invoices,projects).total;
+  const overdue=sumBy(invoices.filter(i=>invStatus(i)==='overdue'),invBal);
+  const commissions=db.jobs.filter(divOK).flatMap(j=>commsOf(j));
+  const commissionTotal=status=>sumBy(commissions.filter(c=>c.status===status),c=>Math.round(num(c.amount)*100))/100;
+  const losses=projects.map(({j,F})=>({j,profit:F.gross})).filter(x=>x.profit<-.005).sort((a,b)=>a.profit-b.profit);
+  const team=ownerWorkload(db.tasks||[],range,ymd(new Date()));
+  const late=sumBy(team,r=>r.late);
+  const tile=(route,label,value,note)=>`<a href="#/${route}"><span>${label}</span><strong>${esc(String(value))}</strong><small>${esc(note)} →</small></a>`;
+  const list=(title,rows)=>rows.length?`<details><summary>${title} (${rows.length})</summary>${rows.join('')}</details>`:'';
+  const jobLink=(j,note)=>`<a href="#/job/${encodeURIComponent(j.id)}">${esc(j.number)} · ${esc(j.title)} · ${esc(note)}</a>`;
+  return `<section class="priority-strip owner-overview mb"><header class="row" style="justify-content:space-between"><h2>Owner overview</h2>
+    <select aria-label="Owner report period" class="inp" style="width:auto" data-act-input="ownerRange">${HM_PERIODS.map(([k,label])=>`<option value="${k}" ${period===k?'selected':''}>${label}</option>`).join('')}</select></header>
+    <p class="small muted">The date range covers approved sales and completed tasks. Balances and projections reflect the current service filter.</p>
+    <div>${tile('estimates','Approved contracts',money2(sumBy(deals,e=>estTotal(e))),deals.length+' approved · '+pending.length+' expiring within 3 days')}
+    ${tile('finance','Projected gross profit',money2(gross),revenue>0?pct2(gross/revenue)+' margin':'No contract revenue')}
+    ${tile('invoices','Outstanding invoices',money2(ar),money2(overdue)+' overdue')}
+    ${tile('commissions','Approved, unpaid commissions',money2(commissionTotal('approved')),money2(commissionTotal('paid'))+' paid to date')}
+    </div>
+    <section class="ownerServices"><h3>Projected profit by service</h3>
+    ${groups.map(g=>`<article><div><b>${esc(DIV[g.key]?.name||g.key)}</b><small>${g.count} ${g.count===1?'project':'projects'} · ${money2(g.revenue)} contracted</small></div>
+      <div class="ownerTrack" aria-hidden="true"><i class="${g.gross<0?'negative':''}" style="width:${Math.min(100,100*Math.abs(g.gross)/Math.max(1,...groups.map(x=>Math.abs(x.gross))))}%"></i></div>
+      <div><b class="${g.gross<0?'down':''}">${money2(g.gross)}</b><small>${g.revenue>0?pct2(g.gross/g.revenue)+' margin':'Margin unavailable'}</small></div></article>`).join('')||'<p class="muted">No projects for this service yet.</p>'}
+    ${groups.length?'<p class="small muted">Each project counts once under its primary service. Excludes archived and cancelled projects.</p>':''}</section>
+    <div>${tile('jobs','Blocked projects',blocked.length,jobs.filter(j=>!isDone(j)).length+' active projects')}
+    ${tile('finance','Projected losses',money2(-sumBy(losses,x=>x.profit)||0),losses.length+' projects at risk')}
+    ${tile('tasks','Overdue tasks · all services',late,sumBy(team,r=>r.done)+' completed in period')}</div>
+    ${list('Proposals expiring soon',pending.map(({e})=>`<a href="#/estimate/${encodeURIComponent(e.id)}">${esc(e.number)} · ${esc(cust(e.customerId).name)} · ${esc(salesFocus(e).label)}</a>`))}
+    ${list('Resolve blockers',blocked.map(j=>jobLink(j,stageLabel(j))))}
+    ${list('Review projected losses',losses.map(({j,profit})=>jobLink(j,money2(profit))))}
+    ${team.length?`<details><summary>Team workload · all services</summary><div class="table-wrap"><table><thead><tr><th>Assigned to</th><th>Open</th><th>Overdue</th><th>Completed in period</th></tr></thead>
+    <tbody>${team.map(r=>`<tr><td>${esc(r.id?techName(r.id)||'Unknown member':'Unassigned')}</td><td>${r.open}</td><td class="${r.late?'down':''}">${r.late}</td><td>${r.done}</td></tr>`).join('')}</tbody></table></div></details>`:''}
+  </section>`;
+}
+function dailyPriorities() {
+  const role = myRole();
+  if (['tech','sub'].includes(role)) return '';
+  const links = [];
+  const add = (route, label, value, detail) => {
+    if (navOK(route)) links.push(`<a href="#/${route}"><span>${label}</span><strong>${esc(String(value))}</strong><small>${detail} →</small></a>`);
+  };
+  let title = 'Operations';
+  if (isFin()) {
+    title = 'Cash & collections';
+    const late = db.invoices.filter(i => divOK(i) && invStatus(i) === 'overdue');
+    const jobs = db.jobs.filter(j => divOK(j) && j.status !== 'cancelled' && isDone(j));
+    const unbilled = jobs.map(j => finOf(j).unbilled).filter(v => v > .009);
+    add('invoices', 'Overdue', money2(sumBy(late, invBal)), late.length + ' invoices');
+    add('finance', 'Completed, unbilled', money2(sumBy(unbilled, v => v)), unbilled.length + ' jobs');
+    add('command', 'Decision center', '13 weeks', 'Review cash forecast');
+  } else if (role === 'sales') {
+    title = 'Sales desk';
+    const leads = db.leads.filter(l => divOK(l) && !l.archived && salesOwnerVisible(l.owner) && !CLOSED.includes(l.stage));
+    add('pipeline', 'Open deals', leads.length, 'Review pipeline');
+    add('estimates', 'Awaiting response', salesQueueContext().proposals.filter(({e,ownerId})=>divOK(e) && salesOwnerVisible(ownerId)).length, 'Review proposals');
+    if (nexisProposals()) links.push(`<a href="${NEXIS_ROI}" target="_blank" rel="noopener noreferrer"><span>Nexis Power</span><strong>Proposals ↗</strong><small>Open Command Center</small></a>`);
+    else add('quote', 'Proposal builder', 'New quote', 'Configure services');
+  } else {
+    const jobs = db.jobs.filter(divOK);
+    add('schedule','Unscheduled',jobs.filter(j => j.status === 'unscheduled').length,'Assign crew');
+    add('jobs','In progress',jobs.filter(j => j.status === 'inprogress').length,'Review jobs');
+    add('mywork','Work queue','Today','Review priorities');
+  }
+  return links.length ? `<section class="priority-strip mb"><h2>${title}</h2><div>${links.join('')}</div></section>` : '';
+}
 function homeMain() {
   const f = state.filters, P = f.hmP || 'week', R = hmRange(P), today = sod(new Date()), money_ = canMoney();
   let banner = ''; try { const left = canAdmin() ? setupSteps().filter(x => !x.opt && x.ok === false).length : 0; if (left) banner = `<div class="card mb hm-setup"><div><div class="b">Finish setting up your workspace</div><div class="small muted">${left} step${left > 1 ? 's' : ''} left to get the most out of Tasquill.</div></div><a class="btn primary" href="#/setup">Begin setup</a></div>`; } catch (e) { banner = ''; }
   const awaiting = db.estimates.filter(e => e.status === 'sent' && divOK(e)), unsched = db.jobs.filter(j => j.status === 'unscheduled' && divOK(j));
-  const open = db.invoices.filter(i => divOK(i) && ['sent', 'partial', 'overdue'].includes(invStatus(i))), overdue = open.filter(i => invStatus(i) === 'overdue');
+  const open = openInvoices(db.invoices.filter(divOK)), overdue = open.filter(i => invStatus(i) === 'overdue');
   const visits = (db.plans || []).filter(p => p.status === 'active' && divOK(p) && p.nextVisit && parseLocal(p.nextVisit) <= addDays(today, 30)), late = visits.filter(p => parseLocal(p.nextVisit) < today);
   const cards = money_ ? [
-    statCard('Estimates awaiting approval', awaiting.length, money(awaiting.reduce((s, e) => s + estMax(e), 0)) + ' in open estimates', '#/estimates', 'View estimates'),
+    statCard('Proposals awaiting approval', awaiting.length, money(awaiting.reduce((s, e) => s + estMax(e), 0)) + ' in open proposals', '#/estimates', 'View proposals'),
     statCard('Jobs unscheduled', unsched.length, unsched.length ? 'Waiting for a date and crew' : 'Everything is on the calendar', '#/schedule', 'Schedule jobs'),
     statCard('Invoices outstanding', money(open.reduce((s, i) => s + invBal(i), 0)), `${open.length} open · ${overdue.length} overdue`, '#/invoices', 'View invoices'),
     statCard('Service plan visits', visits.length, late.length ? `${late.length} past due · next 30 days` : 'Due in the next 30 days', '#/plans', 'View plans'),
-  ].join('') : todayKpis(todayItems()).join('');
+  ].join('') : todayKpis(todayItems().filter(x=>state.div==='all'||!x.div||x.div===state.div)).join('');
   // Period numbers (all from this company's data)
-  const pays = db.invoices.filter(divOK).flatMap(i => (i.payments || []).filter(p => inR(p.date, R)));
+  const pays = db.invoices.filter(i => divOK(i) && !['void','draft'].includes(i.status)).flatMap(i => (i.payments || []).filter(p => inR(p.date, R)));
   const done = db.jobs.filter(j => divOK(j) && j.status === 'completed' && inR(j.completedAt, R)), newL = db.leads.filter(l => divOK(l) && inR(l.createdAt, R));
   const won = db.estimates.filter(e => divOK(e) && e.status === 'approved' && inR(e.approvedAt || e.sentAt, R)).length, lost = db.estimates.filter(e => divOK(e) && e.status === 'declined' && inR(e.declinedAt || e.sentAt, R)).length;
   const sent = db.estimates.filter(e => divOK(e) && inR(e.sentAt, R)).length;
-  const wk = [money_ ? ['Revenue', money(pays.reduce((s, p) => s + num(p.amount), 0)), `${pays.length} payment${pays.length === 1 ? '' : 's'} received`] : ['Estimates sent', sent, 'in this period'], ['Jobs completed', done.length, done.length ? money_ ? money(done.reduce((s, j) => s + totalOf(j.items), 0)) + ' of work' : 'finished' : 'none yet'], ['New leads', newL.length, `${newL.filter(l => l.stage === 'new').length} not contacted yet`], ['Close rate', won + lost ? pct(won / (won + lost)) : '—', `${won} won · ${lost} lost`]];
+  const wk = [money_ ? ['Payments received', money(pays.reduce((s, p) => s + num(p.amount), 0)), `${pays.length} payment${pays.length === 1 ? '' : 's'} received`] : ['Estimates sent', sent, 'in this period'], ['Jobs completed', done.length, done.length ? money_ ? money(done.reduce((s, j) => s + totalOf(j.items), 0)) + ' of work' : 'finished' : 'none yet'], ['New leads', newL.length, `${newL.filter(l => l.stage === 'new').length} not contacted yet`], ['Close rate', won + lost ? pct(won / (won + lost)) : '—', `${won} won · ${lost} lost`]];
   // Team
   const tDay = f.hmTeam === 'tomorrow' ? addDays(today, 1) : today, techs = db.techs.filter(t => t.active !== false && !['sub'].includes(t.kind)).slice(0, 40);
   const team = techs.map(t => ({ t, ...techDay(t, tDay) }));
@@ -7319,8 +9370,8 @@ function homeMain() {
   // Activity + schedule
   const acts = (db.activity || []).slice(0, 8);
   const sched = [...db.jobs.filter(j => j.start && j.status !== 'cancelled' && divOK(j) && sameDay(j.start, today)).map(j => ({ ts: j.start, href: '#/job/' + j.id, t: `${j.number} · ${cust(j.customerId).name}`, s: esc(j.title || '') + ((j.techIds || []).length ? ' · ' + j.techIds.map(id => (tech(id) || {}).name).filter(Boolean).map(esc).join(', ') : ' · Unassigned'), st: JOB_ST[j.status] })), ...(db.appts || []).filter(a => a.start && a.status !== 'cancelled' && sameDay(a.start, today)).map(a => ({ ts: a.start, href: a.leadId ? '#/deal/' + a.leadId : '#/schedule', t: a.title || 'Appointment', s: esc(a.assignedTo || ''), st: null }))].sort((a, b) => new Date(a.ts) - new Date(b.ts));
-  return `<div class="page-head"><div><h1>Hi, ${esc(myName() || 'there')}</h1><p>${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}</p></div><div class="row"><button class="btn" data-act="taskNew">${ico('plus')} Task</button><button class="btn primary" data-act="newLead">${ico('plus')} New deal</button></div></div>
-  ${banner}<div class="grid g4 mb hm-cards">${cards}</div>
+  return `<div class="page-head"><div><h1>Hi, ${esc(myName() || 'there')}</h1><p>${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}</p></div><div class="row"><button class="btn" data-act="taskNew">${ico('plus')} Task</button><button class="btn primary" data-act="newLead">${ico('plus')} Create New Opportunity</button></div></div>
+  ${desktopPins()}${ownerOverview()}${dailyPriorities()}${banner}<div class="grid g4 mb hm-cards">${cards}</div>
   <div class="card mb"><div class="card-h"><h3>${HM_PERIODS.find(p => p[0] === P)[1]}</h3><select class="inp sm" style="width:auto" data-act-input="hmP" aria-label="Period">${HM_PERIODS.map(([k, v]) => `<option value="${k}" ${P === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="hm-week">${wk.map(([l, v, s]) => `<div><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('')}</div></div>
   ${techs.length ? `<div class="card mb"><div class="card-h"><h3>Team status</h3><div class="row"><div class="seg" role="group" aria-label="Day">${[['today', 'Today'], ['tomorrow', 'Tomorrow']].map(([k, v]) => `<button data-act="hmTeam" data-v="${k}" class="${(f.hmTeam || 'today') === k ? 'on' : ''}" aria-pressed="${(f.hmTeam || 'today') === k}">${v}</button>`).join('')}</div><button class="btn sm" data-act="hmMap">${ico('map')} ${showMap ? 'Hide map' : 'Map'}</button></div></div>
     <div class="hm-team ${showMap && mapAddr ? 'with-map' : ''}"><div class="hm-tech-list">${team.map(teamRow).join('')}</div>${showMap && mapAddr ? `<div class="hm-map"><iframe title="Map: ${esc(mapAddr)}" src="https://www.google.com/maps?q=${encodeURIComponent(mapAddr)}&output=embed" loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe><div class="small muted">${esc(mapAddr)}</div></div>` : ''}</div></div>` : ''}
@@ -7357,7 +9408,7 @@ ACT.chatOpenM = () => chatsToggle(true);
   if (k < 0) return hm + todo + (brief ? `<div class="mt">${brief}</div>` : '');
   return hm.slice(0, k) + hmMobile() + `<div class="hm-desk">${hm.slice(k)}${todo}${brief ? `<div class="mt">${brief}</div>` : ''}</div>`;
 }; }
-Object.assign(INPUT, { hmP: el => { state.filters.hmP = el.value; render(); } });
+Object.assign(INPUT, { ownerRange: el=>{state.filters.ownerRange=el.value;render();}, hmP: el => { state.filters.hmP = el.value; render(); } });
 Object.assign(ACT, {
   hmTeam: el => { state.filters.hmTeam = el.dataset.v; render(); },
   hmMap: () => { let v = '0'; try { v = localStorage.getItem('tasquill.hmMap') === '1' ? '0' : '1'; localStorage.setItem('tasquill.hmMap', v); } catch (e) { /* ignore */ } render(); },
@@ -7375,7 +9426,10 @@ function leadCat(l) {
 }
 const LEAD_CHIP = { new: 'New', contacted: 'Contacted', estimate: 'Estimate sent', won: 'Won', lost: 'Lost' };
 const leadLastContact = l => { const c = l.customerId ? byId('customers', l.customerId) : null, ts = [...(l.history || []).map(h => h.ts), ...((c && c.log) || []).filter(x => ['call', 'sms', 'email', 'visit'].includes(x.kind)).map(x => x.ts)].filter(Boolean).sort().pop(); return ts || null; };
-const leadJob = l => db.jobs.find(j => j.leadId === l.id || (l.estimateId && j.estimateId === l.estimateId));
+const leadJob = l => {
+  const same=j=>j.customerId===l.customerId;
+  return (l.jobId&&db.jobs.find(j=>same(j)&&j.id===l.jobId)) || db.jobs.find(j=>same(j)&&j.leadId===l.id) || db.jobs.find(j=>same(j)&&l.estimateId&&j.estimateId===l.estimateId);
+};
 const LD_DATES = [['', 'Any date'], ['7', 'Last 7 days'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], ['365', 'Last 12 months']];
 function leadsFiltered() {
   const f = state.filters, q = String(f.ldQ || '').trim().toLowerCase(), qd = q.replace(/\D/g, '');
@@ -7400,7 +9454,7 @@ ROUTES.leads = () => {
   const owners = db.techs.filter(t => db.leads.some(l => l.owner === t.id));
   const row = l => { const c = l.customerId ? byId('customers', l.customerId) || {} : {}, k = leadCat(l), j = k === 'won' ? leadJob(l) : null, lc = leadLastContact(l), o = l.owner ? tech(l.owner) : null;
     return `<tr class="click" data-go="${j ? '#/job/' + j.id : '#/deal/' + l.id}" tabindex="0"><td><div class="b">${esc(c.name || l.title || '—')}</div><div class="small muted">${esc([c.phone, c.city].filter(Boolean).join(' · ')) || '&nbsp;'}</div></td><td>${esc(srcEN(l.source)) || '<span class="muted">—</span>'}</td><td><span class="chip ${k}">${LEAD_CHIP[k]}</span>${j ? ` <span class="small muted">· ${esc(j.number)}</span>` : ''}</td><td>${o ? `<span class="row" style="gap:6px;flex-wrap:nowrap">${avatar(o)}${esc(o.name)}</span>` : leadOwnerName(l) ? esc(leadOwnerName(l)) : '<span class="muted">Unassigned</span>'}</td><td class="right">${num(l.value) ? money(l.value) : '<span class="muted">—</span>'}</td><td>${lc ? `${fDate(lc)}<div class="small muted">${ago(lc)} ago</div>` : '<span class="muted">Never</span>'}</td></tr>`; };
-  return head('Leads', `${db.leads.filter(divOK).length} leads`, `<button class="btn" data-act="leadImport">${ico('upload')} Import</button><button class="btn primary" data-act="newLead">${ico('plus')} New deal</button>`) + `
+  return head('Leads', `${db.leads.filter(divOK).length} leads`, `${bulkBtn('leads',list)}<button class="btn" data-act="leadImport">${ico('upload')} Import</button><button class="btn primary" data-act="newLead">${ico('plus')} Create New Opportunity</button>`) + `
   <div class="tabs" role="tablist">${LEAD_TABS.map(([k, v]) => `<button role="tab" aria-selected="${tab === k}" data-act="ldTab" data-v="${k}" class="${tab === k ? 'on' : ''}">${v} <span class="muted">${k === 'all' ? base.length : counts[k] || 0}</span></button>`).join('')}</div>
   <div class="card"><div class="toolbar ld-tools">
     <label class="ld-search">${ico('search')}<input id="ldQ" type="search" placeholder="Search by name, phone or address" value="${esc(f.ldQ || '')}" aria-label="Search leads"></label>
@@ -7450,7 +9504,7 @@ function csvImportModal(kind) {
         recs.forEach(r => {
           let c = (normPhone(r.phone) && byPhone.get(normPhone(r.phone))) || (r.email && byMail.get(r.email.toLowerCase()));
           if (c) dup++; else if (r.name) { c = newCustomer({ name: r.name, phone: r.phone, email: r.email, address: r.address, city: r.city, zip: r.zip, source: r.source || 'Import', notes: r.notes }); if (r.company) c.company = r.company; if (r.tags) c.tags = r.tags.split(/[;,|]/).map(s => s.trim()).filter(Boolean); nc++; if (normPhone(c.phone)) byPhone.set(normPhone(c.phone), c); if (c.email) byMail.set(c.email.toLowerCase(), c); }
-          if (kind === 'leads' && c) { const div = state.div !== 'all' ? state.div : 'solar', P = PIPELINES[div] || PIPELINES.solar, now = iso(new Date()); db.leads.unshift({ id: uid(), customerId: c.id, title: r.title || `${DIV[div] ? DIV[div].name : 'New'} lead`, division: div, pipeline: div, stage: P.entry, stageAt: now, createdAt: now, value: num(String(r.value || '').replace(/[$,]/g, '')), source: r.source || 'Import', owner: '', notes: r.notes || '', history: [{ ts: now, by: me(), text: 'Imported from CSV' }] }); nl++; }
+          if (kind === 'leads' && c) { const div = state.div !== 'all' ? state.div : 'solar', P = PIPELINES[div] || PIPELINES.solar, now = iso(new Date()); db.leads.unshift({ id: uid(), customerId: c.id, title: r.title || `${DIV[div] ? DIV[div].name : 'New'} lead`, division: div, pipeline: nxIntake()?'marketing':div, stage: nxIntake()?'warm':P.entry, stageAt: now, createdAt: now, value: num(String(r.value || '').replace(/[$,]/g, '')), source: r.source || 'Import', owner: '', notes: r.notes || '', history: [{ ts: now, by: me(), text: 'Imported from CSV' }] }); nl++; }
         });
         log(`CSV import: ${nc} customers${kind === 'leads' ? `, ${nl} leads` : ''} (${dup} already existed)`); save(); close(); render();
         toast(kind === 'leads' ? `Imported ${nl} leads · ${nc} new customers` : `Imported ${nc} customers${dup ? ` · ${dup} already existed` : ''}`);
@@ -7483,14 +9537,15 @@ function stepWhen(j, k) {
 const trackStep = (j, k) => { j.track = j.track || {}; j.track[k] = { ts: iso(new Date()), by: (tech(cloud.techId) || {}).name || me() }; };
 function jobHeader(j) {
   const { done, next, inv } = jobStep(j), c = cust(j.customerId), can = canMoney();
-  const stepOk = next && (!['invoiced', 'paid'].includes(next[0]) || can) && j.status !== 'cancelled';
+  const stepOk = !hsPending(j) && next && (!['invoiced', 'paid'].includes(next[0]) || can) && j.status !== 'cancelled';
   const chip = j.status === 'cancelled' ? ['Cancelled', 'lost'] : done.paid ? ['Paid', 'won'] : done.invoiced ? ['Invoiced', 'estimate'] : done.completed ? ['Finished', 'won'] : done.inprogress ? ['In progress', 'contacted'] : done.enroute ? ['On my way', 'contacted'] : done.scheduled ? ['Scheduled', 'new'] : ['Unscheduled', 'estimate'];
   const tracker = `<ol class="jt-steps" aria-label="Job progress">${JOB_STEPS.map(([k, l], i) => { const w = done[k] ? stepWhen(j, k) : null, cur = next && next[0] === k; return `<li class="jt-step ${done[k] ? 'done' : ''} ${cur ? 'cur' : ''}" ${cur ? 'aria-current="step"' : ''}><span class="jt-dot">${done[k] ? ico('check') : i + 1}</span><span class="jt-lbl">${l}</span><span class="jt-when">${w && w.ts ? `${new Date(w.ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} ${new Date(w.ts).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}${w.by ? ' · ' + esc(String(w.by).split('@')[0]) : ''}` : ''}</span></li>`; }).join('')}</ol>`;
-  return `<nav class="crumbs" aria-label="Breadcrumb"><a href="#/jobs">Jobs</a> <span aria-hidden="true">/</span> <span>Job #${esc(String(j.number).replace(/^[A-Z]+-/, ''))}</span></nav>
-  <div class="page-head jd-head"><div><h1>${esc(j.title || 'Job')} <span class="chip ${chip[1]}">${chip[0]}</span></h1><p>${esc(j.number)} · ${custLink(j.customerId)} · ${divPill(j.division)}</p></div><div class="row">
+  const sale=routeAllowed("deal")?linkedSale(j):null;
+  return `<nav class="crumbs" aria-label="Breadcrumb"><a href="#/jobs">Projects</a> <span aria-hidden="true">/</span> <span>Job #${esc(String(j.number).replace(/^[A-Z]+-/, ''))}</span>${sale?`<a data-act="dealOpen" data-id="${esc(sale.id)}" href="#/deal/${esc(sale.id)}">View deal ↗</a>`:""}</nav>
+  <div class="page-head jd-head"><div><h1>${esc(j.title || 'Job')} <span class="chip ${chip[1]}">${chip[0]}</span></h1><p>${esc(j.number)} · ${custLink(j.customerId)} · ${esc(projectServices[serviceBucket(j)]||j.division)}</p></div><div class="row">
     <button class="btn" data-act="jobMsg" data-id="${j.id}"${c.phone || c.email ? '' : ' disabled title="Add a phone or email to this customer"'}>${ico('chat')} Message customer</button>
     ${stepOk ? `<button class="btn primary" data-act="jobStep" data-id="${j.id}" data-s="${next[0]}">${next[2]}</button>` : ''}</div></div>
-  <div class="card mb"><div class="card-b">${tracker}</div></div>`;
+  <div class="card mb job-track"><div class="card-b">${tracker}</div></div>`;
 }
 function jobDetailBody(j) {
   const c = cust(j.customerId), inv = jobInvs(j), locked = inv.some(i => i.status !== 'draft');
@@ -7506,6 +9561,7 @@ function jobDetailBody(j) {
       <div class="card mt"><div class="card-h"><h3>Schedule</h3><button class="btn sm" data-act="editJob" data-id="${j.id}">${j.start ? 'Reschedule' : 'Schedule'}</button></div><div class="card-b">
         ${j.start ? `<div class="jd-line">${ico('calendar')}<span class="b">${fDay(j.start)}</span></div><div class="jd-line">${ico('clock')}<span>${fT(j.start)} – ${fT(jobEnd(j))} <span class="muted">(${num(j.duration)} h)</span></span></div>` : '<div class="small muted">Not scheduled yet.</div>'}
         <div class="jd-line">${ico('team')}<span>${crew.length ? crew.map(t => esc(t.name)).join(', ') : '<span class="muted">No crew assigned</span>'}</span></div></div></div>
+      ${crewOffice(j)}
       <div class="card mt"><div class="card-h"><h3>Private notes</h3><span class="small muted">Only your team sees these</span></div><div class="card-b"><textarea class="inp" style="min-height:110px" data-act-input="jobNotes" data-id="${j.id}" placeholder="Gate codes, pets, parking…" aria-label="Private notes">${esc(j.notes || '')}</textarea></div></div>
     </div>
     <div class="jd-right">
@@ -7530,7 +9586,7 @@ function jobItemsTable(j, editable) {
   const old = _jobV3(id), gi = old.indexOf('<div class="grid g-2-1">'), tpl = document.createElement('template'); tpl.innerHTML = gi > 0 ? old.slice(gi) : '';
   tpl.content.querySelectorAll('.card').forEach(cd => { const h = cd.querySelector('.card-h h3'); if (h && /^(Job line items|Notes|Customer & location)$/.test(h.textContent.trim())) cd.remove(); });
   const extra = tpl.innerHTML; let moreOpen = true; try { moreOpen = localStorage.getItem('tasquill.jdMore') !== '0'; } catch (e) { moreOpen = true; }
-  return jobHeader(j) + projTabs(j, tab) + jobDetailBody(j) + `<details class="card mt jd-more" ${moreOpen ? 'open' : ''}><summary class="card-h"><h3>Project stages, checklist, photos and permits</h3>${ico('chev')}</summary><div class="card-b">${projProgress(j)}${projSummary(j)}${extra}</div></details>`;
+  return jobHeader(j) + projTabs(j, tab) + hsProjectCard(j) + stageOverview(j) + (hsPending(j)?'':fieldLedger(j)) + jobDetailBody(j) + `<details class="card mt jd-more" ${moreOpen ? 'open' : ''}><summary class="card-h"><h3>Project stages, checklist, photos and permits</h3>${ico('chev')}</summary><div class="card-b">${projProgress(j)}${projSummary(j)}${extra}</div></details>`;
 }; }
 Object.assign(ACT, {
   jobStep: el => {
@@ -7560,7 +9616,7 @@ ROUTES['job:after'] = (prev => id => { const d = $('.jd-more'); if (d) d.ontoggl
 
 /* ═════════════ Tasquill redesign · 3a: Schedule ═════════════ */
 const SCH_H0 = 7, SCH_H1 = 18, SCH_PX = 52;
-const SCH = () => { state.sch = state.sch || { view: 'week', color: 'emp', tray: true, bulk: false, sel: [], day: ymd(new Date()), hide: {} }; return state.sch; };
+const SCH = () => { state.sch = state.sch || { view: typeof innerWidth==='number' && innerWidth<=680?'agenda':'week', color: 'emp', tray: !(typeof innerWidth==='number' && innerWidth<=680), bulk: false, sel: [], day: ymd(new Date()), hide: {} }; return state.sch; };
 const DIV_COLOR = { solar: '#f59e0b', roofing: '#b45309', hvac: '#0ea5e9' };
 const schColor = j => SCH().color === 'type' ? (DIV_COLOR[j.division] || '#6d4ae8') : ((tech((j.techIds || [])[0]) || {}).color || '#8a94a0');
 const hourLbl = h => `${((h + 11) % 12) + 1} ${h < 12 ? 'AM' : 'PM'}`;
@@ -7586,15 +9642,16 @@ function schCol(dayDate, jobs, drop, from) {
   const today = sameDay(dayDate, new Date()), we = [0, 6].includes(dayDate.getDay()), now = new Date(), nh = fH(now);
   return `<div class="sch-col ${today ? 'today' : ''} ${we ? 'weekend' : ''}" data-sdrop="${drop}" aria-label="${esc(fDay(dayDate))}">${schLayout(jobs).map(it => schBlock(it, from)).join('')}${today && nh >= SCH_H0 && nh <= SCH_H1 ? `<div class="sch-now" style="top:${(nh - SCH_H0) * SCH_PX}px" aria-hidden="true"></div>` : ''}</div>`;
 }
-const schVisible = j => { const H = SCH().hide, ids = j.techIds || []; return !ids.length || ids.some(id => !H[id]); };
+const schVisible = j => { if(ownCalOnly()) return calendarJobVisible(j) && !SCH().hide[cloud.techId]; const H = SCH().hide, ids = j.techIds || []; return !ids.length || ids.some(id => !H[id]); };
 let schTechs = () => db.techs.filter(t => (state.div === 'all' || !t.division || t.division === state.div) && t.active !== false);
 function schRange() { const S = SCH(); if (S.view === 'week') { const a = state.week, b = addDays(a, 6); return a.getMonth() === b.getMonth() ? `${a.toLocaleDateString('en-US', { month: 'long' })} ${a.getDate()} – ${b.getDate()}, ${b.getFullYear()}` : `${a.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} – ${b.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`; } return parseLocal(S.day).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }); }
 ROUTES.schedule = () => {
-  const S = SCH(), techs = schTechs(), jobs = db.jobs.filter(divOK).filter(j => j.status !== 'cancelled');
+  const S = SCH(), techs = schTechs(), jobs = db.jobs.filter(calendarJobVisible).filter(j => j.status !== 'cancelled');
   const unsched = jobs.filter(j => j.status === 'unscheduled' || !j.start), timed = jobs.filter(j => j.start && schVisible(j));
   const hours = [...Array(SCH_H1 - SCH_H0)].map((_, i) => `<div class="sch-hr" style="height:${SCH_PX}px"><span>${hourLbl(SCH_H0 + i)}</span></div>`).join('');
   let grid = '';
-  if (S.view === 'week') {
+  if (S.view==='agenda') grid=scheduleList(S.day,timed);
+  else if (S.view === 'week') {
     const days = [...Array(7)].map((_, i) => addDays(state.week, i));
     grid = `<div class="board sch-grid" style="--px:${SCH_PX}px;--cols:7"><div class="sch-head"><div class="sch-gut"></div>${days.map(d => `<div class="sch-dh ${sameDay(d, new Date()) ? 'today' : ''} ${[0, 6].includes(d.getDay()) ? 'weekend' : ''}"><span class="dow">${d.toLocaleDateString('en-US', { weekday: 'short' })}</span><span class="dnum">${d.getDate()}</span></div>`).join('')}</div>
       <div class="sch-body"><div class="sch-gut">${hours}</div>${days.map(d => schCol(d, timed.filter(j => sameDay(j.start, d)), 'day|' + ymd(d), '')).join('')}</div></div>`;
@@ -7604,7 +9661,7 @@ ROUTES.schedule = () => {
       <div class="sch-body"><div class="sch-gut">${hours}</div>${cols.map(([id]) => schCol(d, timed.filter(j => sameDay(j.start, d) && (id ? (j.techIds || []).includes(id) : !(j.techIds || []).length)), 'tech|' + id + '|' + S.day, id)).join('')}</div></div>`;
   } else {
     const d = parseLocal(S.day), stops = techs.filter(t => !S.hide[t.id]).map(t => [t, timed.filter(j => sameDay(j.start, d) && (j.techIds || []).includes(t.id)).sort((a, b) => new Date(a.start) - new Date(b.start))]).filter(x => x[1].length);
-    const focus = (S.mapJob && db.jobs.find(j => j.id === S.mapJob)) || (stops[0] && stops[0][1][0]), fa = focus ? addrOf(cust(focus.customerId)) : '';
+    const focus = (S.mapJob && timed.find(j => j.id === S.mapJob && sameDay(j.start,d))) || (stops[0] && stops[0][1][0]), fa = focus ? addrOf(cust(focus.customerId)) : '';
     grid = `<div class="sch-map"><div class="sch-stops">${stops.map(([t, list]) => `<div class="sch-stop-t"><div class="row" style="justify-content:space-between">${avatar(t)}<b style="flex:1">${esc(t.name)}</b><a class="btn sm" href="${routeUrl(list)}" target="_blank" rel="noopener">${ico('route')} Route</a></div>${list.map((j, i) => `<button class="sch-stop ${focus && focus.id === j.id ? 'on' : ''}" data-act="schMapJob" data-id="${j.id}"><span class="n">${i + 1}</span><span><b>${fT(j.start)} · ${esc(cust(j.customerId).name)}</b><span class="small muted">${esc(addrOf(cust(j.customerId)) || 'No address')}</span></span></button>`).join('')}</div>`).join('') || '<div class="empty small">No scheduled stops on this day.</div>'}</div>
       <div class="sch-mapf">${fa ? `<iframe title="Map: ${esc(fa)}" src="https://www.google.com/maps?q=${encodeURIComponent(fa)}&output=embed" loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe>` : '<div class="empty">Pick a day with scheduled stops to see the map.</div>'}</div></div>`;
   }
@@ -7618,22 +9675,24 @@ ROUTES.schedule = () => {
     <button class="icon-btn" data-act="wk" data-n="-7" aria-label="Previous">${ico('chevL')}</button><button class="icon-btn" data-act="wk" data-n="7" aria-label="Next">${ico('chev')}</button>
     <h2 class="sch-title">${schRange()}</h2>
     <span style="flex:1"></span>
-    <div class="seg" role="group" aria-label="View">${[['day', 'Day'], ['week', 'Week'], ['map', 'Map']].map(([k, v]) => `<button data-act="schView" data-v="${k}" class="${S.view === k ? 'on' : ''}" aria-pressed="${S.view === k}">${v}</button>`).join('')}</div>
-    <label class="small muted sch-colorby">Color by <select data-act-input="schColor"><option value="emp" ${S.color === 'emp' ? 'selected' : ''}>Employee</option><option value="type" ${S.color === 'type' ? 'selected' : ''}>Job type</option></select></label>
-    <button class="btn ${S.bulk ? 'on' : ''}" data-act="schBulk" aria-pressed="${S.bulk}">Bulk actions</button>
+    <div class="seg" role="group" aria-label="View">${[['agenda','Agenda'], ['day', 'Day'], ['week', 'Week'], ['map', 'Map']].map(([k, v]) => `<button data-act="schView" data-v="${k}" class="${S.view === k ? 'on' : ''}" aria-pressed="${S.view === k}">${v}</button>`).join('')}</div>
+    ${S.view==="agenda"?"":`<label class="small muted sch-colorby">Color by <select data-act-input="schColor"><option value="emp" ${S.color === 'emp' ? 'selected' : ''}>Employee</option><option value="type" ${S.color === 'type' ? 'selected' : ''}>Job type</option></select></label>
+    <button class="btn ${S.bulk ? 'on' : ''}" data-act="schBulk" aria-pressed="${S.bulk}">Bulk actions</button>`}
   </div>
-  ${S.bulk ? `<div class="sch-bulk card mb"><b>${S.sel.length} selected</b><span class="small muted">Tick jobs on the calendar or in the tray.</span><span style="flex:1"></span><select id="bkTech" aria-label="Assign to"><option value="">Assign to…</option>${techs.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select><input type="date" id="bkDate" aria-label="Move to date"><button class="btn sm" data-act="schBulkApply" ${S.sel.length ? '' : 'disabled'}>Apply</button><button class="btn sm" data-act="schBulkUn" ${S.sel.length ? '' : 'disabled'}>Unschedule</button><button class="btn sm ghost" data-act="schBulk">Done</button></div>` : ''}
+  ${installQueue(S.day)}${S.bulk && S.view!=="agenda" ? `<div class="sch-bulk card mb"><b>${S.sel.length} selected</b><span class="small muted">Tick jobs on the calendar or in the tray.</span><span style="flex:1"></span><select id="bkTech" aria-label="Assign to"><option value="">Assign to…</option>${techs.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select><input type="date" id="bkDate" aria-label="Move to date"><button class="btn sm" data-act="schBulkApply" ${S.sel.length ? '' : 'disabled'}>Apply</button><button class="btn sm" data-act="schBulkUn" ${S.sel.length ? '' : 'disabled'}>Unschedule</button><button class="btn sm ghost" data-act="schBulk">Done</button></div>` : ''}
   ${trayOpen ? `<div class="card mb sch-tray-card"><div class="card-h"><h3>Unscheduled jobs <span class="muted small">${unsched.length}</span></h3><span class="small muted">Drag onto the calendar to schedule. Drop a job here to unschedule it.</span></div><div class="card-b"><div class="tray" data-sdrop="unscheduled">${unsched.map(j => `<div class="jchip ${j.division}" draggable="${S.bulk ? 'false' : 'true'}" data-job="${j.id}" ${S.bulk ? '' : `data-go="#/job/${j.id}"`} tabindex="0">${S.bulk ? `<input type="checkbox" data-bsel="${j.id}" ${S.sel.includes(j.id) ? 'checked' : ''} aria-label="Select ${esc(j.number)}"> ` : ''}<b>${esc(j.title)}</b>${esc(cust(j.customerId).name)} · ${num(j.duration)}h</div>`).join('')}</div></div></div>` : ''}
-  <div class="sch-legend">${S.color === 'type' ? typeLegend : legend}</div>
+  <div class="sch-legend">${S.view==='agenda'?legend:S.color === 'type' ? typeLegend : legend}</div>
   ${grid}
-  <div class="mt">${schedExtras()}</div>`;
+  ${S.view==='agenda'?'':`<div class="mt">${schedExtras()}</div>`}`;
 };
 function schDrop(j, target, y, from) {
   if (target === 'unscheduled') { if (j.start) hist(j, `Unscheduled (was ${fDay(j.start)} ${fTime(j.start)})`); j.start = null; j.status = 'unscheduled'; log(`${j.number} unscheduled`); toast(`${j.number} unscheduled`); return; }
   const parts = target.split('|'), day = parts[0] === 'day' ? parts[1] : parts[2];
   let mins = SCH_H0 * 60 + Math.round((Math.max(0, y) / SCH_PX * 60) / 15) * 15; mins = Math.min(mins, (SCH_H1 - 0.5) * 60);
+  const oldIds=j.techIds; j.techIds=[...(oldIds||[])];
   const oldStart = j.start; j.start = iso(parseLocal(day, `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`));
   if (parts[0] === 'tech') { const tid = parts[1]; j.techIds = j.techIds || []; if (!tid) j.techIds = []; else if (!j.techIds.includes(tid)) { if (from && j.techIds.includes(from)) j.techIds = j.techIds.map(x => x === from ? tid : x); else if (j.techIds.length) j.techIds[0] = tid; else j.techIds = [tid]; } }
+  if(!installCheck(j,j.start,j.duration||2,j.techIds)){j.start=oldStart;j.techIds=oldIds;return;}
   projInit(j);
   if (oldStart && oldStart !== j.start) { hist(j, `Rescheduled from ${fDay(oldStart)} ${fTime(oldStart)} to ${fDay(j.start)} ${fTime(j.start)}`); j.reschedules = (j.reschedules || 0) + 1; } else if (!oldStart) hist(j, `Scheduled for ${fDay(j.start)} ${fTime(j.start)}`);
   if (j.status === 'unscheduled') j.status = 'scheduled';
@@ -7646,7 +9705,7 @@ async function schGcal() {
   try { if (gcalBusy.key !== key || Date.now() - (gcalBusy.at || 0) > 120000) { const r = await gcalCall('busy', { from: iso(ws), to: iso(we) }); gcalBusy = { key, at: Date.now(), data: r.busy || {} }; } } catch (e) { return; }
   const fmt = d => new Date(d).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(':00', '');
   $$('.sch-col').forEach(col => {
-    const p = col.dataset.sdrop.split('|'), day = p[0] === 'day' ? p[1] : p[2], tids = p[0] === 'tech' ? [p[1]] : Object.keys(gcalBusy.data);
+    const p = col.dataset.sdrop.split('|'), day = p[0] === 'day' ? p[1] : p[2], tids = p[0] === 'tech' ? [p[1]] : Object.keys(gcalBusy.data).filter(id=>!S.hide[id] && (!ownCalOnly() || id===cloud.techId));
     tids.filter(Boolean).forEach(tid => (gcalBusy.data[tid] || []).filter(b => ymd(new Date(b.start)) === day).forEach(b => {
       const s = Math.max(SCH_H0, fH(b.start)), e = Math.min(SCH_H1, Math.max(s + 0.4, fH(b.end))); if (s >= SCH_H1) return;
       col.insertAdjacentHTML('beforeend', `<div class="gbusy sch-gb" style="top:${(s - SCH_H0) * SCH_PX}px;height:${(e - s) * SCH_PX - 2}px" title="Busy in Google Calendar">Google busy ${fmt(b.start)}–${fmt(b.end)}${p[0] === 'day' ? ' · ' + esc((tech(tid) || {}).name || '') : ''}</div>`);
@@ -7664,12 +9723,12 @@ ROUTES['schedule:after'] = () => {
   $$('[data-bsel]').forEach(cb => cb.addEventListener('click', e => { e.stopPropagation(); const id = cb.dataset.bsel; S.sel = cb.checked ? [...new Set([...S.sel, id])] : S.sel.filter(x => x !== id); render(); }));
   const ids = new Set(calConflicts().flatMap(c => c.jobs)); $$('.sch-job,[data-job]').forEach(el => { if (ids.has(el.dataset.job)) { el.classList.add('conflict'); el.title = 'Conflict · ' + el.title; } });
   const now = $('.sch-col.today .sch-now'), body = $('.sch-body'); if (now && body && !S.scrolled) { S.scrolled = true; }
-  schGcal();
+  if(S.view!=='agenda') schGcal();
 };
 Object.assign(INPUT, { schColor: el => { SCH().color = el.value; render(); } });
 Object.assign(ACT, {
   wk: el => { const n = +el.dataset.n, S = SCH(); if (S.view !== 'week') { S.day = n === 0 ? ymd(new Date()) : ymd(addDays(parseLocal(S.day), Math.sign(n))); state.week = weekStart(parseLocal(S.day)); } else state.week = n === 0 ? weekStart(new Date()) : addDays(state.week, n); if (n === 0) S.day = ymd(new Date()); render(); },
-  schView: el => { const S = SCH(); S.view = el.dataset.v; if (S.view !== 'week' && !sameDay(parseLocal(S.day), new Date()) && !(parseLocal(S.day) >= state.week && parseLocal(S.day) < addDays(state.week, 7))) S.day = ymd(sameDay(state.week, weekStart(new Date())) ? new Date() : state.week); if (S.view === 'week') state.week = weekStart(parseLocal(S.day)); render(); },
+  schView: el => { const S = SCH(); S.view = el.dataset.v; if(S.view==='agenda'){ S.bulk=false; S.sel=[]; } if (S.view !== 'week' && !(parseLocal(S.day) >= state.week && parseLocal(S.day) < addDays(state.week, 7))) S.day = ymd(sameDay(state.week, weekStart(new Date())) ? new Date() : state.week); if (S.view === 'week') state.week = weekStart(parseLocal(S.day)); render(); },
   schTray: () => { const S = SCH(); S.tray = !S.tray; render(); },
   schHide: el => { const S = SCH(); S.hide[el.dataset.id] = !S.hide[el.dataset.id]; render(); },
   schBulk: () => { const S = SCH(); S.bulk = !S.bulk; S.sel = []; render(); },
@@ -7832,6 +9891,7 @@ ROUTES.pricebook = () => {
     body = `<div class="toolbar ld-tools pb-tools"><span class="small muted">Discounts can be added to estimates, jobs and invoices from “From price book”.</span><span style="flex:1"></span><button class="btn primary sm" data-act="discNew">${ico('plus')} Discount</button></div>
       <div class="card"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Type</th><th class="right">Amount</th></tr></thead><tbody>${D.map(d => `<tr class="click" data-act="discEdit" data-id="${d.id}" tabindex="0"><td class="b">${esc(d.name)}</td><td>${d.type === 'pct' ? 'Percent of subtotal' : 'Fixed amount'}</td><td class="right">${d.type === 'pct' ? num(d.value) + '%' : money2(d.value)}</td></tr>`).join('') || '<tr><td colspan="3"><div class="empty">No discounts yet.</div></td></tr>'}</tbody></table></div></div>`;
   }
+  body=nxSection('pricing')+body;
   return head('Price book', 'Services, materials and pricing your team uses on estimates and jobs') + `<div class="tabs" role="tablist">${tabs.map(([k, v]) => `<button role="tab" aria-selected="${S.tab === k}" data-act="pbTab" data-v="${k}" class="${S.tab === k ? 'on' : ''}">${v}</button>`).join('')}</div>` + body;
 };
 ROUTES['pricebook:after'] = () => searchBind('#pbQ', v => { PBS().q = v; });
@@ -7948,7 +10008,7 @@ Object.assign(ACT, {
   },
   pfExit: async el => {
     if (el) el.disabled = true;
-    try { await pfRpc('platform_exit_company'); location.hash = '#/platform'; location.reload(); }
+    try { await pfRpc('platform_exit_company'); location.hash = '#/agency'; location.reload(); }
     catch (e) { toast(e.message); if (el) el.disabled = false; }
   },
   pfDelete: el => { const c = pfCo(el.dataset.id); if (!c) return; typedNameDlg({ title: `Delete ${esc(c.name)}`,
@@ -7964,7 +10024,7 @@ function platformBanner() {
   let b = $('#pfBanner');
   if (!cloud.on || !cloud.acting) { if (b) b.remove(); document.body.classList.remove('pf-acting'); return; }
   if (!b) { b = document.createElement('div'); b.id = 'pfBanner'; b.className = 'pf-banner'; b.setAttribute('role', 'status'); document.body.prepend(b); }
-  b.innerHTML = `${ico('shield')}<span>Viewing <b>${esc(cloud.acting.name)}</b> as platform admin</span><button class="btn sm" data-act="pfExit">Exit</button>`;
+  b.innerHTML = `${ico('shield')}<span>Viewing <b>${esc(cloud.acting.name)}</b> as platform admin</span><a class="btn sm" href="#/agency">Agency View</a><button class="btn sm" data-act="pfExit">Exit</button>`;
   document.body.classList.add('pf-acting');
 }
 { const _rpb = render; render = function () { const r = _rpb.apply(this, arguments); try { platformBanner(); } catch (e) { /* ignore */ } return r; }; }
@@ -7979,18 +10039,6 @@ function gcalReturn() {
   if (okc) { gcalState = null; gcalSoon(500); setTimeout(() => { gcalStatus(true); gcalState = null; }, 6000); }
   if (dest !== path) setTimeout(render, 0);
 }
-// Schedule: if your calendar isn't connected yet, the button is right there.
-{ const _sa = ROUTES['schedule:after']; ROUTES['schedule:after'] = async (...a) => {
-  const out = _sa ? _sa(...a) : undefined;
-  if (cloud.on && !['sub'].includes(cloud.role)) {
-    try {
-      if (!gcalState || Date.now() - gcalState.at > 30000) gcalState = { at: Date.now(), s: await gcalCall('status') };
-      const s = gcalState.s, bar = $('.sch-bar');
-      if (bar && s.configured && !s.connected && !$('#schGcal')) bar.insertAdjacentHTML('beforeend', `<button class="btn" id="schGcal" data-act="gcalConnect">${ico('google')} Connect Google Calendar</button>`);
-    } catch (e) { /* not available */ }
-  }
-  return out;
-}; }
 { const _rg = render; render = function () { const r = _rg.apply(this, arguments); try { gcalReturn(); } catch (e) { /* ignore */ } return r; }; }
 
 /* ═════════════ Mejoras fase 1: tipos de oportunidad, contactos, proposals, roles, calendario, móvil y Tas.ai ═════════════ */
@@ -8018,7 +10066,7 @@ function custPicker(box, { value, onPick, placeholder }) {
   let items = [], sel = 0;
   const draw = () => {
     const q = inp.value.trim().toLowerCase(), qd = digits(q);
-    const hits = q ? db.customers.filter(c => (c.name || '').toLowerCase().includes(q) || (c.email || '').toLowerCase().includes(q) || (qd.length >= 3 && digits(c.phone).includes(qd))).slice(0, 8) : db.customers.slice(0, 6);
+    const hits = q ? pickerCustomers().filter(c => (c.name || '').toLowerCase().includes(q) || (c.email || '').toLowerCase().includes(q) || (qd.length >= 3 && digits(c.phone).includes(qd))).slice(0, 8) : pickerCustomers().slice(0, 6);
     items = [...hits.map(c => ({ c })), { neu: true }]; sel = Math.min(sel, items.length - 1);
     list.innerHTML = items.map((x, i) => x.neu ? `<button type="button" class="cp-it new ${i === sel ? 'on' : ''}" data-i="${i}">${ico('userPlus')}<span><b>New customer${q ? ` “${esc(inp.value.trim())}”` : ''}</b><span class="small muted">Add their details below</span></span></button>` : `<button type="button" class="cp-it ${i === sel ? 'on' : ''}" data-i="${i}"><span class="av">${esc((x.c.name || '?').split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase())}</span><span><b>${esc(x.c.name)}</b><span class="small muted">${esc([x.c.phone, x.c.email, x.c.city].filter(Boolean).join(' · '))}</span></span></button>`).join('');
     list.hidden = false;
@@ -8069,6 +10117,22 @@ function leadFormUX(root, l, isNew) {
 }
 
 /* ── Proposals sustituye a Estimates. Nexis Power (empresa interna) cotiza fuera de Tasquill. ── */
+const NEXIS_ROI='https://portal.nexispower.com/admin/pricing?tab=roi';
+function nexisProposals() {
+  if (compactRole() || propsOn() || cloud.company?.home!==true || !cloud.role || (cloud.acting?.id && cloud.acting.id!==cloud.company.id)) return false;
+  const allowed=roleAllowList();
+  return allowed ? allowed.includes('estimates') : !(ROLE_DENY[cloud.role]||[]).includes('estimates');
+}
+function openNexisProposal() {
+  if (nexisProposals()) window.open(NEXIS_ROI,'_blank','noopener,noreferrer');
+}
+function nexisLinks(root) {
+  if (!nexisProposals()) return;
+  root.querySelectorAll('a[href="#/estimates"],a[href="#/quote"]').forEach(a=>{
+    a.href=NEXIS_ROI; a.target='_blank'; a.rel='noopener noreferrer';
+    a.title='Nexis Power · Sign in to Command Center (opens in a new tab)';
+  });
+}
 function propsOn() { return !(cloud.on && cloud.company && cloud.company.home); }
 const PROP_ROUTES = ['estimates', 'estimate', 'quote', 'proposal'];
 NAV_LABEL.estimates = 'Proposals';
@@ -8076,10 +10140,17 @@ NAV_GROUPS.forEach(g => { g.items = g.items.filter(r => r !== 'quote'); });
 NAV_PARENT.quote = 'estimates'; NAV_PARENT.proposal = 'estimates';
 { const _est = ROUTES.estimates; ROUTES.estimates = () => _est().replace('<h1>Estimates</h1>', '<h1>Proposals</h1>').replace('Good / Better / Best proposals with financing', 'Every proposal you have drafted, sent or signed').replace('<button class="btn primary" data-act="newEstimate">＋ Estimate</button>', `<button class="btn primary" data-act="newEstimate">${ico('plus')} New proposal</button>`); }
 { const _e = ROUTES.estimate; ROUTES.estimate = id => _e(id).replace(/>Estimates<\/a>/g, '>Proposals</a>').replace('Estimate not found', 'Proposal not found'); }
-ACT.newEstimate = el => { if (!propsOn()) { toast('Proposals are not used in this workspace'); return; } QB = null; const c = el && el.dataset && el.dataset.cust; location.hash = '#/quote' + (c ? '?customer=' + c : ''); };
-ACT.pvEst = el => { const l = db.leads.find(x => x.id === el.dataset.id); if (!l) return; PV().open = ''; QB = null; location.hash = '#/quote?lead=' + l.id; };
+ACT.proposalDeal = el => {
+  const e=byId('estimates',el.dataset.id);
+  if (!e || !proposalAction(e) || !proposalDealDraft(e)) return toast('Review the proposal and service pipeline.');
+  const l=proposalDeal(e);
+  if (l) { location.hash='#/deal/'+encodeURIComponent(l.id); return; }
+  leadModal(null,e.division,e);
+};
+ACT.newEstimate = el => { if (!propsOn()) return openNexisProposal(); QB = null; const c = el && el.dataset && el.dataset.cust; location.hash = '#/quote' + (c ? '?customer=' + c : ''); };
+ACT.pvEst = el => { if (!propsOn()) return openNexisProposal(); const l = db.leads.find(x => x.id === el.dataset.id); if (!l) return; PV().open = ''; QB = null; location.hash = '#/quote?lead=' + l.id; };
 function propsMenus() {
-  $$('[data-new="estimate"]').forEach(b => { b.hidden = !propsOn(); const t = [...b.childNodes].find(n => n.nodeType === 3 && /Estimate|Proposal/.test(n.textContent)); if (t) t.textContent = 'Proposal'; });
+  $$('[data-new="estimate"]').forEach(b => { b.hidden = !propsOn() && !nexisProposals(); const t = [...b.childNodes].find(n => n.nodeType === 3 && /Estimate|Proposal/.test(n.textContent)); if (t) t.textContent = 'Proposal'; });
 }
 
 // Constructor de proposals: contacto con buscador, tipo de servicio de opción múltiple y color del proposal.
@@ -8098,14 +10169,17 @@ function qbUX() {
     const c0 = db.customers.find(c => c.id === q.customerId); $('.cp-sum', host).innerHTML = c0 ? custCard(c0) : '';
     custPicker($('.cp-box', host), { value: q.customerId, placeholder: 'Search a customer or add a new one…', onPick(cid, typed) {
       if (cid !== '__new') { q.customerId = cid; const y = scrollY; render(); scrollTo(0, y); return; }
-      form({ title: 'New customer', fields: [{ k: 'name', label: 'Full name', required: true, value: /\d{5,}|@/.test(typed) ? '' : typed }, { k: 'phone', label: 'Phone', type: 'tel', value: /^[\d\s()+.-]{7,}$/.test(typed) ? typed : '' }, { k: 'email', label: 'Email', type: 'email', value: /@/.test(typed) ? typed : '' }, { k: 'address', label: 'Address', full: true, ph: 'Street, city, ZIP' }], saveLabel: 'Add customer', onSave(v) { const c = newCustomer({ name: v.name, phone: v.phone, email: v.email, ...splitAddr(v.address), source: 'Proposal' }); q.customerId = c.id; toast('Customer added ✓'); } });
+      form({ title: 'New customer', fields: [{ k: 'name', label: 'Full name', required: true, value: /\d{5,}|@/.test(typed) ? '' : typed }, { k: 'phone', label: 'Phone', type: 'tel', value: /^[\d\s()+.-]{7,}$/.test(typed) ? typed : '' }, { k: 'email', label: 'Email', type: 'email', value: /@/.test(typed) ? typed : '' }, { k: 'address', label: 'Address', full: true, ph: 'Street, city, ZIP' }], saveLabel: 'Add customer', onSave(v) { const match=proposalContactMatch(v);
+        if (match===false) { toast('A contact already uses this phone or email. Search and select the correct record.'); return false; }
+        const c=match||newCustomer({name:v.name,phone:v.phone,email:v.email,...splitAddr(v.address),source:'Proposal'});
+        q.customerId=c.id; toast(match?'Existing contact linked':'Customer added ✓'); } });
     } });
   }
   const svcRow = $('[data-act="qbSvc"]', root) && $('[data-act="qbSvc"]', root).parentNode;
   if (svcRow && !$('[data-act="qbExtra"]', svcRow)) {
     svcRow.insertAdjacentHTML('beforeend', QB_EXTRA.map(([k, l]) => { const on = (q.extras || []).includes(k); return `<button class="qb-chip ${on ? 'on' : ''}" data-act="qbExtra" data-k="${k}" aria-pressed="${on}">${on ? '✓ ' : ''}${l}</button>`; }).join(''));
     const top = svcRow.closest('.qb-top');
-    if (top && !$('.qb-colors', top)) top.insertAdjacentHTML('beforeend', `<div class="qb-colors"><div class="small muted" style="margin-bottom:4px">Proposal color</div><div class="row" style="gap:6px">${QB_COLORS.map(c => `<button class="qb-sw ${(q.color || '') === c ? 'on' : ''}" data-act="qbColor" data-c="${c}" style="background:${c}" aria-label="Color ${c}" aria-pressed="${(q.color || '') === c}"></button>`).join('')}<label class="qb-sw qb-sw-custom ${q.color && !QB_COLORS.includes(q.color) ? 'on' : ''}" title="Pick any color"><input type="color" value="${esc(q.color || '#6d4ae6')}" data-act-input="qbColorPick" aria-label="Pick any color"></label>${q.color ? '<button class="btn sm ghost" data-act="qbColor" data-c="">Brand default</button>' : ''}</div></div>`);
+    if (top && !$('.qb-colors', top)) top.insertAdjacentHTML('beforeend', `<div class="qb-colors"><div class="small muted" style="margin-bottom:4px">Proposal color</div><div class="row" style="gap:6px">${QB_COLORS.map(c => `<button class="qb-sw ${(q.color || '') === c ? 'on' : ''}" data-act="qbColor" data-c="${c}" style="background:${c}" aria-label="Color ${c}" aria-pressed="${(q.color || '') === c}"></button>`).join('')}<label class="qb-sw qb-sw-custom ${q.color && !QB_COLORS.includes(q.color) ? 'on' : ''}" title="Pick any color"><input type="color" value="${esc(q.color || coInfo().color || brandTheme().accent)}" data-act-input="qbColorPick" aria-label="Pick any color"></label>${q.color ? '<button class="btn sm ghost" data-act="qbColor" data-c="">Brand default</button>' : ''}</div></div>`);
   }
 }
 ACT.qbExtra = el => { const q = QB, k = el.dataset.k; q.extras = q.extras || []; q.extras = q.extras.includes(k) ? q.extras.filter(x => x !== k) : [...q.extras, k]; if (k === 'battery' && q.extras.includes('battery') && q.svc && !q.svc.solar && !q.svc.roofing && !q.svc.hvac) q.svc.solar = true; if (k === 'battery' && q.solar) q.solar.batteries = q.extras.includes('battery') ? Math.max(1, num(q.solar.batteries)) : 0; const y = scrollY; render(); scrollTo(0, y); };
@@ -8142,8 +10216,7 @@ ACT.ctText = el => {
       };
     } });
 };
-{ const _c = ROUTES.customer; ROUTES.customer = id => { const html = _c(id), c = byId('customers', id); if (!c) return html; const bar = contactBar(c); const i = html.indexOf('<div class="card'); return bar && i > 0 ? html.slice(0, i) + bar + html.slice(i) : html; }; }
-{ const _d = ROUTES.deal; ROUTES.deal = id => { const html = _d(id), l = db.leads.find(x => x.id === id), c = l && byId('customers', l.customerId); if (!c) return html; const bar = contactBar(c); const i = html.indexOf('<div class="card'); return bar && i > 0 ? html.slice(0, i) + bar + html.slice(i) : html; }; }
+
 
 /* ── Ayuda: asistente que conoce el app (Tas.ai cuando la IA está conectada; guía integrada si no) ── */
 const HELP_KB = [
@@ -8220,7 +10293,7 @@ function fabSetup() {
     const extra = ['customers', 'pipeline', 'estimates'].find(r => navOK(r) && !$(`a[href="#/${r}"]`, tb));
     if (extra && $$('a', tb).length < 5) tb.insertAdjacentHTML('beforeend', `<a href="#/${extra}" class="${active === extra || NAV_PARENT[active] === extra ? 'on' : ''}">${ico(NAV_ICON[extra] || 'users')}<span>${extra === 'customers' ? 'Contacts' : NAV_LABEL[extra] || extra}</span></a>`);
   }
-  propsMenus(); fabSetup();
+  propsMenus(); fabSetup(); nexisLinks(document);
 }; }
 
 
@@ -8310,8 +10383,8 @@ function photoEditor(src, { title = 'Edit photo', saveLabel = 'Save photo' } = {
 }
 // Al tomar una foto: se abre el editor (opcional) y luego se guarda con el sello de siempre.
 { const _rp = INPUT.reqPhoto; INPUT.reqPhoto = async el => {
-  const files = [...(el.files || [])]; if (files.length !== 1 || db.settings.photoEditOff) return _rp(el);
-  const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = photoReqs(pack).find(r => r.id === el.dataset.req); if (!j || !req) return;
+  const files = [...(el.files || [])]; if (compactRole() || files.length !== 1 || db.settings.photoEditOff) return _rp(el);
+  const j = byId('jobs', el.dataset.job), pack = el.dataset.pack || (PHOTO_PACKS[j.division] ? j.division : 'solar'), req = photoReqs(pack, j).find(r => r.id === el.dataset.req); if (!j || !req) return;
   const blob = await photoEditor(files[0], { title: req.label, saveLabel: 'Save photo' });
   el.value = ''; if (!blob) return;
   try { await savePhoto(j, req, blob, pack); toast(`📷 Saved to ${j.number} · ${PHOTO_PACKS[pack]}`); } catch (e) { toast('Photo not saved: ' + (e.message || e)); }
@@ -8388,11 +10461,11 @@ const INTEG = [
   { k: 'ghl', name: 'HighLevel', ic: 'sms', color: '#155eef', scope: 'co', roles: ['owner', 'admin'], what: 'Texts go out from the company number, and new HighLevel leads land in the pipeline.' },
   { k: 'hubspot', name: 'HubSpot', ic: 'plug', color: '#ff7a59', scope: 'co', roles: ['owner', 'admin'], what: 'Import contacts and deals from HubSpot.' },
 ];
-const integFor = () => INTEG.filter(x => x.scope === 'me' ? cloud.role !== 'customer' : (!cloud.on || x.roles.includes(cloud.role)));
+const integFor = () => INTEG.filter(x => compactRole()?(x.k==='gcal'?(isSales()||fieldAccess('calendar')):isSales()&&['gmail','outlook'].includes(x.k)):x.scope === 'me' ? cloud.role !== 'customer' : (!cloud.on || x.roles.includes(cloud.role)));
 const iState = {};
 function integCard(x) {
   const s = iState[x.k], on = s && s.connected, pill = !cloud.on ? '<span class="pill">Sign in</span>' : !s ? '<span class="pill">Checking…</span>' : s.error ? '<span class="pill bad">Error</span>' : on ? '<span class="pill ok">● Connected</span>' : s.configured === false ? '<span class="pill">Coming soon</span>' : '<span class="pill">Not connected</span>';
-  let acts = '';
+  let acts = cloud.on&&s?.error==='unauthorized'?'<button class="btn" data-act="checkAccountSession">Check session</button>':'';
   if (cloud.on && s && !s.error) {
     if (on) acts = `${s.extra || ''}<button class="btn ghost danger in-dis" data-act="integOff" data-k="${x.k}">Disconnect</button>`;
     else if (s.configured === false) acts = cloud.platform ? `<span class="small muted">${esc(s.setup || '')}</span>` : '<span class="small muted">Tasquill is switching this on — the Connect button will appear here.</span>';
@@ -8402,15 +10475,20 @@ function integCard(x) {
     <div class="in-top"><span class="in-logo" style="background:${x.color}">${ico(x.ic)}</span><div style="flex:1;min-width:0"><div class="b in-name">${esc(x.name)}</div><div class="small muted">${x.scope === 'me' ? 'Your account' : 'Company account'}</div></div>${pill}</div>
     <p class="small in-what">${x.what}</p>
     ${on && s.account ? `<div class="small in-acct">${ico('check')} ${esc(s.account)}</div>` : ''}${s && s.error ? `<div class="auth-msg bad small">${esc(s.error)}</div>` : ''}
-    <div class="in-acts">${acts}</div></div></div>`;
+    <div class="in-acts">${acts}</div>${on&&x.k==='gmail'?(s.readReplies?'<p>Gmail replies enabled</p>':'<p>Optional · Google grants mailbox-wide read access. Tasquill only checks new threads sent from Contacts and Deals. Replies are shown privately.</p><button class="btn sm" data-act="integOn" data-k="gmail" data-replies="yes">Enable Gmail replies</button>'):''}${on&&x.k==='gdrive'&&driveOwner()?`<p class="small">Archive linked documents and photos when you save changes on this device.</p><button class="btn sm" data-act="archiveToggle">Auto-archive · ${archiveEnabled()?'On':'Off'}</button>`:''}</div></div>`;
 }
 ROUTES.integrations = () => {
   const list = integFor(), me_ = list.filter(x => x.scope === 'me'), co = list.filter(x => x.scope === 'co');
   return head('Integrations', 'Connect the tools you already use. One click to connect, one click to disconnect.') +
     (!cloud.on ? '<div class="card mb"><div class="card-b small">Sign in to connect your accounts. In demo mode nothing is connected.</div></div>' : '') +
-    `<h3 class="in-h">Your accounts</h3><div class="in-grid">${me_.map(integCard).join('')}</div>` +
+    googleSteps()+`<h3 class="in-h">Your accounts</h3><div class="in-grid">${me_.map(integCard).join('')}</div>` +
     (co.length ? `<h3 class="in-h">Company accounts</h3><div class="in-grid">${co.map(integCard).join('')}</div>` : '') +
     `<p class="small muted mt">Connections use each service’s own sign-in page — Tasquill never sees your passwords. Access tokens are stored encrypted on the server and can be removed any time with Disconnect.</p>`;
+};
+ACT.checkAccountSession=async()=>{
+  const {data:{session}}=await cloud.sb.auth.getSession();
+  if(!session||await sessionRejected(cloud.sb.auth,session)){location.reload();return}
+  integLoad();
 };
 async function integLoad() {
   if (!cloud.on || !$('.in-grid')) return;
@@ -8421,7 +10499,7 @@ async function integLoad() {
     ['gdrive', 'gmail', 'outlook'].forEach(k => {
       if (!P) { set(k, { error: (connState && connState.err) || 'Not available yet' }); return; }
       const p = P[k], google = k !== 'outlook';
-      set(k, { configured: p.configured, connected: p.connected, account: p.email ? `Connected as ${p.email}` : '', setup: google ? `Platform admin: save GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in Supabase secrets and add ${s.redirectUri} as a redirect URI in the Google OAuth client.` : `Platform admin: register an app in Microsoft Entra (redirect URI ${s.redirectUri}, delegated Mail.Send + User.Read + offline_access) and save MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET in Supabase secrets.`,
+      set(k, { readReplies:p.readReplies, configured: p.configured, connected: p.connected, account: p.email ? `Connected as ${p.email}` : '', setup: google ? `Platform admin: save GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in Supabase secrets and add ${s.redirectUri} as a redirect URI in the Google OAuth client.` : `Platform admin: register an app in Microsoft Entra (redirect URI ${s.redirectUri}, delegated Mail.Send + User.Read + offline_access) and save MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET in Supabase secrets.`,
         extra: k === 'gdrive' && p.folderUrl ? `<a class="btn" href="${esc(p.folderUrl)}" target="_blank" rel="noopener">${ico('folder')} Open folder</a>` : '' });
     });
   }));
@@ -8452,7 +10530,7 @@ ACT.integOn = async el => {
   if (k === 'qbo') return ACT.qboConnect(el);
   if (MANUAL_GO[k]) { location.hash = MANUAL_GO[k]; toast(k === 'stripe' ? 'Paste your Stripe keys in “Integrations & keys”' : 'Set it up in Settings'); return; }
   el.disabled = true; const t = el.innerHTML; el.textContent = 'Opening sign-in…';
-  try { const r = await connCall('connect', { provider: k, ret: 'integrations' }); location.href = r.url; }
+  try { const r = await connCall('connect', { provider: k, ret: 'integrations',replies:el.dataset.replies==='yes' }); location.href = r.url; }
   catch (e) { toast(e.message); el.disabled = false; el.innerHTML = t; }
 };
 ACT.integOff = el => {
@@ -8464,7 +10542,7 @@ ACT.integOff = el => {
 };
 { const _gd = ACT.gcalDisconnect; ACT.gcalDisconnect = () => { _gd(); const ok = $('#cfYes'); if (ok) { const f = ok.onclick; ok.onclick = async () => { await f(); setTimeout(integLoad, 600); }; } }; }
 NAV_LABEL.integrations = 'Integrations'; NAV_ICON.integrations = 'plug';
-{ const g = NAV_GROUPS.find(x => x.k === 'team'); if (g && !g.items.includes('integrations')) g.items.splice(g.items.indexOf('settings') + 1, 0, 'integrations'); }
+NAV_PARENT.integrations='settings';
 ['sub', 'sales', 'sales_manager', 'marketing', 'scheduler'].forEach(r => { if (ROLE_ALLOW[r] && !ROLE_ALLOW[r].includes('integrations')) ROLE_ALLOW[r].push('integrations'); });
 
 // Correo al cliente desde el Gmail/Outlook de la persona (o desde su app de correo si no hay ninguno conectado). Queda en el historial.
@@ -8473,8 +10551,12 @@ const MAIL_QUICK = [
   ['Your proposal', 'Hi {first},\n\nI wanted to make sure you received your proposal. I’m happy to walk you through it whenever works for you.\n\nThanks,\n{me}\n{company}'],
   ['Scheduling', 'Hi {first},\n\nWe’re ready to schedule your project. What days work best for you this week or next?\n\nThanks,\n{me}\n{company}'],
 ];
+ACT.refreshReplies=el=>loadReplies(el.closest('[data-incoming]'));
 ACT.ctEmail = async el => {
-  const c = byId('customers', el.dataset.id); if (!c || !c.email) return;
+  const did=el.dataset.deal||(location.hash.startsWith('#/deal/')?location.hash.split('/')[2].split('?')[0]:'');
+  const deal=did?dealOf(did):null;
+  const c = byId('customers', el.dataset.id); if(isSales()&&!pickerCustomers().includes(c))return; if (!c || !c.email || ctDnd(c,'email'))return toast('Email unavailable for this contact.');
+  if(did&&(!deal||deal.customerId!==c.id||isSales()&&!myWorkRows().includes(deal)))return;
   if (cloud.on) await connStatus();
   const via = mailOn(), fill = t => t.replace(/\{first\}/g, (c.name || '').split(' ')[0]).replace(/\{me\}/g, (repName() || '').split(' ')[0] || 'The team').replace(/\{company\}/g, db.settings.company || '');
   modal({ title: `Email ${esc(c.name)}`, body: `<div class="small muted mb">To ${esc(c.email)} · ${via ? `from your ${via === 'gmail' ? 'Gmail' : 'Outlook'}` : `opens your email app${cloud.on ? ' — <a href="#/integrations" data-dismiss>connect Gmail or Outlook</a> to send from here' : ''}`}</div>
@@ -8485,7 +10567,10 @@ ACT.ctEmail = async el => {
       bg.addEventListener('click', e => { const b = e.target.closest('[data-m]'); if (b) { const [t, m] = MAIL_QUICK[+b.dataset.m]; $('#emSub', bg).value = `${t} — ${db.settings.company || ''}`.replace(/ — $/, ''); $('#emMsg', bg).value = fill(m); } });
       $('#emSend', bg).onclick = async () => {
         const sub = $('#emSub', bg).value.trim(), msg = $('#emMsg', bg).value.trim(); if (!sub || !msg) { toast('Write a subject and a message'); return; }
-        if (via) { const b = $('#emSend', bg); b.disabled = true; b.textContent = 'Sending…'; try { await connCall('send_email', { to: c.email, subject: sub, text: msg, via, customerId: c.id }); commLog(c, 'email', `${sub}\n\n${msg}`, via); save(); close(); render(); toast('Email sent ✓'); } catch (e) { b.disabled = false; b.innerHTML = `${ico('mail')} Send email`; toast(e.message); } return; }
+        if (via) { const b = $('#emSend', bg); b.disabled = true; b.textContent = 'Sending…'; try { const result=await connCall('send_email',{to:c.email,subject:sub,text:msg,via,customerId:c.id,dealId:did});
+          const ts=iso(new Date()),by=me(),text=sub+'\n\n'+msg,tracking=result.ref?{gmailRef:result.ref,gmailUser:cloud.user.id}:{};
+          if(deal)deal.history=[{ts,by,text:'Email · '+text,...tracking,...(isSales()?{repId:cloud.techId}:{})},...(deal.history||[])].slice(0,120);
+          if(!deal||!isSales())c.log=[{ts,by,kind:'email',text,...tracking},...(c.log||[])].slice(0,500); save(); close(); render(); toast('Email sent ✓'); } catch (e) { b.disabled = false; b.innerHTML = `${ico('mail')} Send email`; toast(e.message); } return; }
         commLog(c, 'email', `${sub}\n\n${msg}`, 'mailto'); save(); close(); render(); location.href = `mailto:${encodeURIComponent(c.email)}?subject=${encodeURIComponent(sub)}&body=${encodeURIComponent(msg)}`;
       };
     } });
@@ -8496,11 +10581,135 @@ ACT.ctEmail = async el => {
   if (cloud.on && ph && j && (j.reqPhotos || []).length && !$('#driveSave')) { const acts = ph.lastElementChild; if (acts && acts !== ph.firstElementChild) acts.insertAdjacentHTML('afterbegin', `<button class="btn" id="driveSave" data-act="driveSave" data-id="${j.id}">${ico('folder')} Save to Google Drive</button>`); }
   return _pa2(id);
 }; }
+function driveOwner(){return cloud.on&&cloud.role==='owner'&&!cloud.acting&&cloud.company?.id&&cloud.user?.id}
+function archiveEnabled(){return driveOwner()&&localStorage.getItem('tq.archive.'+driveAccount())==='yes'}
+ACT.archiveToggle=()=>{
+  if(!driveOwner())return;
+  localStorage.setItem('tq.archive.'+driveAccount(),archiveEnabled()?'no':'yes');
+  render();
+};
+function archiveSources(j){
+  const same=x=>x.customerId===j.customerId&&!x.archived;
+  return {
+    leads:db.leads.filter(x=>same(x)&&(x.jobId===j.id||(!x.jobId&&j.leadId===x.id))),
+    estimates:db.estimates.filter(x=>same(x)&&(x.jobId===j.id||(!x.jobId&&j.estimateId===x.id))&&!['draft','declined','void'].includes(x.status)),
+    invoices:projInvoices(j).filter(x=>same(x)&&x.status!=='draft'),
+    permits:db.permits.filter(x=>x.jobId===j.id&&!x.archived)
+  };
+}
+function archiveDir(d){
+  const k=(d.cat||'')+' '+d.name;
+  return /permit|inspection/i.test(k)?3:/design|engineering|manualj|roof_report|plan/i.test(k)?4:/invoice|warrant/i.test(k)?5:/contract|proposal|agreement/i.test(k)?0:6;
+}
+async function archiveFiles(j){
+  const files=[],src=archiveSources(j),missing=[];
+  const html=(dir,key,name,body)=>files.push({dir,key,name:name+'.html',html:`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src data: https:;style-src 'unsafe-inline'"><title>${esc(name)}</title><style>body{max-width:960px;margin:32px auto;font:15px/1.5 system-ui;color:#162634}table{width:100%}img{max-width:100%}td,th{padding:6px;text-align:left}</style>${body}`});
+  for(const rec of [j,...src.leads]){
+    const kind=rec===j?'job':'lead';
+    for(const d of rec.docs||[]){
+      if(!d.path||!d.path.startsWith(docFolder(kind,rec)+'/')||d.pending)continue;
+      if(kind==='lead'&&(!['proposal','contract','permit','solar_design','engineering','manualj','roof_report'].includes(d.cat)&&!/^image\//.test(d.type||'')))continue;
+      if(d.cat==='utility')continue;
+      files.push({dir:archiveDir(d),name:d.name,key:kind+':'+rec.id+':'+d.id,path:d.path});
+    }
+  }
+  for(const i of src.invoices){
+    const paid=invPaid(i);
+    html(5,'invoice:'+i.id,'Invoice '+(i.number||i.id),docHTML({kind:i.kind==='deposit'?'DEPOSIT INVOICE':'INVOICE',number:i.number,date:'Issued '+fDate(i.createdAt),extraMeta:i.due?'<br>Due '+fDate(parseLocal(i.due)):'',customerId:i.customerId,items:i.items,notes:i.notes,footer:'Paid '+money2(paid)+' · Balance '+money2(invBal(i))}));
+  }
+  for(const p of src.permits)html(3,'permit:'+p.id,'Permit record '+(p.number||p.id),'<h1>Permit record</h1>'+[p.type,p.jurisdiction,p.number,PERMIT_ST[p.status]?.[0]||p.status,p.submitted&&'Submitted '+p.submitted,p.inspectionDate&&'Inspection '+p.inspectionDate].filter(Boolean).map(x=>'<p>'+esc(x)+'</p>').join(''));
+  for(const e of src.estimates){
+    const pub=e.proposal?.pub,ref=e.number||e.id;
+    if(pub)html(0,'proposal:'+e.id,'Proposal '+ref,window.NexisProposal.html(pub,propCtx(e)));
+    else if(e.options?.length)html(0,'estimate:'+e.id,'Estimate '+ref,e.options.map(o=>docHTML({kind:'ESTIMATE',number:ref,date:fDate(e.createdAt),customerId:e.customerId,items:o.items||[],notes:e.notes,extraMeta:esc(o.name||'')})).join('<hr>'));
+    const signedPub=e.agreement?.pub||pub;
+    if(e.status!=='approved'||!signedPub?.agreement){if(e.signedAt)missing.push(ref);continue}
+    const {data,error}=await cloud.sb.from('opsboss_portal_events').select('signature,created_at,signer_name').eq('record_id',e.id).eq('event','approved').order('created_at',{ascending:false}).limit(1);
+    const sign=data?.[0];
+    if(error||!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(sign?.signature||'')){missing.push(ref);continue}
+    html(0,'agreement:'+e.id,'Signed agreement copy '+ref,window.NexisProposal.agreement(signedPub,{...propCtx(e),signed:{name:sign.signer_name||e.signedBy,at:sign.created_at,image:sign.signature}}));
+  }
+  return {files,missing};
+}
+async function archiveJob(id,manual=false){
+  const j=db.jobs.find(x=>x.id===id);
+  if(!driveOwner()||!j?.customerId||j.archived||j.status==='cancelled'||!manual&&!archiveEnabled())return;
+  const account=driveAccount();
+  try{
+    if(!(await connStatus())?.providers?.gdrive?.connected)throw Error('Connect Drive in Settings');
+    const check=()=>{if(account!==driveAccount()||!driveOwner()||!manual&&!archiveEnabled())throw Error('Archive stopped')};
+    check();
+    const {files,missing}=await archiveFiles(j);
+    check();
+    await driveTask(async()=>{
+      let total=0,url='';
+      for(let i=0;i<files.length;i+=12){
+        check();
+        const r=await connCall('drive_archive',{provider:'gdrive',jobId:id,files:files.slice(i,i+12)});
+        total+=r.uploaded;url=r.folderUrl;
+      }
+      if(j.reqPhotos?.some(x=>x.path&&!x.pending)){
+        let r;
+        do{
+          check();r=await connCall('drive_upload',{jobId:id});total+=r.uploaded;url=r.folderUrl;
+          if(r.remaining&&!r.uploaded)throw Error('Some photos could not be saved');
+        }while(r.remaining);
+      }
+      check();
+      const msg=total+' new files saved'+(missing.length?' · Signed copy unavailable for '+missing.join(', '):'');
+      if(manual)modal({title:'Google Drive archive',body:'<p>'+esc(msg)+'</p>',foot:'<button class="btn" data-dismiss>Close</button>'+(url?.startsWith('https://drive.google.com/drive/folders/')?'<a class="btn primary" target="_blank" rel="noopener" href="'+esc(url)+'">Open folder</a>':'')});
+      else if(total||missing.length)toast(msg);
+    });
+  }catch(e){if(account===driveAccount())toast('Drive archive incomplete. Retry from project. '+e.message)}
+}
+ACT.archiveNow=async el=>{el.disabled=true;try{await archiveJob(el.dataset.id,true)}finally{el.disabled=false}};
+function archiveChanges(changes){
+  if(!changes.length||!archiveEnabled())return;
+  const keys=new Set(changes.map(u=>u._k));
+  for(const j of db.jobs){
+    if(keys.has('jobs'+SEP+j.id)||Object.entries(archiveSources(j)).some(([k,rows])=>rows.some(x=>keys.has(k+SEP+x.id))))void archiveJob(j.id);
+  }
+}
+let driveQueue=Promise.resolve();
+const driveAccount=()=>[cloud.company?.id,cloud.user?.id].join(':');
+function driveTask(task){
+  const account=driveAccount();
+  const start=()=>{if(!cloud.on||account!==driveAccount())throw Error('Account changed');return task()};
+  const result=driveQueue.then(()=>navigator.locks?.request?navigator.locks.request('tasquill-drive-'+account,start):start());
+  driveQueue=result.catch(()=>{});
+  return result;
+}
+async function projectDrive(id,manual=false){
+  const j=db.jobs.find(x=>x.id===id);
+  if(!cloud.on||!j||!j.customerId||j.archived||j.status==='cancelled'||compactRole()||!routeAllowed('integrations'))return;
+  const account=driveAccount();
+  try{
+    const s=await connStatus();
+    if(account!==driveAccount())return;
+    if(!s?.providers?.gdrive?.connected){
+      if(manual)toast('Connect Google Drive in Settings → Integrations.');
+      return;
+    }
+    const r=await driveTask(()=>connCall('drive_folders',{provider:'gdrive',jobId:id}));
+    if(account!==driveAccount()||!r.folderUrl?.startsWith('https://drive.google.com/drive/folders/'))return;
+    if(manual)modal({title:'Project folder ready',body:'<p>Open the project folder to add documents. Save photos separately from the photo checklist.</p>',foot:'<button class="btn" data-dismiss>Close</button><a class="btn primary" target="_blank" rel="noopener" href="'+esc(r.folderUrl)+'">Open folder</a>'});
+    else toast('Drive folder ready · '+(j.number||'Project'));
+  }catch(e){if(account===driveAccount())toast('Drive folder unavailable. Retry from the project. '+e.message)}
+}
+ACT.projectDrive=async el=>{el.disabled=true;try{await projectDrive(el.dataset.id,true)}finally{el.disabled=false}};
+{
+  const page=ROUTES.job;
+  ROUTES.job=id=>{
+    const html=page(id),j=db.jobs.find(x=>x.id===id);
+    if(!cloud.on||!j?.customerId||compactRole()||!routeAllowed('integrations')||j.archived||j.status==='cancelled')return html;
+    return `<div class="row mb" style="justify-content:flex-end"><button class="btn sm" data-act="projectDrive" data-id="${esc(id)}">${ico('folder')} Google Drive · Prepare or open folder</button>${driveOwner()?'<button class="btn sm primary" data-act="archiveNow" data-id="'+esc(id)+'">Archive files now</button>':''}</div>`+html;
+  };
+}
 ACT.driveSave = async el => {
   const s = await connStatus(); const p = s && s.providers && s.providers.gdrive;
   if (!p || !p.connected) { modal({ title: 'Connect Google Drive', body: '<p>Connect your Google Drive once, then save project photos with one tap.</p>', foot: '<button class="btn" data-dismiss>Not now</button><a class="btn primary" href="#/integrations" data-dismiss>Go to Integrations</a>' }); return; }
   el.disabled = true; const t = el.innerHTML; let total = 0, url = '';
-  try { for (let i = 0; i < 6; i++) { el.textContent = `Saving… ${total ? total + ' done' : ''}`; const r = await connCall('drive_upload', { jobId: el.dataset.id }); total += r.uploaded; url = r.folderUrl; if (!r.remaining || !r.uploaded) break; }
+  try { for (let i = 0; i < 6; i++) { el.textContent = `Saving… ${total ? total + ' done' : ''}`; const r = await driveTask(()=>connCall('drive_upload', { jobId: el.dataset.id })); total += r.uploaded; url = r.folderUrl; if (!r.remaining || !r.uploaded) break; }
     toast(total ? `${total} photo${total > 1 ? 's' : ''} saved to Google Drive ✓` : 'Everything is already in Google Drive');
     if (url) modal({ title: 'Saved to Google Drive', body: `<p>${total ? `${total} photo${total > 1 ? 's were' : ' was'} copied` : 'The photos are already there'}.</p>`, foot: `<button class="btn" data-dismiss>Close</button><a class="btn primary" href="${esc(url)}" target="_blank" rel="noopener" data-dismiss>${ico('folder')} Open folder</a>` });
   } catch (e) { toast(e.message); }
@@ -8889,39 +11098,48 @@ NAV_LABEL.profit = 'Weekly profit'; NAV_ICON.profit = 'chart';
 if (!PRIVATE_SETTINGS.includes('cashPlan')) PRIVATE_SETTINGS.push('cashPlan');
 const cashPlan = () => { const c = db.settings.cashPlan = db.settings.cashPlan || {}; c.entries = c.entries || []; if (c.probOverdue == null) c.probOverdue = 70; return c; };
 const projCity = j => { const c = cust(j.customerId), p = (c.properties || []).find(x => x.id === j.propertyId); return ((p && p.city) || c.city || '').trim() || 'Unknown'; };
-const projRep = j => { if (j.salesRep) return j.salesRep; const l = db.leads.find(x => x.customerId === j.customerId && x.stage === 'won' && (!x.division || x.division === j.division)) || db.leads.find(x => x.customerId === j.customerId); return (l && leadOwner(l)) || 'Unassigned'; };
+const projRep = j => { const l=linkedSale(j); return (l && leadOwnerName(l)) || j.salesRep || 'Unassigned'; };
 const projCrew = j => (j.techIds || []).map(t => (tech(t) || {}).name).filter(Boolean).join(', ') || 'No crew';
 const isDone = j => j.status === 'completed' || (j.ops && j.ops.closed);
-const ccJobs = () => db.jobs.filter(divOK).filter(j => j.status !== 'cancelled');
+const ccJobs = () => db.jobs.filter(divOK).filter(j => !hsPending(j)&&j.status !== 'cancelled');
 const finPayer = i => { const j = db.jobs.find(x => x.id === i.jobId); return i.payer || (j && j.financing && j.financing.mode !== 'cash' && j.financing.payer) || ''; };
 
 // 13 semanas: saldo inicial + cobros probables − salidas por fecha. Escenario adverso: financiador paga 14 días tarde, materiales +5%.
-function cash13(adverse) {
+function forecastWeek(start, day) {
+  const calendarDay = d => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  return Math.max(0, Math.floor((calendarDay(day) - calendarDay(start)) / (7 * DAY)));
+}
+function cash13(adverse,events=null) {
+  const record=(date,dir,amount)=>{
+    if (events && Number.isFinite(+date) && Number.isFinite(amount) && amount) events.push({date,dir,amount});
+  };
   const cp = cashPlan(), wk0 = weekStart(new Date()), W = [...Array(13)].map((_, i) => ({ s: addDays(wk0, i * 7), in: 0, out: 0, inR: [], outR: [], byProj: {} }));
-  const idx = d => { const i = Math.floor((sod(d) - wk0) / (7 * DAY)); return i < 0 ? 0 : i; };
-  const put = (d, dir, amt, row, projId) => { const w = W[idx(d)]; if (!w || !amt) return; w[dir] += amt; w[dir + 'R'].push(row); if (dir === 'out' && projId) w.byProj[projId] = num(w.byProj[projId]) + amt; };
+  // Compare local calendar dates so a DST boundary never shifts Monday into Sunday.
+  const idx = d => forecastWeek(wk0, d);
+  const put = (d, dir, amt, row, projId) => { record(d,dir,amt); const w = W[idx(d)]; if (!w || !amt) return; w[dir] += amt; w[dir + 'R'].push(row); if (dir === 'out' && projId) w.byProj[projId] = num(w.byProj[projId]) + amt; };
   const today = sod(new Date()), prob = num(cp.probOverdue) / 100;
   db.invoices.filter(i => !['void', 'draft'].includes(i.status) && invBal(i) > 0.009 && !i.disputed).forEach(i => {
-    let d = parseLocal(i.due), amt = invBal(i), note = '';
+    let d = parseLocal(i.due || ''), amt = invBal(i), note = '';
     if (d < today) { amt *= prob; note = ` · overdue, ${Math.round(prob * 100)}% likely`; }
     if (adverse && finPayer(i)) { d = addDays(d < today ? today : d, 14); note += ' · financier +14 d'; }
-    put(d, 'in', amt, drillRow(`${i.number} · ${cust(i.customerId).name}`, `due ${fDate(parseLocal(i.due))}${note}`, money(amt), '#/invoice/' + i.id));
+    put(d, 'in', amt, drillRow(`${i.number} · ${cust(i.customerId).name}`, `due ${fDate(parseLocal(i.due || ''))}${note}`, money(amt), '#/invoice/' + i.id));
   });
   // Trabajo terminado sin facturar: se espera cobrarlo ~3 semanas después de facturarlo.
-  ccJobs().filter(isDone).forEach(j => { const F = finOf(j); if (F.unbilled > 0.009) put(addDays(today, adverse && j.financing && j.financing.mode !== 'cash' ? 35 : 21), 'in', F.unbilled * prob, drillRow(`${j.number} · not invoiced yet`, `${cust(j.customerId).name} · assumed 3 weeks after invoicing`, money(F.unbilled * prob), '#/job/' + j.id)); });
-  apRows().forEach(r => { const d = parseLocal(r.due), row = drillRow(`${r.vendor} ${r.num || ''}`, `bill due ${fDate(d)}${r.projects ? ' · ' + r.projects : ''}`, money(r.bal), r.href), bl = r.src === 'Tasquill' && (db.bills || []).find(b => !b.paidAt && b.vendor === r.vendor && (b.number || '') === (r.num || ''));
-    if (!bl) { put(d, 'out', r.bal, row, ''); return; } const w = W[idx(d)]; if (!w) return; w.out += r.bal; w.outR.push(row); (bl.lines || []).forEach(l => { if (l.projectId) w.byProj[l.projectId] = num(w.byProj[l.projectId]) + num(l.amount); }); });
+  db.jobs.filter(j => j.status !== 'cancelled' && isDone(j)).forEach(j => { const F = finOf(j); if (F.unbilled > 0.009) put(addDays(today, adverse && j.financing && j.financing.mode !== 'cash' ? 35 : 21), 'in', F.unbilled * prob, drillRow(`${j.number} · not invoiced yet`, `${cust(j.customerId).name} · assumed 3 weeks after invoicing`, money(F.unbilled * prob), '#/job/' + j.id)); });
+  apRows().forEach(r => { const d = parseLocal(r.due || ''), row = drillRow(`${r.vendor} ${r.num || ''}`, `bill due ${fDate(d)}${r.projects ? ' · ' + r.projects : ''}`, money(r.bal), r.href), bl = r.src === 'Tasquill' && (db.bills || []).find(b => !b.paidAt && b.vendor === r.vendor && (b.number || '') === (r.num || ''));
+    if (!bl) { put(d, 'out', r.bal, row, ''); return; } record(d,'out',num(r.bal)); const w = W[idx(d)]; if (!w) return; w.out += r.bal; w.outR.push(row); (bl.lines || []).forEach(l => { if (l.projectId) w.byProj[l.projectId] = num(w.byProj[l.projectId]) + num(l.amount); }); });
   (db.pos || []).filter(p => p.status === 'approved').forEach(p => {
     let rem = Math.max(0, num(p.amount) - poBilled(p)); if (rem < 0.01) return;
     const mat = ['Materials', 'Equipment'].includes(p.category); if (adverse && mat) rem *= 1.05;
     const d = p.expected ? addDays(parseLocal(p.expected), 30) : addDays(today, 30), j = db.jobs.find(x => x.id === p.projectId);
     put(d, 'out', rem, drillRow(`${p.number || 'PO'} · ${p.vendor || ''}`, `${j ? j.number + ' · ' : ''}${p.category || ''} · committed, paid ~30 d after delivery${adverse && mat ? ' · +5%' : ''}`, money(rem), '#/purchasing'), p.projectId);
   });
-  if (canRates()) ccJobs().forEach(j => commsOf(j).filter(c => c.status === 'approved').forEach(c => put(addDays(today, 7), 'out', num(c.amount), drillRow(`Commission · ${c.rep}`, j.number, money(c.amount), '#/job/' + j.id), j.id)));
-  cp.entries.forEach(e => { const d = parseLocal(e.date); if (d < today && !e.done) return; put(d, e.dir === 'in' ? 'in' : 'out', num(e.amount), drillRow(e.note || (e.dir === 'in' ? 'Planned inflow' : 'Planned outflow'), `manual · ${fDate(d)}`, money(e.amount), '#/command'), ''); });
+  if (canRates()) db.jobs.filter(j => j.status !== 'cancelled').forEach(j => commsOf(j).filter(c => c.status === 'approved').forEach(c => put(addDays(today, 7), 'out', num(c.amount), drillRow(`Commission · ${c.rep}`, j.number, money(c.amount), '#/job/' + j.id), j.id)));
+  cp.entries.forEach(e => { const d = parseLocal(e.date || ''); if (e.done || d < today) return; put(d, e.dir === 'in' ? 'in' : 'out', num(e.amount), drillRow(e.note || (e.dir === 'in' ? 'Planned inflow' : 'Planned outflow'), `manual · ${fDate(d)}`, money(e.amount), '#/command'), ''); });
   let bal = num(cp.opening); W.forEach(w => { bal += w.in - w.out; w.bal = bal; });
   const neg = W.find(w => w.bal < 0), low = Math.min(...W.map(w => w.bal));
-  return { W, opening: num(cp.opening), asOf: cp.asOf, neg, need: low < 0 ? -low : 0, low, stale: !cp.asOf || daysSince(cp.asOf) > 7 };
+  const reserve = Math.max(0, num(cp.reserve)), breach = W.find(w => w.bal < reserve);
+  return { W, reserve, breach, opening: num(cp.opening), asOf: cp.asOf, neg, need: low < 0 ? -low : 0, low, stale: !cp.asOf || daysSince(cp.asOf) > 7 };
 }
 
 // Trabajo sin facturar: listo para facturar vs. le falta firma, fotos o inspección.
@@ -8932,7 +11150,7 @@ function unbilledWork() {
 }
 // Cobros bloqueados: vencidos o en disputa, agrupados por quien paga (cliente, banco, programa o financiador).
 function blockedCollections() {
-  const g = {};
+  const g = Object.create(null);
   db.invoices.filter(i => !['void', 'draft'].includes(i.status) && invBal(i) > 0.009 && (invStatus(i) === 'overdue' || i.disputed)).forEach(i => {
     const p = finPayer(i), k = p || cust(i.customerId).name || 'Customer';
     const x = g[k] = g[k] || { payer: k, kind: p ? 'Financier / program' : 'Customer', invs: [], bal: 0 };
@@ -8983,68 +11201,253 @@ function topDecisions(C) {
   return out.sort((a, b) => b.amt - a.amt).slice(0, 5);
 }
 
+function projectControl(j) {
+  const F=finOf(j), after=overheadOf(j,F).after;
+  const budget=j.fin.budget ? F.revisedCost : null;
+  const over=budget===null ? null : Math.round((F.projected-budget)*100)/100;
+  const vendor=sumBy(billLines(j).filter(l=>!l.bill.paidAt),l=>l.amount);
+  const category=k=>num(F.byCat[k])+num(F.byCat['__c_'+k]);
+  return {j,F,after,budget,over,vendor,materials:category('Materials')+category('Equipment'),subs:category('Subcontract')};
+}
+function projectControlCard(jobs) {
+  if (!canMoney()) return '';
+  const rows=jobs.map(projectControl).sort((a,b)=>Math.min(a.after,0)-Math.min(b.after,0) || Math.max(0,b.over)-Math.max(0,a.over));
+  const losses=rows.filter(r=>r.after<-.009).length, overruns=rows.filter(r=>r.over>0).length;
+  const flagged=r=>r.after<-.009 || r.over>0 || r.budget===null;
+  const visible=state.filters.costRisk ? rows.filter(flagged) : rows;
+  return `<section class="card mb"><div class="card-h"><h3>Project cost review</h3>
+    <button class="btn sm" data-act="costRisk">${state.filters.costRisk?'Show all':'Show exceptions'} (${rows.filter(flagged).length})</button></div>
+    <div class="card-b"><div class="grid g3">
+    ${kpi('After overhead',money2(sumBy(rows,r=>r.after)),losses+' projected losses')}
+    ${kpi('Projected overruns',money2(sumBy(rows,r=>Math.max(0,r.over))),overruns+' over budget')}
+    ${kpi('Unpaid vendor lines',money2(sumBy(rows,r=>r.vendor)),rows.filter(r=>r.budget===null).length+' without locked budget')}</div>
+    <p class="small muted">Projects in the selected period and service. Budget includes approved changes. Forecast includes posted costs, open commitments and remaining work. Materials and subs include commitments. Vendor amounts use unpaid Tasquill bill lines only.</p></div>
+    <div class="table-wrap"><table><thead><tr><th>Project</th><th>After overhead</th><th>Over budget</th><th>Budget</th><th>Posted</th><th>Committed</th><th>Remaining</th><th>Forecast</th><th>Materials & equipment</th><th>Subs</th><th>Receivable</th><th>Vendor due</th></tr></thead><tbody>
+    ${visible.map(({j,F,after,over,budget,materials,subs,vendor})=>`<tr><td><a href="#/job/${encodeURIComponent(j.id)}">${esc(j.number)} · ${esc(cust(j.customerId).name)}</a></td>
+    <td class="${after<0?'down':''}">${money2(after)}</td><td class="${over>0?'down':''}">${over===null?'Not locked':money2(Math.max(0,over))}</td>
+    <td>${budget===null?'—':money2(budget)}</td>${[F.actual,F.committed,F.remaining,F.projected,materials,subs,F.ar,vendor].map(n=>`<td>${money2(n)}</td>`).join('')}</tr>`).join('') || '<tr><td colspan="12">No matching projects.</td></tr>'}
+    </tbody></table></div></section>`;
+}
+ACT.costRisk=()=>{state.filters.costRisk=!state.filters.costRisk;render();};
+// Internal follow-ups only. Existing permit and escalation tasks take precedence.
+function followOwner(...refs){
+  const people=db.techs.filter(t=>!t.archived&&t.active!==false);
+  for(const ref of refs.filter(Boolean)){
+    const exact=people.find(t=>t.id===ref);
+    if(exact)return exact;
+    const matches=people.filter(t=>t.name===ref);
+    if(matches.length===1)return matches[0];
+  }
+}
+function followQueue(){
+  if(!canMoney())return [];
+  const today=ymd(new Date()),R=db.settings.alertRules||ALERT_DEFAULTS;
+  const tasks=db.tasks||[],byKey=new Map(),openLeads=new Map(),openInvoices=new Map(),byId=new Map(tasks.map(t=>[t.id,t]));
+  for(const t of tasks){
+    if(t.archived&&!t.followKey)continue;
+    if(t.followKey){byKey.set(t.followKey,t);if(!t.done&&!t.archived)byKey.set(t.followKey.split("@")[0],t);}
+    if(!t.done&&!t.archived){
+      if(t.link?.kind==='invoice')openInvoices.set(t.link.id,t);
+      if(t.link?.kind==='lead')openLeads.set(t.link.id,t);
+      if(t.dedupe?.startsWith('esc:'))byKey.set(t.dedupe.slice(4).replace(/:L\d+$/,''),t);
+    }
+  }
+  const out=[],jobs=new Map(db.jobs.map(j=>[j.id,j]));
+  const ack=new Set((db.alerts||[]).filter(a=>a.kind==='ack'&&(!a.until||a.until>iso(new Date()))).map(a=>a.ackKey));
+  const add=(group,key,cycle,title,rec,kind,who,date,old=false,prior=null)=>{
+    if(ack.has(key)||rec?.archived)return;
+    const token=key+'@'+cycle,task=prior||byKey.get(key)||byKey.get(token);
+    const owner=task?followOwner(task.assignee):followOwner(who,R.followFallback,R.escalateTo);
+    const status=task?.done||task?.archived?'Reviewed':!owner?'Unassigned':task?'Assigned':old?'Review':'Ready';
+    const link=rec?{kind,id:rec.id}:null;
+    out.push({group,key,token,title,task,owner,status,link,date,old,customerId:rec?.customerId||'',
+      href:rec?'#/'+(kind==='lead'?'deal':kind)+'/'+encodeURIComponent(rec.id):'#/permits'});
+  };
+  const stale=date=>date<ymd(addDays(new Date(),-7));
+  for(const l of db.leads){
+    if(nxMarketing(l)||l.archived||['won','lost'].includes(leadCat(l)))continue;
+    const next=String(l.next||'').slice(0,10),last=lastActivity(l);
+    if(next?next>today||!/^\d{4}-\d{2}-\d{2}$/.test(next):!['new','warm'].includes(l.stage)||!(Date.now()-Date.parse(last)>=R.leadHours*3600000))continue;
+    const day=next||ymd(new Date(last));
+    add('Leads','lead:'+l.id,next||last,'Follow up · '+(cust(l.customerId)?.name||l.title),l,'lead',l.owner,day,stale(day),openLeads.get(l.id));
+  }
+  for(const j of jobs.values()){
+    if(j.archived||isDone(j)||j.status==='cancelled')continue;
+    for(const b of j.blockers||[]){
+      const since=b.ts||b.createdAt,age=daysSince(since);
+      if(b.resolvedAt||!b.id||!(since&&age>=R.blockedDays||b.followUp&&b.followUp<=today))continue;
+      const day=b.followUp&&b.followUp<=today?b.followUp:ymd(addDays(new Date(since),num(R.blockedDays)));
+      add('Projects','blk:'+j.id+':'+b.id,b.followUp||since,'Unblock '+j.number+' · '+b.reason,j,'job',b.owner||j.owner,day,stale(day));
+    }
+  }
+  for(const i of db.invoices){
+    if(i.disputed||i.archived||!i.due||invStatus(i)!=='overdue'||invBal(i)<=.009)continue;
+    add('Billing','inv:'+i.id,i.due,'Review overdue invoice · '+i.number,i,'invoice',R.followBilling,i.due,stale(i.due),openInvoices.get(i.id));
+  }
+  for(const p of db.permits){
+    if(p.archived||p.status==='rejected'&&p.corrections?.some(c=>c.status==='open')||(!permitLate(p)&&p.status!=='rejected'))continue;
+    const j=jobs.get(p.jobId),late=p.status==='submitted';
+    if(j?.status==='cancelled'||j?.archived)continue;
+    const date=String(p.submitted||p.createdAt||'').slice(0,10);
+    add('Permits',(late?'permit:':'permitrej:')+p.id,date,(late?'Check permit':'Correct permit')+' · '+p.type+' · '+(j?.number||p.jurisdiction||''),j,'job',p.owner||j?.owner,date,late||stale(date),late?byId.get(p.fuTaskId):null);
+  }
+  return out.sort((a,b)=>a.date.localeCompare(b.date));
+}
+function createFollow(x,owner){
+  if(!owner||x.task||db.tasks.some(t=>t.followKey===x.token))return false;
+  if(x.key.startsWith('permit:')){const p=db.permits.find(p=>'permit:'+p.id===x.key);if(!p||p.fuTaskId)return false;p.fuTaskId='follow-'+encodeURIComponent(x.token);}
+  db.tasks.unshift({id:'follow-'+encodeURIComponent(x.token),followKey:x.token,title:x.title,due:ymd(new Date()),done:false,assignee:owner.id,customerId:x.customerId,link:x.link,wf:'Command follow-up',createdAt:iso(new Date())});
+  return true;
+}
+function followSweep(manual=false){
+  if(!canAdmin()||(!manual&&!followEnabled()))return 0;
+  let n=0;
+  for(const x of followQueue()){
+    if(x.status==='Ready'&&createFollow(x,x.owner)&&++n>=25)break;
+  }
+  if(n){runLog('follow.scan',n+' internal follow-ups created',{key:'follow.scan',status:'ok'});save();}
+  return n;
+}
+function followPanel(){
+  const rows=followQueue(),R=db.settings.alertRules,filter=state.filters.followGroup||'All';
+  const visible=rows.filter(x=>filter==='All'||x.group===filter);
+  const count=k=>rows.filter(x=>x.status===k).length;
+  const admin=canAdmin();
+  return `<div class="card mb"><div class="card-h"><h3>Internal follow-ups</h3>
+  <div class="row">${admin?'<button class="btn sm" data-act="followSettings">Rules</button><button class="btn primary sm" data-act="followNow">Run now</button>':''}</div></div>
+  <div class="card-b"><p class="small muted">${followEnabled()?(serverFollow()?'Server-managed follow-ups · check run history for recent activity.':'Automatic checks every 30 minutes while an owner or admin has Tasquill open.'):'Automatic follow-up creation paused.'} Escalations run separately. No customer messages.</p>
+  <div class="followStats">${['Ready','Unassigned','Assigned','Review','Reviewed'].map(k=>'<div><b>'+count(k)+'</b>'+k+'</div>').join('')}</div>
+  <div class="row mb" style="flex-wrap:wrap">${['All','Leads','Projects','Billing','Permits'].map(k=>'<button class="btn sm '+(filter===k?'primary':'')+'" aria-pressed="'+(filter===k)+'" data-act="followFilter" data-k="'+k+'">'+k+'</button>').join('')}</div>
+  <p class="small muted">Company-wide · oldest first. Review older items individually. Run now creates up to 25 ready tasks.</p>
+  ${visible.map(x=>`<div class="followItem"><div><div class="small muted">${x.group} · ${esc(x.date||'No submission date')}</div><a href="${esc(x.href)}">${esc(x.title)}</a><div class="small">${esc(x.owner?.name||'No assignee')} · ${x.status}</div></div>
+  ${x.status==='Reviewed'?'':admin&&(!x.key.startsWith('permit:')||x.task||serverFollow())?`<button class="btn sm" data-act="followAssign" data-token="${esc(x.token)}">${x.task?'Reassign':'Create task'}</button>`:x.task?'<a class="btn sm" href="#/tasks">Tasks</a>':x.key.startsWith('permit:')?'<span class="small muted">Permit scan pending</span>':''}</div>`).join('')||'<div class="empty">No follow-ups in this view.</div>'}</div></div>`;
+}
+function serverFollow(){return cloud.on&&cloud.company?.id==='c71d109b-15ef-4618-b6d2-6bfdab77a976'}
+function followEnabled(){return db.settings.alertRules.followEnabled??(!cloud.on||serverFollow()||cloud.company?.home===true)}
+ACT.followFilter=el=>{state.filters.opsExpanded=true;state.filters.followGroup=el.dataset.k;render()};
+ACT.followNow=()=>{
+  if(!canAdmin())return;
+  state.filters.opsExpanded=true;const n=followSweep(true);render();toast(n+' new tasks created');
+};
+const followPeople=()=>db.techs.filter(t=>!t.archived&&t.active!==false).map(t=>[t.id,t.name]);
+ACT.followSettings=()=>{
+  if(!canAdmin())return;
+  const R=db.settings.alertRules,opts=[['','Use escalation manager if available'],...followPeople()];
+  form({title:'Follow-up rules',fields:[
+    {k:'auto',type:'select',label:'Automatic task creation',value:followEnabled()?'on':'off',options:[['on','Enabled'],['off','Paused']]},
+    {k:'fallback',label:'Fallback assignee',type:'select',options:opts,value:R.followFallback||''},
+    {k:'billing',label:'Billing assignee',type:'select',options:[['','Use fallback'],...followPeople()],value:R.followBilling||''},
+    {type:'html',html:'<p class="small muted">Uses lead and blocker thresholds in Settings → Alerts. Disputed invoices are excluded. Items older than seven days require review.</p>'}
+  ],onSave(v){
+    if(!canAdmin())return false;
+    Object.assign(db.settings.alertRules,{followEnabled:v.auto==='on',followFallback:v.fallback,followBilling:v.billing});
+  }});
+};
+ACT.followAssign=el=>{
+  if(!canAdmin())return;
+  const get=()=>followQueue().find(x=>x.token===el.dataset.token);
+  const x=get();if(!x||x.task?.done)return;
+  form({title:x.task?'Reassign task':'Create follow-up',fields:[
+    {type:'html',html:'<p>'+esc(x.task?.title||x.title)+'</p>'},
+    {k:'who',label:'Assigned to',type:'select',required:true,options:[['','Select team member'],...followPeople()],value:x.owner?.id||''}
+  ],onSave(v){
+    const cur=get(),person=followOwner(v.who);
+    if(!canAdmin()||!person||!cur||cur.task?.archived||cur.task?.done||cur.task?.id!==x.task?.id){toast('Assignment changed. Refresh and try again.');return false;}
+    if(cur.task)cur.task.assignee=person.id;
+    else if((cur.key.startsWith('permit:')&&!serverFollow())||!createFollow(cur,person)){toast('Check existing tasks first');return false;}
+  }});
+};
+const ccSections=[['today','Today','checkSquare'],['operations','Operations','briefcase'],['cash','Cash flow','chart'],['billing','Billing','dollar'],['projects','Projects','briefcase'],['capacity','Capacity','team'],['follow','Follow-ups','checkSquare']];
+function ccSwitch(key){
+  if(!canMoney()||!ccSections.some(([k])=>k===key))return;
+  state.filters.ccSection=key;
+  if(key==='operations'){const panel=$('#cc-panel-operations');if(panel)panel.innerHTML=operationsDesk()}
+  if(key==='follow'){const panel=$('#cc-panel-follow');if(panel)panel.innerHTML=followPanel();}
+  $$('.ccDesk [data-cc-panel]').forEach(p=>p.hidden=p.dataset.ccPanel!==key);
+  $$('.ccDesk [data-act="ccSwitch"]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.k===key)));
+}
+ACT.ccSwitch=el=>ccSwitch(el.dataset.k);
+function ccBalanceChart(C){
+  const values=C.W.map(w=>w.bal), min=Math.min(0,...values),max=Math.max(0,...values),span=max-min||1;
+  const pos=v=>100*(max-v)/span;
+  return `<div class="ccTrend"><div class="ccTrendHead"><b>Weekly closing balance</b><span>Week 13 · ${money2(values.at(-1))}</span></div>
+  <div class="ccBars" style="--zero:${pos(0)}%" role="img" aria-label="Projected closing balances. Weekly amounts are listed below.">
+    ${C.W.map(w=>`<div title="${esc(fDate(w.s))} · ${money2(w.bal)}"><i class="${w.bal<0?'negative':''}" style="top:${pos(Math.max(0,w.bal))}%;height:${100*Math.abs(w.bal)/span}%"></i></div>`).join('')}
+  </div><div class="ccTrendHead muted small"><span>${fDate(C.W[0].s)}</span><span>Low · ${money2(C.low)}</span><span>${fDate(C.W.at(-1).s)}</span></div></div>`;
+}
 ROUTES.command = () => {
   if (!canMoney()) return head('Not available', '') + '<div class="card"><div class="empty">The command center is for owners, finance and operations.</div></div>';
   DR = {};
   const adverse = !!state.filters.ccAdv, C = cash13(adverse), U = unbilledWork(), B = blockedCollections(), M = marginRisk(), K = realCapacity(), T = topDecisions(C);
   const dim = state.filters.ccDim || 'division', svc = state.filters.ccSvc || '', per = state.filters.ccPer || '90';
   const since = per === 'all' ? 0 : Date.now() - num(per) * DAY;
-  const pj = ccJobs().filter(j => (!svc || j.division === svc) && new Date(signDate(j)).getTime() >= since), PB = profitBy(dim, pj), tRev = sumBy(PB, x => x.rev), tGross = sumBy(PB, x => x.gross);
+  const pj = ccJobs().filter(j => (!svc || serviceBucket(j) === svc) && new Date(signDate(j)).getTime() >= since), PB = profitBy(dim, pj), tRev = sumBy(PB, x => x.rev), tGross = sumBy(PB, x => x.gross);
   const uReady = U.filter(x => x.ready), cap0 = K.slice(0, 2), capPct = sumBy(cap0, w => w.cap) ? sumBy(cap0, w => w.hConf) / sumBy(cap0, w => w.cap) : 0;
   const cp = cashPlan(), priv = canRates();
-  return head('Command center', 'Where margin is leaking, what can be collected today and who has to act', `<a class="btn sm" href="#/boards">Team dashboards</a>`) + `
-  <div class="card mb cc-top"><div class="card-h"><h3>Today’s 5 decisions</h3><span class="small muted">largest impact on cash or margin first</span></div><div class="card-b">
+  const current=ccSections.some(([k])=>k===state.filters.ccSection)?state.filters.ccSection:'today';
+  const outstanding=db.invoices.filter(i=>!['void','draft'].includes(i.status)&&invBal(i)>.009);
+  const section=k=>'<section data-cc-panel="'+k+'" id="cc-panel-'+k+'" '+(current===k?'':'hidden')+'>';
+  const metric=(label,value,sub,key,rows,tone='')=>{
+    DR[key]={title:label,rows};
+    return `<button type="button" class="card ccMetric" data-act="drill" data-k="${key}"><span>${esc(label)} ↗</span><strong class="${tone}">${esc(value)}</strong><small>${esc(sub)}</small></button>`;
+  };
+  return '<div class="ccDesk">'+head('Command center', new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'})+' · '+(state.div==='all'?'All services':esc(DIV[state.div]?.name||state.div)), `${nexisProposals()?'<a class="btn primary" href="'+NEXIS_ROI+'" target="_blank" rel="noopener noreferrer">Nexis Power · Proposals ↗</a>':''}<a class="btn sm" href="#/boards">Team dashboards</a>`) + `
+  <nav class="ccNav" aria-label="Command center views">${ccSections.map(([k,label,icon])=>`<button data-act="ccSwitch" data-k="${k}" aria-controls="cc-panel-${k}" aria-pressed="${current===k}">${ico(icon)}${label}</button>`).join('')}</nav>
+  ${adverse||C.stale?`<div class="ccNotice">${adverse?'Adverse scenario active. ':''}${!C.asOf?'Opening balance missing. Cash projections assume a zero opening balance.':C.stale?'Opening balance is over seven days old. Review before relying on the forecast.':''} <button class="btn sm" data-act="ccScroll" data-k="cc-cash">Review cash flow</button></div>`:''}
+  ${section('today')}
+  ${state.div!=='all'?'<p class="small muted mb">Invoices and collections cover the company. Project metrics follow the selected service. Use All for the full cash forecast.</p>':''}
+  <div class="grid g3 mb cc-tiles">
+    ${metric('Outstanding invoices',money(sumBy(outstanding,invBal)),outstanding.length+' unpaid · company total','cc-ar',outstanding.map(iRow))}
+    ${metric('Blocked collections', money(sumBy(B, b => b.bal)), `${B.length} payer${B.length === 1 ? '' : 's'} · overdue or disputed`, 'cc-t3', B.flatMap(b => b.invs.map(iRow)), B.length ? 'down' : '')}
+    ${metric('Unbilled work', money(sumBy(U, x => x.F.unbilled)), `${uReady.length} ready to invoice · ${U.length - uReady.length} waiting on paperwork`, 'cc-t2', U.map(x => drillRow(`${x.j.number} · ${x.j.title}`, x.ready ? `ready · ${x.days} d waiting` : 'needs ' + x.miss.map(m => m.label).join(', '), money(x.F.unbilled), '#/job/' + x.j.id)))}
+    ${metric('Margin at risk', money(sumBy(M, m => m.risk)), `${M.length} project${M.length === 1 ? '' : 's'} below contracted margin`, 'cc-t4', M.map(m => drillRow(`${m.j.number} · ${m.j.title}`, `${pct2(m.curPct)} → ${pct2(m.fcPct)}`, money(m.risk), '#/job/' + m.j.id)), M.length ? 'down' : '')}
+    ${metric('13-week cash · low point', C.asOf?money(C.low):'—', !C.asOf?'Set opening balance in Cash flow':C.neg ? `negative the week of ${fDate(C.neg.s)} · need ${money(C.need)}` : 'No negative weekly close', 'cc-t1', C.W.flatMap(w => [...w.inR,...w.outR]), C.neg ? 'down' : '')}
+    ${metric('Real capacity · next 2 weeks', sumBy(cap0,w=>w.cap)?pct(capPct):'—', `${sumBy(cap0, w => w.hConf)} h confirmed + ${sumBy(cap0, w => w.hTent)} h tentative of ${sumBy(cap0, w => w.cap)} h`, 'cc-t5', cap0.flatMap(w => [...w.conf, ...w.tent].map(j => drillRow(`${j.number} · ${j.title}`, `${j.start ? 'confirmed ' + fDate(j.start) : 'tentative ' + fDate(parseLocal(j.expectedInstall))}${w.blk.includes(j) ? ' · blocked' : ''}`, `${num(j.duration) || 8} h`, '#/job/' + j.id))))}
+  </div>
+  <div class="card mb cc-top"><div class="card-h"><h3>Today’s priorities</h3><span class="small muted">Up to 5 actions by financial impact</span></div><div class="card-b">
     ${T.map((d, i) => `<div class="cc-dec"><div class="cc-n">${i + 1}</div><div class="cc-body"><div class="b">${esc(d.title)}</div><div class="small muted">${esc(d.sub)}</div><div class="small cc-meta"><span class="pill ${d.kind === 'Cash' || d.kind === 'Margin' ? 'bad' : d.kind === 'Approval' ? 'warn' : 'info'}">${d.kind}</span> <b>${money(d.amt)}</b> · owner ${esc(d.owner)} · due ${fDate(parseLocal(d.due))}</div></div><div class="cc-act">${d.act}</div></div>`).join('') || '<div class="muted">Nothing urgent. ✓</div>'}
   </div></div>
-  <div class="grid g3 mb cc-tiles">
-    ${tile('13-week cash · low point', money(C.low), C.neg ? `negative the week of ${fDate(C.neg.s)} · need ${money(C.need)}` : 'stays positive', 'cc-t1', C.W.flatMap(w => w.outR), C.neg ? 'down' : '')}
-    ${tile('Unbilled work', money(sumBy(U, x => x.F.unbilled)), `${uReady.length} ready to invoice · ${U.length - uReady.length} waiting on paperwork`, 'cc-t2', U.map(x => drillRow(`${x.j.number} · ${x.j.title}`, x.ready ? `ready · ${x.days} d waiting` : 'needs ' + x.miss.map(m => m.label).join(', '), money(x.F.unbilled), '#/job/' + x.j.id)))}
-    ${tile('Blocked collections', money(sumBy(B, b => b.bal)), `${B.length} payer${B.length === 1 ? '' : 's'} · overdue or disputed`, 'cc-t3', B.flatMap(b => b.invs.map(iRow)), B.length ? 'down' : '')}
-    ${tile('Margin at risk', money(sumBy(M, m => m.risk)), `${M.length} project${M.length === 1 ? '' : 's'} below contracted margin`, 'cc-t4', M.map(m => drillRow(`${m.j.number} · ${m.j.title}`, `${pct2(m.curPct)} → ${pct2(m.fcPct)}`, money(m.risk), '#/job/' + m.j.id)), M.length ? 'down' : '')}
-    ${tile('Real capacity · next 2 weeks', pct(capPct), `${sumBy(cap0, w => w.hConf)} h confirmed + ${sumBy(cap0, w => w.hTent)} h tentative of ${sumBy(cap0, w => w.cap)} h`, 'cc-t5', cap0.flatMap(w => [...w.conf, ...w.tent].map(j => drillRow(`${j.number} · ${j.title}`, `${j.start ? 'confirmed ' + fDate(j.start) : 'tentative ' + fDate(parseLocal(j.expectedInstall))}${w.blk.includes(j) ? ' · blocked' : ''}`, `${num(j.duration) || 8} h`, '#/job/' + j.id))))}
-    ${tile('Aggregate margin', pct2(tRev ? tGross / tRev : 0), `${money(tGross)} profit ÷ ${money(tRev)} sales`, 'cc-t6', pj.map(j => pRow({ j, F: finOf(j) })))}
-  </div>
-
-  <div class="card mb" id="cc-cash"><div class="card-h"><h3>Cash · 13 weeks</h3><div class="row">
+  </section>
+  ${section('operations')}${current==='operations'?operationsDesk():''}</section>
+  ${section('cash')}<div class="card mb" id="cc-cash"><div class="card-h"><h3>Company cash · 13 weeks</h3><div class="row">
     <label class="check small"><input type="checkbox" data-act-input="ccAdv" ${adverse ? 'checked' : ''}> Adverse scenario <span class="muted">(financier pays 14 d late · materials +5%)</span></label>
     ${priv ? `<button class="btn sm" data-act="ccOpening">Opening balance</button><button class="btn sm" data-act="ccEntry">＋ Planned in/out</button>` : ''}</div></div>
     <div class="card-b small ${C.stale ? 'cc-stale' : 'muted'}">${priv ? `Opening balance <b>${money(C.opening)}</b>${C.asOf ? ` as of ${fDate(parseLocal(C.asOf))}${cp.by ? ' by ' + esc(cp.by) : ''}` : ''}. ${C.stale ? '⚠ Finance updates it every Friday — it is out of date.' : ''} Overdue invoices count at ${num(cp.probOverdue)}%.` : 'Opening balance and planned entries are visible to owner and finance only; this view starts at $0.'}
+    ${priv && C.reserve > 0 ? `<div class="${C.breach ? 'cc-alert' : 'card-b small'}">Reserve target <b>${money2(C.reserve)}</b> · ${C.breach ? `Below target from ${fDate(C.breach.s)} · maximum shortfall ${money2(C.reserve - C.low)}` : 'All 13 weekly closing balances meet the target.'}</div>` : ''}
     ${C.neg ? `<div class="cc-alert">First negative week: <b>${fDate(C.neg.s)}</b> · minimum needed to cover it: <b>${money(C.need)}</b>${(() => { const top = Object.entries(C.neg.byProj).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([id, v]) => { const j = db.jobs.find(x => x.id === id); return j ? `<a href="#/job/${j.id}">${esc(j.number)}</a> ${money(v)}` : ''; }).filter(Boolean); return top.length ? ` · largest outflows that week: ${top.join(', ')}` : ''; })()}</div>` : ''}</div>
-    <div class="table-wrap"><table class="cc-cash"><thead><tr><th>Week of</th><th class="right">Probable in</th><th class="right">Out</th><th class="right">Net</th><th class="right">Balance</th></tr></thead><tbody>
+    ${ccBalanceChart(C)}<div class="table-wrap"><table class="cc-cash"><thead><tr><th>Week of</th><th class="right">Probable in</th><th class="right">Out</th><th class="right">Net</th><th class="right">Balance</th></tr></thead><tbody>
     ${C.W.map((w, i) => `<tr class="${w === C.neg ? 'neg' : ''}"><td>${fDate(w.s)}${i === 0 ? ' <span class="small muted">(+ overdue)</span>' : ''}</td><td class="right">${w.inR.length ? drillLink('cci' + i, 'Probable in · week of ' + fDate(w.s), w.inR, money(w.in)) : money(0)}</td><td class="right">${w.outR.length ? drillLink('cco' + i, 'Out · week of ' + fDate(w.s), w.outR, money(w.out)) : money(0)}</td><td class="right ${w.in - w.out < 0 ? 'down' : ''}">${money(w.in - w.out)}</td><td class="right b ${w.bal < 0 ? 'down' : ''}">${money(w.bal)}</td></tr>`).join('')}
     </tbody></table></div>
     ${priv && cp.entries.length ? `<div class="card-b"><div class="small b mb">Planned entries</div>${cp.entries.map(e => `<div class="list-item small"><span class="pill ${e.dir === 'in' ? 'ok' : 'warn'}">${e.dir === 'in' ? 'In' : 'Out'}</span><div style="flex:1">${esc(e.note || '')}<div class="muted">${fDate(parseLocal(e.date))}</div></div><b>${money(e.amount)}</b><button class="btn ghost sm danger" data-act="ccEntryDel" data-id="${e.id}">✕</button></div>`).join('')}</div>` : ''}
-  </div>
-
-  <div class="grid g2 mb">
+  </div></section>
+  ${section('billing')}<div class="grid g2 mb">
     <div class="card"><div class="card-h"><h3>Unbilled work</h3><span class="small muted">by amount and days waiting</span></div><div class="card-b">
       ${U.map(x => `<div class="list-item"><span class="pill ${x.ready ? 'ok' : 'warn'}">${x.ready ? 'Ready' : 'Needs docs'}</span><div style="flex:1;min-width:0"><a class="b" href="#/job/${x.j.id}">${esc(x.j.number)} · ${esc(cust(x.j.customerId).name)}</a><div class="small muted">${x.days} d waiting${x.ready ? '' : ' · needs ' + x.miss.map(m => esc(m.label.toLowerCase())).join(', ')}</div></div><b>${money(x.F.unbilled)}</b>${x.ready ? `<button class="btn sm ok" data-act="invoiceJob" data-id="${x.j.id}">$ Invoice</button>` : ''}</div>`).join('') || '<div class="muted small">Nothing waiting to be invoiced. ✓</div>'}
     </div></div>
     <div class="card"><div class="card-h"><h3>Blocked collections</h3><span class="small muted">by customer, bank, program or financier</span></div><div class="card-b">
       ${B.map(b => `<div class="list-item"><div style="flex:1;min-width:0"><div class="b">${esc(b.payer)} <span class="small muted">· ${b.kind}</span></div><div class="small muted">${b.invs.map(i => `<a href="#/invoice/${i.id}">${esc(i.number)}</a>`).join(', ')} · oldest due ${fDate(parseLocal(b.due))}</div><div class="small">Last contact: ${b.last.ts ? `${fDate(b.last.ts)} · ${esc(b.last.note || '')}` : '<span class="down">none</span>'}${b.missing ? ` · missing <b>${esc(b.missing)}</b>` : ''} · next: ${esc(b.owner || 'unassigned')}${b.last.next ? ' by ' + fDate(parseLocal(b.last.next)) : ''}</div></div><div class="right"><b>${money(b.bal)}</b><div><button class="btn sm" data-act="ccContact" data-ids="${b.invs.map(i => i.id).join(',')}">✆ Log contact</button></div></div></div>`).join('') || '<div class="muted small">No overdue or disputed balances. ✓</div>'}
     </div></div>
-  </div>
-
-  <div class="card mb"><div class="card-h"><h3>Margin at risk</h3><span class="small muted">original vs. contracted vs. forecast · sorted by dollars at risk</span></div><div class="table-wrap"><table class="cc-mr"><thead><tr><th>Project</th><th class="right">Original</th><th class="right">Contracted</th><th class="right">Forecast</th><th class="right">At risk</th><th>Reviewer</th><th></th></tr></thead><tbody>
-    ${M.map(m => `<tr><td><a class="b" href="#/job/${m.j.id}">${esc(m.j.number)}</a><div class="small muted">${esc(cust(m.j.customerId).name)} · ${DIV[m.j.division] ? DIV[m.j.division].name : ''}</div></td><td class="right">${money(m.orig)}<div class="small muted">${pct2(m.origPct)}</div></td><td class="right">${money(m.cur)}<div class="small muted">${pct2(m.curPct)}</div></td><td class="right ${m.fc < 0 ? 'down' : ''}">${money(m.fc)}<div class="small muted">${pct2(m.fcPct)}</div></td><td class="right b down">${money(m.risk)}</td><td class="small">${esc(ownerName(m.j) || 'Unassigned')}</td><td><button class="btn sm" data-act="ccWhy" data-id="${m.j.id}">Why?</button></td></tr>`).join('') || '<tr><td colspan="7" class="empty">Every project is at or above its contracted margin. ✓</td></tr>'}
-  </tbody></table></div></div>
-
-  <div class="card mb"><div class="card-h"><h3>Real capacity · next 6 weeks</h3><span class="small muted">${num(({ ...ALERT_DEFAULTS, ...(db.settings.alertRules || {}) }).dayCapacity)} h/day per person · tentative dates are kept apart from confirmed installs</span></div><div class="table-wrap"><table class="cc-cap"><thead><tr><th>Week of</th>${(K[0] ? K[0].by : []).map(b => `<th class="right">${esc(b.name)}</th>`).join('')}<th class="right">Total</th><th class="right">Blocked</th></tr></thead><tbody>
-    ${K.map((w, i) => `<tr><td>${fDate(w.s)}</td>${w.by.map(b => `<td class="right ${b.conf > b.cap ? 'down b' : ''}">${b.conf} h<span class="small muted"> + ${b.tent} tent.</span><div class="small muted">of ${b.cap} h</div></td>`).join('')}<td class="right b">${w.hConf} h<div class="small muted">+ ${w.hTent} h tentative · ${w.cap ? pct(w.hConf / w.cap) : '—'}</div></td><td class="right">${w.blk.length ? drillLink('ccb' + i, 'Blocked · week of ' + fDate(w.s), w.blk.map(j => drillRow(`${j.number} · ${j.title}`, 'permit or material delivery pending', '', '#/job/' + j.id)), w.blk.length + ' project' + (w.blk.length > 1 ? 's' : '')) : '<span class="muted">—</span>'}</td></tr>`).join('')}
-  </tbody></table></div></div>
-
-  <div class="card mb"><div class="card-h"><h3>Profitability</h3><div class="row">
+  </div></section>
+  ${section('projects')}<div class="ccSummary">${metric('Aggregate margin', tRev?pct2(tGross / tRev):'—', `${per==='all'?'All dates':per+' days'} · ${projectServices[svc]||'All selected services'} · ${money(tRev)} sales`, 'cc-t6', pj.map(j => pRow({ j, F: finOf(j) })))}</div><div class="card mb"><div class="card-h"><h3>Profitability</h3><div class="row">
     <select class="inp sm" data-act-input="ccDim">${CC_DIMS.map(([k, l]) => `<option value="${k}" ${dim === k ? 'selected' : ''}>By ${l.toLowerCase()}</option>`).join('')}</select>
-    <select class="inp sm" data-act-input="ccSvc"><option value="">All services</option>${Object.entries(DIV).map(([k, d]) => `<option value="${k}" ${svc === k ? 'selected' : ''}>${d.name}</option>`).join('')}</select>
+    <select class="inp sm" data-act-input="ccSvc"><option value="">All services</option>${Object.entries(projectServices).map(([k, d]) => `<option value="${k}" ${svc === k ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>
     <select class="inp sm" data-act-input="ccPer">${[['30', 'Signed last 30 days'], ['90', 'Signed last 90 days'], ['365', 'Signed last 12 months'], ['all', 'All projects']].map(([k, l]) => `<option value="${k}" ${per === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
     <div class="table-wrap"><table><thead><tr><th>${esc((CC_DIMS.find(d => d[0] === dim) || CC_DIMS[0])[1])}</th><th class="right">Projects</th><th class="right">Sales</th><th class="right">Profit</th><th class="right">Margin</th></tr></thead><tbody>
     ${PB.map((x, i) => `<tr><td class="b">${drillLink('ccp' + i, x.k, x.rows, esc(x.k))}</td><td class="right">${x.n}</td><td class="right">${money(x.rev)}</td><td class="right b ${x.gross < 0 ? 'down' : 'up'}">${money(x.gross)}</td><td class="right">${pct2(x.pct)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No projects in this period.</td></tr>'}
     </tbody><tfoot><tr><td class="b">Aggregate</td><td class="right b">${pj.length}</td><td class="right b">${money(tRev)}</td><td class="right b">${money(tGross)}</td><td class="right b">${pct2(tRev ? tGross / tRev : 0)}</td></tr></tfoot></table></div>
-    <div class="card-b small muted">Aggregate margin = total profit ÷ total sales of the group (not an average of percentages). Open projects use their forecast.</div></div>`;
+    <div class="card-b small muted">Aggregate margin = total profit ÷ total sales of the group (not an average of percentages). Open projects use their forecast.</div></div>
+  ${projectControlCard(pj)}
+  <div class="card mb"><div class="card-h"><h3>Margin at risk · open or completed in the last 60 days</h3><span class="small muted">original vs. contracted vs. forecast · sorted by dollars at risk</span></div><div class="table-wrap"><table class="cc-mr"><thead><tr><th>Project</th><th class="right">Original</th><th class="right">Contracted</th><th class="right">Forecast</th><th class="right">At risk</th><th>Reviewer</th><th></th></tr></thead><tbody>
+    ${M.map(m => `<tr><td><a class="b" href="#/job/${m.j.id}">${esc(m.j.number)}</a><div class="small muted">${esc(cust(m.j.customerId).name)} · ${DIV[m.j.division] ? DIV[m.j.division].name : ''}</div></td><td class="right">${money(m.orig)}<div class="small muted">${pct2(m.origPct)}</div></td><td class="right">${money(m.cur)}<div class="small muted">${pct2(m.curPct)}</div></td><td class="right ${m.fc < 0 ? 'down' : ''}">${money(m.fc)}<div class="small muted">${pct2(m.fcPct)}</div></td><td class="right b down">${money(m.risk)}</td><td class="small">${esc(ownerName(m.j) || 'Unassigned')}</td><td><button class="btn sm" data-act="ccWhy" data-id="${m.j.id}">Why?</button></td></tr>`).join('') || '<tr><td colspan="7" class="empty">Every project is at or above its contracted margin. ✓</td></tr>'}
+  </tbody></table></div></div></section>
+  ${section('capacity')}<div class="card mb"><div class="card-h"><h3>Real capacity · next 6 weeks</h3><span class="small muted">${num(({ ...ALERT_DEFAULTS, ...(db.settings.alertRules || {}) }).dayCapacity)} h/day per person · tentative dates are kept apart from confirmed installs</span></div><div class="table-wrap"><table class="cc-cap"><thead><tr><th>Week of</th>${(K[0] ? K[0].by : []).map(b => `<th class="right">${esc(b.name)}</th>`).join('')}<th class="right">Total</th><th class="right">Blocked</th></tr></thead><tbody>
+    ${K.map((w, i) => `<tr><td>${fDate(w.s)}</td>${w.by.map(b => `<td class="right ${b.conf > b.cap ? 'down b' : ''}">${b.conf} h<span class="small muted"> + ${b.tent} tent.</span><div class="small muted">of ${b.cap} h</div></td>`).join('')}<td class="right b">${w.hConf} h<div class="small muted">+ ${w.hTent} h tentative · ${w.cap ? pct(w.hConf / w.cap) : '—'}</div></td><td class="right">${w.blk.length ? drillLink('ccb' + i, 'Blocked · week of ' + fDate(w.s), w.blk.map(j => drillRow(`${j.number} · ${j.title}`, 'permit or material delivery pending', '', '#/job/' + j.id)), w.blk.length + ' project' + (w.blk.length > 1 ? 's' : '')) : '<span class="muted">—</span>'}</td></tr>`).join('')}
+  </tbody></table></div></div></section>
+  ${section('follow')}${current==='follow'?followPanel():''}</section></div>`;
 };
 Object.assign(ACT, {
-  ccScroll: el => { const t = document.getElementById(el.dataset.k); if (t) t.scrollIntoView({ behavior: 'smooth' }); },
-  ccOpening: () => { const cp = cashPlan(); form({ title: 'Opening cash balance', fields: [{ k: 'opening', label: 'Bank balance today ($)', type: 'number', step: '0.01', value: cp.opening ?? '', required: true }, { k: 'asOf', label: 'As of', type: 'date', value: ymd(new Date()) }, { k: 'probOverdue', label: 'Chance of collecting overdue invoices (%)', type: 'number', value: cp.probOverdue }], onSave(v) { Object.assign(cp, { opening: num(v.opening), asOf: v.asOf || ymd(new Date()), by: me(), probOverdue: Math.max(0, Math.min(100, num(v.probOverdue))) }); log(`Cash opening balance ${money(v.opening)}`); } }); },
+  ccScroll: el => { if(el.dataset.k==='cc-cash')ccSwitch('cash'); const t = document.getElementById(el.dataset.k); if (t) t.scrollIntoView({ behavior: 'smooth' }); },
+  ccOpening: () => { const cp = cashPlan(); form({ title: 'Opening cash balance', fields: [{ k: 'opening', label: 'Bank balance today ($)', type: 'number', step: '0.01', value: cp.opening ?? '', required: true }, { k: 'asOf', label: 'As of', type: 'date', value: ymd(new Date()) }, { k: 'reserve', label: 'Minimum cash reserve ($)', type: 'number', step: '0.01', min: 0, value: cp.reserve || 0 }, { k: 'probOverdue', label: 'Chance of collecting overdue invoices (%)', type: 'number', value: cp.probOverdue }], onSave(v) { Object.assign(cp, { opening: num(v.opening), reserve: Math.max(0, num(v.reserve)), asOf: v.asOf || ymd(new Date()), by: me(), probOverdue: Math.max(0, Math.min(100, num(v.probOverdue))) }); log(`Cash opening balance ${money(v.opening)}`); } }); },
   ccEntry: () => { const cp = cashPlan(); form({ title: 'Planned cash entry', fields: [{ k: 'dir', label: 'Type', type: 'select', options: [['out', 'Money out (payroll, rent, loan, taxes…)'], ['in', 'Money in (loan, deposit, refund…)']] }, { k: 'amount', label: 'Amount ($)', type: 'number', step: '0.01', required: true }, { k: 'date', label: 'Date', type: 'date', value: ymd(addDays(new Date(), 7)), required: true }, { k: 'note', label: 'Description', full: true, required: true }], onSave(v) { cp.entries.push({ id: uid(), ...v, amount: Math.abs(num(v.amount)), by: me() }); } }); },
   ccEntryDel: el => { const cp = cashPlan(); confirmDlg('Delete this planned entry?', () => { cp.entries = cp.entries.filter(e => e.id !== el.dataset.id); }); },
   ccContact: el => { const ids = el.dataset.ids.split(','), invs = ids.map(id => db.invoices.find(i => i.id === id)).filter(Boolean); if (!invs.length) return; const c0 = invs[0].collect || {};
@@ -9116,8 +11519,8 @@ function allocCard(i) {
 { const _sa = ACT.stageAdvance; ACT.stageAdvance = el => { const j = projInit(byId('jobs', el.dataset.id)), f = flowOf(j); if (stageIdx(j) === f.length - 1) { const iss = allocIssues(j); if (iss.length) { modal({ title: 'Cannot close the project yet', body: `<p>These invoices are not fully split across the service orders. Split each one so the contract is counted once:</p>${iss.map(x => `<div class="list-item"><a class="b" href="#/invoice/${x.i.id}" data-dismiss>${esc(x.i.number)}</a><span class="small muted" style="flex:1;margin-left:8px">${esc(x.why)}</span></div>`).join('')}`, foot: '<button class="btn primary" data-dismiss>OK</button>' }); return; } } return _sa(el); }; }
 
 // Partidas de costo: proyecto, orden, fase, categoría, cantidad, unidad, tarifa, proveedor y comprobante.
-ACT.addCost = el => { const j = projInit(byId('jobs', el.dataset.id)), os = soOf(j);
-  form({ title: 'Add cost line', fields: [
+ACT.addCost = el => { if(el.dataset.paidLabel&&!canRates())return; const j = projInit(byId('jobs', el.dataset.id)), os = soOf(j);
+  form({ title: el.dataset.paidLabel||'Add cost line', fields: [
     { k: 'category', label: 'Category', type: 'select', options: COST_CATS, value: el.dataset.cat || 'Materials' },
     ...(os.length ? [{ k: 'orderId', label: 'Service order', type: 'select', options: [['', 'Whole project'], ...os.map(o => [o.id, soName(j, o)])] }] : []),
     { k: 'phase', label: 'Phase', type: 'select', options: [['', '—'], ...flowOf(j).map(s => [s[0], s[1]])], value: j.ops.stage },
@@ -9125,7 +11528,10 @@ ACT.addCost = el => { const j = projInit(byId('jobs', el.dataset.id)), os = soOf
     { k: 'amount', label: 'Amount ($) — or leave blank to use quantity × rate', type: 'number', step: '0.01' },
     { k: 'vendor', label: 'Vendor / paid to' }, { k: 'date', label: 'Date', type: 'date', value: ymd(new Date()) },
     { k: 'receipt', label: 'Receipt # or link', full: true }, { k: 'note', label: 'Note', full: true }],
-    onSave(v) { const amt = v.amount ? num(v.amount) : num(v.qty) * num(v.rate); if (!amt) { toast('Enter an amount or quantity × rate'); return false; }
+    onSave(v) { const amt = v.amount ? num(v.amount) : num(v.qty) * num(v.rate); if (!amt || !Number.isFinite(amt) || (el.dataset.paidLabel && amt<0.005)) { toast('Enter an amount or quantity × rate'); return false; }
+      if(el.dataset.paidLabel && (!canRates()||v.category!==el.dataset.cat)){toast('Use the payment button for this category');return false;}
+      const ref=x=>String(x||'').trim().toLowerCase();
+      if(ref(v.receipt) && j.fin.costs.some(c=>ref(c.receipt)===ref(v.receipt)&&ref(c.vendor)===ref(v.vendor)&&c.category===v.category&&Math.round(num(c.amount)*100)===Math.round(amt*100))){toast('This receipt and amount are already recorded for this vendor and category');return false;}
       j.fin.costs.push({ id: uid(), category: v.category, orderId: v.orderId || '', phase: v.phase || '', qty: v.qty ? num(v.qty) : '', unit: v.unit, rate: v.rate ? num(v.rate) : '', amount: Math.round(amt * 100) / 100, vendor: v.vendor, date: v.date, receipt: v.receipt, note: v.note, by: me(), paid: true });
       hist(j, `Cost ${v.category} ${money2(amt)} ${v.vendor || ''}`); } }); };
 
@@ -9156,7 +11562,7 @@ ACT.sharedCost = () => {
         close(); save(); render(); toast(`Split across ${c.parts.length} projects`); };
     } });
 };
-{ const _rf = ROUTES.finance; ROUTES.finance = () => { const h = _rf(); return canMoney() ? h.replace('<div class="grid g4 mb">', `<div class="row mb"><button class="btn" data-act="sharedCost">⇆ Split a shared cost</button></div><div class="grid g4 mb">`) : h; }; }
+
 
 Object.assign(ACT, {
   soAdd: el => { const j = projInit(byId('jobs', el.dataset.id)); const def = (SO_CODES.find(c => c[2] === j.division) || SO_CODES[0])[0];
@@ -9195,37 +11601,73 @@ function estMargin(e, k) {
   return { o, items, price, cost, pct: price ? (price - cost) / price : 0, target: cost ? cost / (1 - priceRules().target / 100) : 0 };
 }
 const estAuthor = e => (e.proposal && e.proposal.by) || e.createdBy || '';
+function serviceMargins(rows,total,sub,minimums={}) {
+  return rows.map(s=>{
+    const revenue=sub>0 ? total*s.price/sub : 0;
+    const pct=revenue>0 ? (revenue-s.cost)/revenue : 0;
+    const min=num(minimums[s.div]);
+    return {div:s.div,pct,min,below:min>0 && pct+1e-9<min/100};
+  });
+}
 function marginState(e) {
   const R = priceRules(), M = estMargin(e, e.selected ?? null);
-  if (!M.cost || !R.set || M.pct >= R.min / 100 - 0.00005) return { ok: true, M, R };
-  const ap = e.marginOk; if (ap && M.pct >= num(ap.pct) - 0.0005) return { ok: true, approved: ap, M, R };
-  return { ok: false, M, R };
+  const policy=e.proposal?.internal?.review, reasons=[];
+  if (M.cost && R.set && M.pct < R.min/100-1e-9) reasons.push('Overall margin below '+R.min+'%');
+  const cap=PR().discountCapPct;
+  if (policy) {
+    if (policy.extra>policy.sub*cap/100+1e-9) reasons.push('Extra discount exceeds '+cap+'%');
+    for (const row of serviceMargins(policy.rows,M.price,policy.sub,R.minimums)) {
+      if (row.below) reasons.push(DIV[row.div].name+' margin below '+row.min+'%');
+    }
+  } else if (e.proposal?.input && num(e.proposal.input.discount)>0) {
+    const discount=num(e.proposal.input.discount);
+    if (discount>(M.price+num(e.proposal.pub?.discount))*cap/100+1e-9) reasons.push('Extra discount exceeds '+cap+'%');
+  }
+  const key=JSON.stringify([e.customerId,M.o?.id,M.price,M.cost,M.items.map(i=>[i.name,i.qty,i.price,i.cost]),policy,R.min,R.minimums,cap,reasons]);
+  const approved=reasons.length && e.marginOk?.key===key ? e.marginOk : null;
+  return {ok:!reasons.length || !!approved, approved, M,R,key,reasons};
+}
+function saveMarginRules(v) {
+  const target=num(v.target), min=num(v.min), minimums={};
+  if (!(target>0 && target<100) || min<0 || min>target) return false;
+  for (const d of ['solar','roofing','hvac']) {
+    const value=num(v[d]);
+    if (value<0 || value>=100) return false;
+    minimums[d]=value;
+  }
+  Object.assign(prStore(),{target,min,minimums});
+  return true;
+}
+function finishMarginTask(e) {
+  const task=(db.tasks||[]).find(t=>t.id && t.id===e.marginReq?.taskId && t.link?.id===e.id && !t.done);
+  if (task) { task.done=true; task.doneAt=iso(new Date()); }
 }
 const canApproveMargin = e => canApprove() && me() !== estAuthor(e) && me() !== (e.marginReq || {}).by;
 function marginCard(e) {
   const S = marginState(e), { M, R } = S, editable = e.status !== 'approved';
-  if (!M.cost) return '';
-  const st = !R.set ? `<span class="pill">No minimum set${canAdmin() ? ' — Margin rules' : ''}</span>` : S.ok ? (S.approved ? `<span class="pill ok">Exception approved by ${esc(S.approved.by)}</span>` : '<span class="pill ok">✓ Margin OK</span>') : `<span class="pill bad">Below minimum ${R.min}% — needs approval</span>`;
+  if (!M.cost && !S.reasons.length) return '';
+  const st = !R.set && !S.reasons.length && !Object.values(R.minimums||{}).some(Number) ? `<span class="pill">No minimum set${canAdmin() ? ' — Margin rules' : ''}</span>` : S.ok ? (S.approved ? `<span class="pill ok">Exception approved by ${esc(S.approved.by)}</span>` : '<span class="pill ok">✓ Margin OK</span>') : `<span class="pill bad">${esc(S.reasons.join(" · "))} — needs approval</span>`;
   const req = !S.ok ? (e.marginReq ? `<div class="small mt">Approval requested by ${esc(e.marginReq.by)} · ${fDate(e.marginReq.at)}${e.marginReq.note ? ' — ' + esc(e.marginReq.note) : ''}</div>` : '') + `<div class="row mt">${!e.marginReq ? `<button class="btn sm" data-act="mgReq" data-id="${e.id}">Request approval</button>` : ''}${canApproveMargin(e) ? `<button class="btn sm ok" data-act="mgApprove" data-id="${e.id}">Approve exception</button>` : canApprove() ? '<span class="small muted">You created or requested it — another approver must sign off.</span>' : ''}</div>` : '';
   if (!canMoney()) return `<div class="card mb" id="mgCard"><div class="card-b row" style="justify-content:space-between;flex-wrap:wrap"><b>Margin check</b>${st}</div>${req ? `<div class="card-b" style="padding-top:0">${req}</div>` : ''}</div>`;
   return `<div class="card mb" id="mgCard"><div class="card-h"><h3>Margin check <span class="small muted">internal · ${esc(M.o.name || '')}</span></h3>${st}</div><div class="card-b">
     <div class="grid g4 pr-kpis">${kpi('Price', money2(M.price))}${kpi('Cost', money2(M.cost))}${kpi('Margin', pct2(M.pct), money2(M.price - M.cost))}${kpi(`Price at ${R.target}% target`, money2(M.target), `cost ÷ (1 − ${R.target}%)`)}</div>
-    <div class="row mt" style="flex-wrap:wrap">${editable && Math.abs(M.target - M.price) > 0.5 ? `<button class="btn sm" data-act="mgTarget" data-id="${e.id}">Set prices to ${R.target}% target</button>` : ''}${canAdmin() ? '<button class="btn sm ghost" data-act="mgRules">Margin rules</button>' : ''}<span class="small muted">${R.set ? `Target ${R.target}% · minimum ${R.min}% · whoever creates or requests an exception cannot approve it.` : `Target ${R.target}%. Set a minimum margin to require approval below it.`}</span></div>${req}</div></div>`;
+    <div class="row mt" style="flex-wrap:wrap">${editable && !e.proposal && Math.abs(M.target - M.price) > 0.5 ? `<button class="btn sm" data-act="mgTarget" data-id="${e.id}">Set prices to ${R.target}% target</button>` : ''}${canAdmin() ? '<button class="btn sm ghost" data-act="mgRules">Margin rules</button>' : ''}<span class="small muted">${R.set ? `Target ${R.target}% · minimum ${R.min}% · whoever creates or requests an exception cannot approve it.` : `Target ${R.target}%. Set a minimum margin to require approval below it.`}</span></div>${req}</div></div>`;
 }
 { const _re = ROUTES.estimate; ROUTES.estimate = id => { const h = _re(id), e = db.estimates.find(x => x.id === id); if (!e) return h; const c = marginCard(e); if (!c) return h; const k = h.indexOf('<div class="grid g-2-1">'); return k < 0 ? h + c : h.slice(0, k) + c + h.slice(k); }; }
 const marginGate = (e, go) => { const S = marginState(e); if (S.ok) return go();
-  modal({ title: 'Margin approval needed', body: `<p>This proposal is at <b>${pct2(S.M.pct)}</b>, below the ${S.R.min}% minimum. It can be sent once someone other than its author approves the exception.</p>`, foot: `<button class="btn" data-dismiss>Close</button>${!e.marginReq ? `<button class="btn primary" data-act="mgReq" data-id="${e.id}" data-dismiss>Request approval</button>` : ''}` }); };
-['sendEst', 'propEmail'].forEach(k => { const f = ACT[k]; if (f) ACT[k] = el => { const e = db.estimates.find(x => x.id === el.dataset.id); return e ? marginGate(e, () => f(el)) : f(el); }; });
+  modal({ title: 'Margin approval needed', body: `<p><b>${esc(S.reasons.join(" · "))}.</b> It can be sent once someone other than its author approves the exception.</p>`, foot: `<button class="btn" data-dismiss>Close</button>${!e.marginReq ? `<button class="btn primary" data-act="mgReq" data-id="${e.id}" data-dismiss>Request approval</button>` : ''}` }); };
+['sendEst', 'propEmail', 'approveEst'].forEach(k => { const f = ACT[k]; if (f) ACT[k] = el => { const e = db.estimates.find(x => x.id === el.dataset.id); return e ? marginGate(e, () => f(el)) : f(el); }; });
 { const f = ACT.portalLink; ACT.portalLink = el => { if (el.dataset.kind !== 'estimate') return f(el); const e = db.estimates.find(x => x.id === el.dataset.id); return e ? marginGate(e, () => f(el)) : f(el); }; }
 Object.assign(ACT, {
   mgReq: el => { const e = db.estimates.find(x => x.id === el.dataset.id); setTimeout(() => form({ title: `Request margin exception · ${e.number}`, fields: [{ k: 'note', label: 'Why is this price needed?', type: 'textarea', full: true, required: true }], saveLabel: 'Request approval',
-    onSave(v) { const M = estMargin(e, e.selected ?? null); e.marginReq = { by: me(), at: iso(new Date()), pct: M.pct, note: v.note }; log(`Margin exception requested on ${e.number} (${pct2(M.pct)})`);
-      db.tasks.unshift({ id: uid(), title: `Approve margin exception on ${e.number}: ${pct2(M.pct)} (minimum ${priceRules().min}%) — requested by ${me()}`, due: ymd(new Date()), done: false, assignee: '', customerId: e.customerId, link: { kind: 'estimate', id: e.id }, wf: 'Approvals', createdAt: iso(new Date()) }); toast('Approval requested'); } }), 0); },
+    onSave(v) { const M = estMargin(e, e.selected ?? null); if (e.marginReq || marginState(e).ok) return false; e.marginReq = { taskId:uid(), by: me(), at: iso(new Date()), pct: M.pct, note: v.note }; log(`Margin exception requested on ${e.number} (${pct2(M.pct)})`);
+      db.tasks.unshift({ id: e.marginReq.taskId, title: `Review pricing on ${e.number} · ${marginState(e).reasons.join(" · ")} — requested by ${me()}`, due: ymd(new Date()), done: false, assignee: '', customerId: e.customerId, link: { kind: 'estimate', id: e.id }, wf: 'Approvals', createdAt: iso(new Date()) }); save(); toast('Approval requested'); } }), 0); },
   mgApprove: el => { const e = db.estimates.find(x => x.id === el.dataset.id); if (!canApproveMargin(e)) { toast('Another approver must sign off'); return; } const M = estMargin(e, e.selected ?? null);
-    e.marginOk = { by: me(), at: iso(new Date()), pct: M.pct, price: M.price }; log(`Margin exception on ${e.number} approved at ${pct2(M.pct)} by ${me()}`); save(); render(); toast('Exception approved'); },
-  mgTarget: el => { const e = db.estimates.find(x => x.id === el.dataset.id), M = estMargin(e), t = priceRules().target / 100; M.items.forEach(i => { if (num(i.cost) > 0) i.price = Math.round(num(i.cost) / (1 - t) * 100) / 100; }); save(); render(); toast(`Prices set to the ${priceRules().target}% target`); },
-  mgRules: () => { const R = priceRules(); form({ title: 'Margin rules', fields: [{ k: 'target', label: 'Target margin (%)', type: 'number', step: '0.1', value: R.target }, { k: 'min', label: 'Minimum margin without approval (%)', type: 'number', step: '0.1', value: R.min }],
-    onSave(v) { if (!(v.target > 0 && v.target < 100) || v.min > v.target) { toast('Target must be between 0 and 100 and at least the minimum'); return false; } db.settings.pricing = { target: num(v.target), min: num(v.min) }; } }); },
+    finishMarginTask(e); delete e.marginReq;
+    e.marginOk = { key:marginState(e).key, by: me(), at: iso(new Date()), pct: M.pct, price: M.price }; log(`Margin exception on ${e.number} approved at ${pct2(M.pct)} by ${me()}`); save(); render(); toast('Exception approved'); },
+  mgTarget: el => { if (byId('estimates',el.dataset.id)?.proposal) return toast('Use the proposal editor.'); const e = db.estimates.find(x => x.id === el.dataset.id), M = estMargin(e), t = priceRules().target / 100; M.items.forEach(i => { if (num(i.cost) > 0) i.price = Math.round(num(i.cost) / (1 - t) * 100) / 100; }); save(); render(); toast(`Prices set to the ${priceRules().target}% target`); },
+  mgRules: () => { if (!canAdmin()) return; const R = priceRules(); form({ title: 'Margin rules', fields: [{ k: 'target', label: 'Target margin (%)', type: 'number', step: '0.1', value: R.target }, { k: 'min', label: 'Minimum margin without approval (%)', type: 'number', step: '0.1', value: R.set ? R.min : 0 }, ...['solar','roofing','hvac'].map(d=>({k:d,label:DIV[d].name+' minimum % (0 disables)',type:'number',step:'0.1',value:R.minimums?.[d]||0}))],
+    onSave(v) { if (!saveMarginRules(v)) { toast('Check percentages. Overall minimum must not exceed target.'); return false; } save(); } }); },
 });
 
 // Facturación por avance: % completado por partida → ganado − facturado = por facturar; retención opcional.
@@ -9558,7 +12000,7 @@ function dealPriceCard(l) {
     <div class="small muted mt">${esc(k.how)}${admin ? ` · labor ${money(k.labor)} (${esc(k.laborHow)}) · materials ${k.mat ? money(k.mat) : '<b>not entered</b>'}` : ''}</div>
   </div></div>`;
 }
-{ const _d = ROUTES.deal; ROUTES.deal = id => { const html = _d(id), l = dealOf(id); if (!l || (state.tabs.deal || 'overview') !== 'overview') return html; const card = dealPriceCard(l); const i = html.indexOf('<div class="tabs">'); return card && i > 0 ? html.slice(0, i) + card + html.slice(i) : html; }; }
+
 Object.assign(ACT, {
   dealLabor: () => { if (!canAdmin()) return; const v = prompt('Solar labor cost per watt ($/W):', dealCostCfg().laborEpc); if (v == null || !(num(v) > 0)) return; db.settings.dealCosts = { ...(db.settings.dealCosts || {}), laborEpc: num(v) }; runLog('settings', `Solar labor set to ${num(v)} EPC (${me()})`); save(); render(); toast('Labor rate updated'); },
 });
@@ -9675,18 +12117,83 @@ function wfNextOpen(from = new Date()) {
 { const _k = wfTick; wfTick = async () => {
   if (!wfServerOn()) await _k();
   if (!db || !db.enrollments) return; let n = 0;
-  for (const en of db.enrollments.filter(e => e.needsApp && e.status === 'active' && e.path)) {
+  for (const en of db.enrollments.filter(e => e.needsApp && e.status === 'active' && e.path && db.workflows.some(w => w.id === e.wfId && w.active))) {
     if (cloud.on) { try { const { data: mine } = await cloud.sb.rpc('opsboss_lock', { p_key: `enr:${en.id}:app:${en.path.join('.')}:${en.updatedAt || ''}` }); if (!mine) continue; } catch (e) { continue; } }
     en.needsApp = false; enLog(en, 'Continued by the Tasquill app'); wfAdvance(en); n++;
   }
   if (n) { save(); if (!$('#modalRoot').children.length) remoteRender(); }
 }; }
+const OP_RULES={crew:'Crew submissions',stage:'Stage handoffs',deadline:'Stage deadlines',permit:'Permit follow-ups',inspection:'Inspections'};
+function watchOffice(){
+  return !cloud.on||['owner','admin','ops','ops_manager','office','scheduler'].includes(cloud.role);
+}
+function operationSignals(){
+  if(!watchOffice())return [];
+  const today=ymd(new Date()),tomorrow=ymd(addDays(new Date(),1)),rows=[],rules=db.settings.operationRules||{};
+  const enabled=k=>rules[k]!==false;
+  const jobs=new Map(db.jobs.map(j=>[j.id,j]));
+  const active=j=>j&&!j.archived&&crewActive(j);
+  const put=(kind,key,title,due,href,owner,permitId='')=>{
+    if(!enabled(kind)||due>tomorrow)return;
+    const day=due||today;
+    rows.push({kind,key:'ops:'+key,title,day,owner:followOwner(owner)?.id||'',href,permitId,detail:!due?'Set an inspection date':day<today?'Overdue · '+shortDay(day):day===today?'Today':'Tomorrow'});
+  };
+  if(routeAllowed('job'))for(const j of jobs.values()){
+    if(!active(j))continue;
+    const url='#/job/'+encodeURIComponent(j.id),label=j.number||j.title||'Project',rev=j.crewReview;
+    if(rev?.state==='sent')put('crew','crew:'+j.id+':'+rev.at,label+' · Review submitted field work',Number.isFinite(Date.parse(rev.at))?ymd(new Date(rev.at)):today,url,'');
+    const stage=j.ops?.stage;if(!stage||stageIdx(j)<0)continue;
+    const plan=stageStatus({...j,ops:{...j.ops,tasks:j.ops.tasks||{}}},stage),name=stageLabel(j,stage);
+    if(plan.total&&!plan.left.length)continue;
+    if(plan.due&&plan.due<=tomorrow){
+      put('deadline','deadline:'+j.id+':'+stage+':'+plan.due,label+' · '+name+' deadline',plan.due,url,plan.owner);
+    }else if(j.ops.stageAt&&Number.isFinite(Date.parse(j.ops.stageAt))&&ymd(new Date(j.ops.stageAt))===today){
+      put('stage','stage:'+j.id+':'+stage+':'+j.ops.stageAt,label+' · Moved to '+name,today,url,plan.owner);
+    }
+  }
+  if(routeAllowed('permits'))for(const p of db.permits){
+    const j=jobs.get(p.jobId);if(p.archived||j&&(j.archived||['cancelled','canceled'].includes(j.status)))continue;
+    const label=[p.type,j?.number,p.jurisdiction].filter(Boolean).join(' · ');
+    if(p.status==='inspection'){
+      put('inspection','inspection:'+p.id+':'+(p.inspectionDate||'unset'),label+(p.inspectionDate&&p.inspectionDate<today?' · Record inspection result':' · Inspection'),p.inspectionDate||'','#/permits',p.owner,p.id);
+    }else if(p.status==='submitted'&&p.nextFollowUp){
+      const existing=(db.tasks||[]).find(t=>!t.done&&!t.archived&&(t.id===p.fuTaskId||t.followKey?.startsWith('permit:'+p.id+'@')));
+      if(!existing)put('permit','permit:'+p.id+':'+p.nextFollowUp,label+' · Follow up',p.nextFollowUp,'#/permits',p.owner,p.id);
+    }
+  }
+  return rows.sort((a,b)=>a.day.localeCompare(b.day)||a.title.localeCompare(b.title));
+}
+function operationsPanel(){
+  if(!watchOffice())return '';
+  const rules=db.settings.operationRules||{},rows=operationSignals(),filter=state.filters.opsWatch||'all';
+  const shown=rows.filter(x=>filter==='all'||x.kind===filter);
+  return `<section class="card mb opsWatch"><div class="card-h"><h3>Operations reminders</h3>
+  <div class="row">${canAdmin()?'<button class="btn sm" data-act="opsRules">Edit rules</button>':''}<a class="btn sm" href="#/reminders">My reminders</a></div></div>
+  <div class="card-b"><div class="opsButtons">${Object.entries({all:'All',...OP_RULES}).map(([k,label])=>`<button data-act="opsWatch" data-k="${k}" aria-pressed="${k===filter}"><span>${label}</span><strong>${rules[k]===false?'Off':rows.filter(x=>k==='all'||x.kind===k).length}</strong></button>`).join('')}</div>
+  <p class="small muted">In-app alerts through tomorrow. Resolved items disappear automatically. These rules do not send customer messages or change project stages.</p>
+  <div class="opsList">${shown.map(x=>`<div class="dealLine"><div><b>${esc(x.title)}</b><div class="small muted">${esc(techName(x.owner)||'Office queue')} · ${esc(x.detail)}</div></div>
+    ${x.permitId?`<button class="btn sm" data-act="${x.kind==='permit'?'permitFollow':'editPermit'}" data-id="${esc(x.permitId)}">${x.kind==='permit'?'Log follow-up':'Edit inspection'}</button>`:`<a class="btn sm" href="${esc(x.href)}" data-act="openProjectDesk" data-id="${esc(decodeURIComponent(x.href.split('/').pop()))}">Review project →</a>`}</div>`).join('')||'<div class="empty">No pending reminders in this view.</div>'}</div>
+  </div></section>${canAdmin()?`<details class="card mb opsFollow" ${state.filters.opsExpanded?"open":""}><summary>Follow-up tasks · Leads, projects, permits &amp; billing</summary>${followPanel()}</details>`:''}`;
+}
+ACT.opsWatch=el=>{state.filters.opsWatch=el.dataset.k;render()};
+ACT.opsRules=()=>{
+  if(!canAdmin()||!routeAllowed('workflows'))return;
+  const rules=db.settings.operationRules||{};
+  form({title:'Operations reminders',fields:[
+    {type:'html',html:'<p class="f full">Company-wide in-app reminders. Task creation and custom workflows have separate settings.</p>'},
+    ...Object.entries(OP_RULES).map(([k,label])=>({k,label,type:'select',options:[['on','Enabled'],['off','Paused']],value:rules[k]===false?'off':'on'}))
+  ],onSave(v){
+    if(!canAdmin()||!routeAllowed('workflows'))return false;
+    db.settings.operationRules=Object.fromEntries(Object.keys(OP_RULES).map(k=>[k,v[k]!=='off']));
+  }});
+};
 { const _r = ROUTES.workflows; ROUTES.workflows = () => {
   const html = _r(), on = wfServerOn(), last = WF_ENGINE.lastRun ? Math.max(0, Math.round((Date.now() - new Date(WF_ENGINE.lastRun)) / 6e4)) : null;
   const bar = `<div class="card mb wf-engine ${on ? 'on' : ''}" id="wfEngine"><div class="card-b row" style="justify-content:space-between;gap:10px;flex-wrap:wrap">
     <div><b>${on ? '● Running 24/7 on the server' : cloud.on ? '○ Runs while Tasquill is open' : '○ Demo: runs in this browser'}</b><div class="small muted">${on ? `Delays, time-based and criteria triggers keep running when nobody has the app open · last check ${last === 0 ? 'just now' : last + ' min ago'}` : cloud.on ? 'The server engine hasn’t checked in yet. Workflows run whenever someone has Tasquill open.' : 'Sign in to run workflows on the server.'}</div></div>
     <div class="small">Business hours: <b>${esc(wfHoursText())}</b> ${canAdmin() ? '<button class="btn sm ghost" data-act="wfHoursEdit">Change</button>' : ''}</div></div></div>`;
-  const i = html.indexOf('<div class="grid g3">'); return i > 0 ? html.slice(0, i) + bar + html.slice(i) : bar + html;
+  const i=html.indexOf('<div class="grid g3">'),intro=operationsPanel()+'<h2>Custom workflows</h2>'+bar;
+  return i>0?html.slice(0,i)+intro+html.slice(i):intro+html;
 }; }
 ROUTES['workflows:after'] = () => { if (cloud.on && Date.now() - WF_ENGINE.at > 6e4) wfEngineStatus(true).then(() => { if (location.hash.startsWith('#/workflows') && !$('#modalRoot').children.length) render(); }); };
 Object.assign(ACT, {
@@ -10031,7 +12538,7 @@ INPUT.oppTypes = el => {
 };
 /* ═════════════ Portal (Part 4): company header, switcher, top actions, mobile Home / Apps / Settings ═════════════ */
 { const _ral = roleAllowList; roleAllowList = function () { const a = _ral(); return a ? [...new Set([...a, 'me', 'apps'])] : a; }; }
-const APP_VERSION = '20261231a';
+const APP_VERSION = '20261222b';
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
 // Empresa activa: logo, nombre y ciudad/estado (Settings › Company).
 function coInfo() {
@@ -10068,9 +12575,10 @@ const QUICK = [
   { k: 'contact', label: 'Add Contact', ic: 'userPlus', ok: () => navOK('customers'), run: () => ACT.newCustomer({ dataset: {} }) },
   { k: 'call', label: 'Make a Call', ic: 'phone', ok: () => navOK('customers'), run: () => qaCall() },
   { k: 'message', label: 'New Message', ic: 'sms', ok: () => chatAllowed(), run: () => ACT.chatNew() },
-  { k: 'payment', label: 'New Payment', ic: 'dollar', ok: () => navOK('invoices'), run: () => ACT.newInvoice({ dataset: {} }) },
-  { k: 'opp', label: 'New Opportunity', ic: 'pipeline', ok: () => navOK('pipeline') || navOK('leads'), run: () => ACT.newLead({ dataset: {} }) },
-  { k: 'appt', label: 'Book Appointment', ic: 'calendar', ok: () => navOK('schedule') && navOK('jobs'), run: () => ACT.newJob({ dataset: {} }) },
+  { k: 'proposal', label: 'New proposal', ic: 'file', ok: () => nexisProposals() || (propsOn() && navOK('quote')), run: () => !propsOn() ? openNexisProposal() : QB ? ACT.qbNew() : ACT.newEstimate({dataset:{}}) },
+  { k: 'payment', label: 'New invoice', ic: 'dollar', ok: () => navOK('invoices'), run: () => ACT.newInvoice({ dataset: {} }) },
+  { k: 'opp', label: 'Create New Opportunity', ic: 'pipeline', ok: () => navOK('pipeline') || navOK('leads'), run: () => ACT.newLead({ dataset: {} }) },
+  { k: 'appt', label: 'New job', ic: 'calendar', ok: () => navOK('schedule') && navOK('jobs'), run: () => ACT.newJob({ dataset: {} }) },
   { k: 'ai', label: 'New Ask AI Chat', ic: 'sparkle', ok: () => true, run: () => openHelp() },
 ];
 const quickList = () => QUICK.filter(q => { try { return q.ok(); } catch (e) { return false; } });
@@ -10106,6 +12614,7 @@ document.addEventListener('click', e => {
 
 // Encabezado: empresa (menú lateral y cabecera móvil) + acciones arriba a la derecha.
 function portalChrome() {
+  window.NexisProposal?.applyBrand?.(coInfo().color);
   const brand = $('.sidebar .brand'); if (brand) { brand.classList.add('co-brand'); const html = coBlock('side'); if (brand.dataset.h !== html) { brand.innerHTML = html; brand.dataset.h = html; } }
   const tb = $('.topbar'); if (!tb) return;
   let ch = $('#coHead'); if (!ch) { ch = document.createElement('div'); ch.id = 'coHead'; ch.className = 'co-head m-only'; const bb = $('#backBtn'); (bb || $('#menuBtn')).after(ch); }
@@ -10122,8 +12631,9 @@ function portalChrome() {
   const bell = $('#bellBtn'); if (bell) bell.classList.toggle('has-dot', !$('#bellN').hidden);
 }
 // Barra inferior móvil: Home, Conversations, Search, Calendar, Apps.
-{ const _rn2 = renderNav; renderNav = function () {
+{ const _rn2 = renderNav; renderNav = function () { if(compactRole())return compactNav();
   _rn2.apply(this, arguments);
+  bindNavSearch();
   const tb = $('#tabbar'); if (tb) {
     const r = navParse(location.hash).r, act = navActive(r), home = ['home', 'mywork'].find(navOK) || 'home';
     const a = (href, ic, l, on) => `<a href="#/${href}" class="${on ? 'on' : ''}">${ico(ic)}<span>${l}</span></a>`;
@@ -10141,9 +12651,12 @@ function portalChrome() {
 const APP_CATS = [
   ['Insights & Productivity', [['home', 'Dashboard', 'home'], ['dashboard', 'Business dashboard', 'chart'], ['schedule', 'Calendar', 'calendar'], ['tasks', 'Tasks', 'checkSquare'], ['mywork', 'My Work', 'star'], ['reports', 'Reports', 'chart'], ['@ai', 'Ask AI', 'sparkle']]],
   ['Communication', [['@chats', 'Conversations', 'chat'], ['@call', 'Dialer', 'phone'], ['customers', 'Contacts', 'users'], ['alerts', 'Notifications', 'bell']]],
-  ['Sales & Operations', [['estimates', 'Estimates', 'file'], ['invoices', 'Invoices', 'receipt'], ['pricebook', 'Products', 'book'], ['pipeline', 'Opportunities', 'pipeline'], ['leads', 'Leads', 'userPlus'], ['jobs', 'Jobs', 'briefcase'], ['field', 'Field work orders', 'form'], ['permits', 'Permits', 'shield'], ['service', 'Service', 'settings'], ['plans', 'Memberships', 'clock'], ['purchasing', 'Purchasing', 'dollar'], ['tools', 'Calculators', 'code'], ['rebates', 'Rebates', 'star'], ['compdocs', 'Documents', 'file'], ['mydocs', 'My documents', 'file']]],
+  ['Projects & products', [['estimates', 'Proposals', 'file'], ['invoices', 'Invoices', 'receipt'], ['pricebook', 'Products', 'book'], ['pipeline', 'Opportunities', 'pipeline'], ['leads', 'Leads', 'userPlus'], ['jobs', 'Projects', 'briefcase'], ['plans', 'Memberships', 'clock'], ['purchasing', 'Purchasing', 'dollar'], ['tools', 'Calculators', 'code'], ['rebates', 'Rebates', 'star'], ['mydocs', 'My documents', 'file']]],
+  ['Operations', [['tasks','Tasks','check'],['field','Field work orders','form'],['permits','Permits & inspections','shield'],['service','Service & warranties','settings'],['compdocs','Company documents','file'],['subs','Subs','team']]],
+  ['Sales', [['salesReps','Sales reps','users'],['salesRank','Sales ranking','chart'],['salesTotal','Total sales','dollar']]],
+  ['Teams', [['team','Users','team']]],
   ['Marketing & Growth', [['workflows', 'Campaigns & workflows', 'megaphone'], ['runs', 'Automation log', 'clock']]],
-  ['Business', [['money', 'Money overview', 'dollar'], ['finance', 'Finance', 'dollar'], ['accounting', 'Accounting', 'book'], ['commissions', 'Commissions', 'dollar'], ['mycomm', 'My commissions', 'dollar'], ['boards', 'Team dashboards', 'chart'], ['team', 'Team', 'team'], ['integrations', 'Integrations', 'globe'], ['settings', 'Settings', 'settings'], ['platform', 'Companies', 'globe']]],
+  ['Business', [['money', 'Money overview', 'dollar'], ['finance', 'Finance', 'dollar'], ['accounting', 'Accounting', 'book'], ['commissions', 'Commissions', 'dollar'], ['mycomm', 'My commissions', 'dollar'], ['boards', 'Team dashboards', 'chart'], ['settings', 'Settings', 'settings']]],
 ];
 const appOK = k => k === '@ai' ? true : k === '@chats' ? chatAllowed() : k === '@call' ? navOK('customers') : navOK(k);
 function appsAll() {
@@ -10164,8 +12677,45 @@ NAV_LABEL.apps = 'Apps'; NAV_LABEL.me = 'Settings';
 
 // Apps fijadas (cada usuario elige las suyas, en este dispositivo).
 const PIN_KEY = () => 'tasquill.pins.' + ((cloud.user && cloud.user.email) || 'local');
-const pinDefault = ['customers', 'pipeline', 'schedule', 'tasks', 'invoices', 'jobs'];
-function pinsGet() { let a = null; try { a = JSON.parse(localStorage.getItem(PIN_KEY()) || 'null'); } catch (e) { a = null; } const all = new Map(appsAll().flatMap(([, l]) => l).map(x => [x[0], x])); return (Array.isArray(a) ? a : pinDefault).filter(k => all.has(k)).slice(0, 8).map(k => all.get(k)); }
+function defaultPins(role) {
+  const groups={
+    sales:['pipeline','estimates','customers','schedule','tasks','mycomm'],
+    finance:['command','invoices','finance','accounting','commissions','purchasing'],
+    tech:['mywork','schedule','field','tasks'],
+    ops:['jobs','schedule','permits','purchasing','tasks','service'],
+    owner:['command','pipeline','estimates','jobs','invoices','schedule']
+  };
+  return groups[role==='sub'?'tech':role==='admin'?'owner':role] || groups.ops;
+}
+function desktopPins(){
+  const pins=pinsGet();
+  return `<section class="desk-pins mb" aria-label="Pinned apps">${pins.map(appTile).join('')}
+    <button type="button" class="btn sm ghost" data-act="pinsEdit">${ico('settings')} Edit pins</button></section>`;
+}
+function appMatches(value){
+  const aliases={integrations:'gmail google calendar integraciones email cuentas',estimates:'estimates quotes propuestas presupuestos',jobs:'jobs proyectos',schedule:'schedule agenda calendario',invoices:'billing facturas',customers:'customers clientes',pipeline:'pipeline deals ventas',command:'cash flow finanzas',tasks:'tareas'};
+  const words=value.trim().toLowerCase().split(/\s+/);
+  return appsAll().flatMap(([,apps])=>apps).concat(navOK('integrations')?[['integrations','Integrations','plug']]:[]).filter(([k,label])=>!k.startsWith('@') && words.every(w=>(k+' '+label+' '+(aliases[k]||'')).toLowerCase().includes(w)));
+}
+function bindNavSearch(){
+  const field=$('#navSearch'), results=$('#navMatches'), nav=$('#nav');
+  if (!field || !results) return;
+  const refresh=()=>{
+    const active=!!field.value.trim();
+    nav.hidden=active;
+    results.hidden=!active;
+    results.innerHTML=active?appMatches(field.value).map(([k,label,icon])=>`<a href="#/${esc(k)}">${ico(icon)}${esc(label)}</a>`).join('') || '<p class="small muted" role="status">No matching pages</p>':'';
+    nexisLinks(results);
+  };
+  field.oninput=refresh;
+  field.onkeydown=e=>{
+    if (e.key==='Escape') {field.value='';refresh();}
+    if (e.key==='Enter') {e.preventDefault();results.querySelector('a')?.click();}
+  };
+  results.onclick=e=>{if(e.target.closest('a')){field.value='';refresh();}};
+  refresh();
+}
+function pinsGet() { let a = null; try { a = JSON.parse(localStorage.getItem(PIN_KEY()) || 'null'); } catch (e) { a = null; } const all = new Map(appsAll().flatMap(([, l]) => l).map(x => [x[0], x])); return (Array.isArray(a) ? a : defaultPins(myRole())).filter(k => all.has(k)).slice(0, 8).map(k => all.get(k)); }
 ACT.pinsEdit = () => {
   const cur = new Set(pinsGet().map(x => x[0]));
   modal({ title: 'Pinned apps', body: `<p class="small muted" style="margin-top:0">Choose up to 8 apps for your Home screen.</p>${appsAll().map(([c, l]) => `<div class="small b mt">${esc(c)}</div><div class="pin-pick">${l.map(([k, label]) => `<label class="check"><input type="checkbox" value="${esc(k)}" ${cur.has(k) ? 'checked' : ''}><span>${esc(label)}</span></label>`).join('')}</div>`).join('')}`,
@@ -10177,25 +12727,53 @@ ACT.pinsEdit = () => {
 };
 
 // Home móvil: bienvenida, métricas, apps fijadas y acciones rápidas.
-function mHomeMetrics() {
+function mobileAgenda(today = ymd(new Date())) {
+  const rows = [], own = ownCalOnly(), rep = cloud.techId;
+  if (!navOK('schedule') || (own && !rep)) return rows;
+  const onDay = start => start && Number.isFinite(Date.parse(start)) && ymd(new Date(start)) === today;
+  const route = own && navOK('wo') ? 'wo' : navOK('job') ? 'job' : '';
+  for (const j of db.jobs) {
+    if (compactRole()&&j.archived||!onDay(j.start) || j.status === 'cancelled' || !divOK(j) || (own && !j.techIds?.includes(rep))) continue;
+    rows.push({start:j.start, label:j.title || j.number || 'Work order', href:route ? '#/'+route+'/'+encodeURIComponent(j.id) : '#/schedule'});
+  }
+  const leads = new Map(db.leads.map(l => [l.id,l]));
+  for (const a of db.appts || []) {
+    if (a.status !== 'booked' || !onDay(a.start)) continue;
+    const lead = leads.get(a.leadId);
+    if (!compactRole() && state.div !== 'all' && (!lead || !divOK(lead))) continue;
+    if(compactRole()&&isSales()&&a.leadId&&(!lead||lead.archived||lead.owner!==rep))continue;
+    if (own && (a.techId || (cloud.role === 'sales' && lead?.owner)) !== rep) continue;
+    const deal = lead && navOK('deal') && (!own || lead.owner === rep);
+    rows.push({start:a.start, label:a.title || (deal && lead.title) || 'Visit', href:deal ? '#/deal/'+encodeURIComponent(lead.id) : '#/schedule'});
+  }
+  return rows.sort((a,b) => Date.parse(a.start)-Date.parse(b.start));
+}
+function mHomeMetrics(agenda = mobileAgenda()) {
   const today = ymd(new Date()), since = Date.now() - 30 * DAY, out = [];
   if (navOK('tasks')) { const t = (db.tasks || []).filter(x => !x.archived && (x.due === today || (x.done && String(x.doneAt || '').slice(0, 10) === today && x.due <= today))); out.push(['tasks', 'Tasks', `${t.filter(x => x.done).length}/${t.length}`, 'done today', 'checkSquare']); }
-  if (navOK('pipeline') || navOK('leads')) { const v = db.leads.filter(l => typeof divOK !== 'function' || divOK(l)).filter(l => !CLOSED.includes(l.stage) && new Date(l.createdAt || 0).getTime() >= since).reduce((s, l) => s + num(l.value), 0); out.push([navOK('pipeline') ? 'pipeline' : 'leads', 'Pipeline Value', money(v), 'last 30 days', 'pipeline']); }
-  if (chatAllowed()) out.push(['@chats', 'Unread Messages', String(chatUnread()), 'last 30 days', 'chat']);
-  if (navOK('schedule')) { const n = db.jobs.filter(j => String(j.start || '').slice(0, 10) === today && j.status !== 'cancelled').length + (db.appts || []).filter(a => a.status === 'booked' && a.start && ymd(new Date(a.start)) === today).length; out.push(['schedule', 'Appointments', String(n), 'today', 'calendar']); }
+  if (navOK('pipeline') || navOK('leads')) { const v = db.leads.filter(l => divOK(l) && !l.archived && salesOwnerVisible(l.owner)).filter(l => !CLOSED.includes(l.stage) && new Date(l.createdAt || 0).getTime() >= since).reduce((s, l) => s + num(l.value), 0); out.push([navOK('pipeline') ? 'pipeline' : 'leads', 'Pipeline Value', money(v), 'last 30 days', 'pipeline']); }
+  if (chatAllowed()) out.push(['@chats', 'Unread Messages', String(chatUnread()), 'unread conversations', 'chat']);
+  if (navOK('schedule')) out.push(['schedule', 'Appointments', String(agenda.length), 'today', 'calendar']);
   return out;
 }
 function mHome() {
+  const agenda = mobileAgenda();
   const nm = myName() || (cloud.on ? ((cloud.user && cloud.user.email) || '').split('@')[0] : 'there'), pins = pinsGet(), qa = quickList();
+  const order = isFin() ? ['payment','contact','message'] : myRole()==='sales' ? ['opp','proposal','call'] : ['appt','proposal','contact'];
+  const shortcuts = order.map(k=>qa.find(q=>q.k===k)).filter(Boolean);
+  const more = qa.filter(q=>!shortcuts.includes(q));
   const card = ([k, l, v, s, ic]) => { const inner = `<span class="mh-ic">${ico(ic)}</span><span class="mh-l">${l}</span><span class="mh-v">${esc(v)}</span><span class="mh-s">${s}</span>`; return k[0] === '@' ? `<button type="button" class="mh-card" data-app="${k}">${inner}</button>` : `<a class="mh-card" href="#/${k}">${inner}</a>`; };
   return `<div class="m-home m-only">
     <div class="mh-top"><h1>Welcome, ${esc(String(nm).split(' ')[0])}</h1><button class="icon-btn" data-act="mRefresh" aria-label="Refresh">${ico('clock')}</button></div>
-    <div class="mh-grid">${mHomeMetrics().map(card).join('')}</div>
+    <div class="mh-shortcuts">${shortcuts.map(q=>`<button type="button" data-qa="${q.k}">${ico(q.ic)}${esc(q.label)}</button>`).join('')}</div>
+    <div class="mh-grid">${mHomeMetrics(agenda).map(card).join('')}</div>
+    ${agenda.length ? `<section class="mh-sec"><div class="mh-h"><h2>Today’s agenda</h2><a href="#/schedule">Full calendar</a></div>
+      ${agenda.map(a => `<a class="mh-agenda" href="${esc(a.href)}"><time>${esc(fTime(a.start))}</time><span>${esc(String(a.label))}</span>›</a>`).join('')}</section>` : ''}
     <div class="mh-sec"><div class="mh-h"><h2>Pinned Apps</h2><button class="btn sm ghost" data-act="pinsEdit">Edit</button></div><div class="app-grid">${pins.map(appTile).join('') || '<p class="small muted">No pinned apps — tap Edit.</p>'}</div></div>
-    <div class="mh-sec"><div class="mh-h"><h2>Quick Actions</h2></div><div class="qa-list">${qa.map(q => `<button type="button" class="qa-it" data-qa="${q.k}">${ico(q.ic)}<span>${esc(q.label)}</span></button>`).join('')}</div></div>
+    <div class="mh-sec"><div class="mh-h"><h2>Quick Actions</h2></div><div class="qa-list">${more.map(q => `<button type="button" class="qa-it" data-qa="${q.k}">${ico(q.ic)}<span>${esc(q.label)}</span></button>`).join('')}</div></div>
   </div>`;
 }
-ACT.mRefresh = async () => { toast('Refreshing…'); try { if (cloud.on) await sync(); } catch (e) { /* ignore */ } render(); toast('Up to date'); };
+ACT.mRefresh = async () => { toast('Refreshing…'); try { if (cloud.on) await sync(); } catch (e) { toast('Refresh failed. Check your connection.'); return; } render(); if (!cloud.on) toast('Local view refreshed'); };
 { const _h = ROUTES.home; ROUTES.home = id => mHome() + _h(id); }
 
 // Settings personales (engranaje en móvil, "My settings" en web).
@@ -10210,6 +12788,7 @@ ROUTES.me = () => {
       ${cloud.on ? row('shield', 'Security', 'Change your password', 'data-act="mePassword"') : ''}
       ${navOK('settings') && canAdmin() ? row('dollar', 'Payment settings', 'Card / ACH payments in the customer portal', 'href="#/settings"') : ''}
       ${navOK('settings') && canAdmin() ? row('phone', 'Inbound call settings', 'Calls and texts come in through HighLevel', 'href="#/integrations"') : ''}
+      ${navOK('integrations') ? row('plug','Integrations','Google Calendar, Gmail and connected accounts','href="#/integrations"') : ''}
       ${navOK('settings') ? row('team', 'Company settings', 'Business profile, industry, logo', 'href="#/settings"') : ''}
     </div>
     <div class="me-grp"><h3>App settings</h3>
@@ -10303,11 +12882,12 @@ const canSeeProfiles = () => !cloud.on || isAgency() || ['owner', 'admin'].inclu
 const SET_SOON = { email: 'Email Services', phone: 'Phone System', whatsapp: 'WhatsApp', objects: 'Objects', fields: 'Custom Fields', values: 'Custom Values', import: 'Import Data', scoring: 'Manage Scoring', domains: 'Domains & URL Redirects', tracking: 'External Tracking', tags: 'Tags', labs: 'Labs', brand: 'Brand Boards' };
 function setNavGroups() {
   const g = [
-    ['My business', [['bizprofile', 'Business Profile', 'home'], ['myprofile', 'My Profile', 'users'], ['settings', 'Company & billing', 'settings'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield'], ['pipelinesEdit', 'Opportunities & Pipelines', 'pipeline']]],
-    ['Business services', [['integrations', 'Calendars & accounts', 'calendar'], ['setsoon/email', 'Email Services', 'mail'], ['setsoon/phone', 'Phone System', 'phone'], ['setsoon/whatsapp', 'WhatsApp', 'chat']]],
+    ['Workspace', [['setup','Setup','checkSquare'],['settings','Settings','settings'],['integrations','Integrations','plug'],['platform','Platform','globe'],['companies','Companies','briefcase'],['agency','Agency View','shield']]],
+    ['My business', [['bizprofile', 'Business Profile', 'home'], ['myprofile', 'My Profile', 'users'], ['coverage','Warranty packages','shield'], ['photoSetup','Required photos','camera'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield'], ['pipelinesEdit', 'Opportunities & Pipelines', 'pipeline']]],
+    ['Business services', [['setsoon/phone', 'Phone System', 'phone'], ['setsoon/whatsapp', 'WhatsApp', 'chat']]],
     ['Other settings', [['setsoon/fields', 'Custom Fields', 'form'], ['setsoon/values', 'Custom Values', 'form'], ['setsoon/import', 'Import Data', 'file'], ['setsoon/tags', 'Tags', 'star'], ['setsoon/scoring', 'Manage Scoring', 'chart'], ['setsoon/objects', 'Objects', 'book'], ['setsoon/domains', 'Domains & URL Redirects', 'globe'], ['setsoon/tracking', 'External Tracking', 'code'], ['setsoon/brand', 'Brand Boards', 'star'], ['setsoon/labs', 'Labs', 'sparkle']]],
   ];
-  if (isAgency() && cloud.on) g.push(['Tasquill agency', [['agency', 'Agency View', 'globe'], ['audit', 'Audit Logs', 'clock']]]);
+  if (isAgency() && cloud.on) g.push(['Tasquill agency', [['audit', 'Audit Logs', 'clock']]]);
   return g.map(([h, l]) => [h, l.filter(([r]) => navOK(r.split('/')[0]))]).filter(([, l]) => l.length);
 }
 function setNav(active) {
@@ -10338,7 +12918,7 @@ ROUTES.bizprofile = () => {
   const logo = `<div class="qb-ph full"><div class="th">${/^https:\/\//.test(s.logo || '') ? `<img src="${esc(s.logo)}" alt="">` : '<span>No logo</span>'}</div><div class="bd"><b>Company logo</b><span class="small muted">Shown in the header, customer portal, proposals and emails.</span><div class="row">${canAdmin() ? upBtn('company.logo') : ''}${s.logo && canAdmin() ? '<button class="btn sm ghost" data-act="coLogoDel">Remove</button>' : ''}</div></div></div>`;
   const indBox = `<div class="f full"><span>Niche / industry <span class="small muted">(drives the calculators and opportunity types)</span></span><div class="ind-pick">${IND_KEYS.map(k => `<label class="check"><input type="checkbox" data-bp="general" data-ind="${k}" ${inds.includes(k) ? 'checked' : ''} ${canAdmin() ? '' : 'disabled'}><span>${esc((DIV[k] || {}).name || k)}</span></label>`).join('')}</div></div>`;
   return setWrap('bizprofile', head('Business Profile', 'Your company details. The logo, name and location feed the portal header.') + (canAdmin() ? '' : '<div class="auth-msg mb">Only the owner or an admin can change the Business Profile.</div>') +
-    bpSec('general', 'General Information', '', logo + bpField('general', 'company', 'Business name', { top: 1 }) + bpField('general', 'legalName', 'Legal business name') + bpField('general', 'email', 'Business email', { top: 1, type: 'email' }) + bpField('general', 'phone', 'Business phone', { top: 1, type: 'tel' }) + bpField('general', 'brandDomain', 'Branded domain', { ph: 'app.yourcompany.com' }) + bpField('general', 'website', 'Website', { top: 1, ph: 'https://' }) + bpField('general', 'currency', 'Currency', { options: [['USD', 'USD — US dollar'], ['CAD', 'CAD — Canadian dollar'], ['MXN', 'MXN — Mexican peso'], ['EUR', 'EUR — Euro']], def: 'USD' }) + indBox) +
+    bpSec('general', 'General Information', '', logo + `<label class="f full">Portal &amp; proposal color<input class="inp" type="color" style="height:44px;max-width:200px" data-bp="general" data-top="1" data-k="brandColor" value="${coInfo().color || '#4f46e5'}" ${canAdmin() ? '' : 'disabled'}><span class="small muted">Used in your workspace, customer portal and new proposals. Light colors are darkened on buttons for readability.</span></label>` + bpField('general', 'company', 'Business name', { top: 1 }) + bpField('general', 'legalName', 'Legal business name') + bpField('general', 'email', 'Business email', { top: 1, type: 'email' }) + bpField('general', 'phone', 'Business phone', { top: 1, type: 'tel' }) + bpField('general', 'brandDomain', 'Branded domain', { ph: 'app.yourcompany.com' }) + bpField('general', 'website', 'Website', { top: 1, ph: 'https://' }) + bpField('general', 'currency', 'Currency', { options: [['USD', 'USD — US dollar'], ['CAD', 'CAD — Canadian dollar'], ['MXN', 'MXN — Mexican peso'], ['EUR', 'EUR — Euro']], def: 'USD' }) + indBox) +
     bpSec('address', 'Physical address', '', bpField('address', 'address', 'Street address', { top: 1, full: 1 }) + bpField('address', 'city', 'City', { top: 1 }) + bpField('address', 'zip', 'Postal / ZIP code') + bpField('address', 'state', 'State / region', { top: 1 }) + bpField('address', 'country', 'Country', { options: [['US', 'United States'], ['CA', 'Canada'], ['MX', 'Mexico'], ['PR', 'Puerto Rico']], def: 'US' }) + bpField('address', 'timezone', 'Time zone', { options: BP_TZ, def: 'America/New_York' }) + bpField('address', 'platformLang', 'Platform language', { options: [['en', 'English'], ['es', 'Español (optional per user, coming soon)']], def: 'en' }) + bpField('address', 'outboundLang', 'Outbound communication language', { options: [['en', 'English'], ['es', 'Spanish']], def: 'en' })) +
     bpSec('business', 'Business Information', '', bpField('business', 'businessType', 'Business type', { options: [['', '—'], ...BP_TYPES] }) + bpField('business', 'license', 'Licenses', { top: 1 }) + bpField('business', 'regType', 'Registration type', { options: [['', '—'], ...BP_REG] }) + bpField('business', 'regNumber', 'Registration number', { ph: '12-3456789' }) + bpField('business', 'regions', 'Regions of operation', { full: 1, ph: 'Massachusetts, Rhode Island, New Hampshire' })) +
     bpSec('rep', 'Authorized Representative', 'The person who can sign for the business.', bpField('rep', 'first', 'First name', { sub: 'rep' }) + bpField('rep', 'last', 'Last name', { sub: 'rep' }) + bpField('rep', 'email', 'Email', { sub: 'rep', type: 'email' }) + bpField('rep', 'title', 'Job title', { sub: 'rep' }) + bpField('rep', 'phone', 'Phone', { sub: 'rep', type: 'tel' })) +
@@ -10357,14 +12937,14 @@ ACT.bpUpdate = el => {
   if (!canAdmin()) return;
   const sec = el.dataset.sec, box = el.closest('.bp-sec'), msg = $('.bp-msg', box), errs = [];
   $$('.inp.bad', box).forEach(i => i.classList.remove('bad'));
-  const vals = $$('[data-bp][data-k]', box).map(i => ({ i, k: i.dataset.k, top: !!i.dataset.top, sub: i.dataset.sub, v: i.type === 'checkbox' ? i.checked : i.value.trim() }));
+  const vals = $$('[data-bp][data-k]', box).filter(i=>i.dataset.k!=='brandColor'||i.value!==i.defaultValue).map(i => ({ i, k: i.dataset.k, top: !!i.dataset.top, sub: i.dataset.sub, v: i.type === 'checkbox' ? i.checked : i.value.trim() }));
   vals.forEach(x => { if (sec === 'rep' && x.k === 'email' && x.v && BP_CHECK.email(x.v) !== true) { errs.push('Representative: enter a valid email'); x.i.classList.add('bad'); return; } if (sec === 'rep' && x.k === 'phone' && x.v && BP_CHECK.phone(x.v) !== true) { errs.push('Representative: enter a 10-digit phone number'); x.i.classList.add('bad'); return; } const c = (!x.sub || x.k === 'forwardTo') && BP_CHECK[x.k] && BP_CHECK[x.k](x.v); if (c && c !== true) { errs.push(c); x.i.classList.add('bad'); } });
   const regT = vals.find(x => x.k === 'regType'), regN = vals.find(x => x.k === 'regNumber');
   if (regT && regN && regT.v === 'EIN (USA)' && regN.v && !/^\d{2}-?\d{7}$/.test(regN.v)) { errs.push('An EIN has 9 digits, like 12-3456789'); regN.i.classList.add('bad'); }
   const inds = $$('[data-ind]', box).filter(i => i.checked).map(i => i.dataset.ind);
   if (errs.length) { msg.textContent = errs[0]; msg.className = 'small bp-msg bad-t'; toast(errs[0]); return; }
   const s = db.settings; s.bp = { ...(s.bp || {}) };
-  vals.forEach(x => { if (x.top) s[x.k] = x.v; else if (x.sub) s.bp[x.sub] = { ...(s.bp[x.sub] || {}), [x.k]: x.v }; else s.bp[x.k] = x.v; });
+  vals.forEach(x => { if (x.top) { s[x.k] = x.v; if(x.k==='brandColor')x.i.defaultValue=x.v; } else if (x.sub) s.bp[x.sub] = { ...(s.bp[x.sub] || {}), [x.k]: x.v }; else s.bp[x.k] = x.v; });
   if ($$('[data-ind]', box).length) s.industries = inds;
   if (sec === 'address' && s.bp.timezone) s.timezone = s.bp.timezone;
   runLog('settings', `Business Profile · ${({ general: 'General Information', address: 'Physical address', business: 'Business Information', rep: 'Authorized Representative', prefs: 'General settings' })[sec]} updated (${me()})`);
@@ -10403,7 +12983,7 @@ ACT.pfSave = async () => {
 ACT.meProfile = () => { location.hash = '#/myprofile'; };
 
 // ── Users: el equipo con acceso; perfiles para owner/admin y roles autorizados ──
-ROUTES.users = () => setWrap('users', head('Users', 'Everyone with access to ' + esc(coInfo().name), canAdmin() ? '<a class="btn" href="#/settings">✉ Invite or change roles</a>' : '') + `<div class="card"><div id="usersBox" class="card-b"><span class="small muted">${cloud.on ? 'Loading…' : 'Sign in to see your team.'}</span></div></div>`
+ROUTES.users = () => setWrap('users', userGroups()+head('Users', 'Everyone with access to ' + esc(coInfo().name), canAdmin() ? '<a class="btn" href="#/settings">✉ Invite or change roles</a>' : '') + `<div class="card"><div id="usersBox" class="card-b"><span class="small muted">${cloud.on ? 'Loading…' : 'Sign in to see your team.'}</span></div></div>`
   + (canSeeProfiles() ? '' : '<p class="small muted mt">Ask the owner if you need to see your teammates’ profiles.</p>'));
 ROUTES['users:after'] = async () => {
   const box = $('#usersBox'); if (!box || !cloud.on) return;
@@ -10450,11 +13030,69 @@ async function permSave(role) {
 document.addEventListener('change', e => { const t = e.target; if (t.dataset && (t.dataset.pm || t.dataset.pg) && (canAdmin() || isAgency())) permSave(t.dataset.pm || t.dataset.pg); });
 
 // ── Agency View: todo lo técnico, solo para el equipo de Tasquill ──
+function agencyDirectory(list,query='',sort='name'){
+  const matches=list.filter(c=>!c.deletedAt && String(c.name).toLowerCase().includes(query.trim().toLowerCase()));
+  matches.sort((a,b)=>(['users','records'].includes(sort)?num(b[sort])-num(a[sort]):0)||String(a.name).localeCompare(String(b.name)));
+  return matches.map(c=>`<div class="list-item" style="flex-wrap:wrap"><div style="flex:1;min-width:170px"><b>${esc(c.name)}</b><div class="small muted">${num(c.users)} users · ${num(c.records).toLocaleString()} records · ${esc(c.status||'')}</div></div>
+    <button class="btn sm" data-act="agProfile" data-id="${esc(c.id)}">Profile</button>
+    <button class="btn sm" data-act="agTeam" data-id="${esc(c.id)}">Team access</button>
+    <button class="btn primary sm" data-act="pfOpen" data-id="${esc(c.id)}">Open company</button></div>`).join('')||'<p class="muted">No companies found.</p>';
+}
+ACT.agTeam=async el=>{
+  const c=pfCo(el.dataset.id);
+  if(!coCanSwitch()||!c||c.deletedAt)return;
+  el.disabled=true;
+  try{
+    await pfRpc('platform_open_company',{p_company:c.id});
+    location.hash='#/agency?team='+encodeURIComponent(c.id);
+    location.reload();
+  }catch(e){toast(e.message);el.disabled=false;}
+};
+async function agencyPanel(box,q){
+  if(!coCanSwitch())return;
+  try{
+    if(q.startsWith('team=')){
+      const id=new URLSearchParams(q).get('team');
+      if(!id||cloud.acting?.id!==id||!canAdmin())throw Error('Reopen this company from Agency View to manage access.');
+      box.innerHTML=`<div class="card"><div class="card-h"><h3>${esc(cloud.acting.name)} · Team access</h3><a class="btn sm" href="#/perms">Role permissions</a></div><div class="card-b"><p>Invite workers to this company only. Company roles do not grant agency access.</p><div id="acl"></div></div></div>`;
+      cloud.aclForce=true;
+      await loadCompanyAccess();
+      return;
+    }
+    if(q==='admins'){
+      const admins=await pfRpc('agency_access',{p_action:'list'});
+      if(!box.isConnected)return;
+      box.innerHTML=`<div class="card"><div class="card-h"><h3>Global administrators</h3></div><div class="card-b">
+      <p>Full access to all current and future companies, including deletion. Only the agency owner can delegate global access.</p>
+      ${admins.map(a=>`<div class="list-item"><b style="flex:1">${esc(a.email)}</b>${a.owner?'Agency owner':`<button class="btn danger sm" data-act="agRevoke" data-id="${esc(a.id)}" data-email="${esc(a.email)}">Revoke global access</button>`}</div>`).join('')}
+      <form id="agGrant" class="row mt"><input class="inp" required type="email" name="email" placeholder="Verified team member email" aria-label="Verified team member email"><button class="btn">Review global access</button></form></div></div>`;
+      $('#agGrant').onsubmit=e=>{
+        e.preventDefault();
+        const email=e.currentTarget.elements.email.value.trim();
+        confirmDlg(`Give <b>${esc(email)}</b> full admin access to ALL companies, including the ability to delete them?`,()=>agencyChange('grant',email,null));
+      };
+      return;
+    }
+    const companies=await pfRpc('platform_companies')||[];
+    if(!box.isConnected)return;
+    cloud.pfList=companies;
+    box.innerHTML=agencySummary(companies)+`<div class="card"><div class="card-h" style="flex-wrap:wrap"><h3>Companies</h3><select id="agSort" class="inp" aria-label="Sort companies"><option value="name">Name A–Z</option><option value="records">Most records</option><option value="users">Most users</option></select><input class="inp" id="agSearch" type="search" placeholder="Search companies" aria-label="Search companies"></div><div class="card-b" id="agRows">${agencyDirectory(companies)}</div></div>`;
+    $('#agSearch').oninput=$('#agSort').onchange=()=>{$('#agRows').innerHTML=agencyDirectory(companies,$('#agSearch').value,$('#agSort').value);};
+  }catch(e){box.textContent=/PGRST202|could not find the function/i.test(e.message)?'Agency access setup is pending.':e.message;}
+}
+async function agencyChange(action,email,id){
+  try{await pfRpc('agency_access',{p_action:action,p_email:email,p_target:id});toast('Global access updated');render();}
+  catch(e){toast(e.message);}
+}
+ACT.agRevoke=el=>confirmDlg(`Revoke global access for <b>${esc(el.dataset.email)}</b>? Their company membership will remain.`,()=>agencyChange('revoke',null,el.dataset.id));
+
 ROUTES.agency = () => {
   const tile = (href, ic, t, d) => `<a class="ag-t" href="${href}">${ico(ic)}<span><b>${t}</b><span class="small muted">${d}</span></span></a>`;
-  return head('Tasquill Agency View', 'Only the Tasquill technical team sees this page. Companies only see what they need to run their business.') + `
+  return head('Tasquill Agency View', 'Open a company or manage its team. Global administrators can operate every company.') + `
     <div class="ag-grid">
-      ${tile('#/platform', 'globe', 'Companies', 'Every company on Tasquill: plans, status, open as admin')}
+      ${tile('#/agency', 'team', 'Company access', 'Find a company, invite workers and manage roles')}
+      ${tile('#/agency?admins', 'shield', 'Global administrators', 'Agency owner only · grant or revoke platform access')}
+      ${tile('#/platform', 'globe', 'Manage companies', 'Create companies, manage plans and review status')}
       ${tile('#/agency?profiles', 'users', 'Company profiles', 'Business Profile and users of any company')}
       ${tile('#/integrations', 'plug', 'Integrations & keys', `Stripe, QuickBooks, HighLevel and HubSpot for ${esc(coInfo().name)}`)}
       ${tile('#/settings#agencyKeys', 'shield', 'Private keys & HighLevel', 'Write-only keys, HighLevel token and webhook URLs')}
@@ -10466,6 +13104,7 @@ ROUTES.agency = () => {
 };
 ROUTES['agency:after'] = async () => {
   const box = $('#agBox'); if (!box || !cloud.on) return; const q = location.hash.split('?')[1] || '';
+  if (!q || q==='admins' || q.startsWith('team=')) return agencyPanel(box,q);
   if (q === 'log') { const { data, error } = await cloud.sb.rpc('platform_audit', { p_company: null, p_limit: 100 }); if (!$('#agBox')) return; box.innerHTML = `<div class="card"><div class="card-h"><h3>Platform log</h3></div><div class="table-wrap"><table><tbody>${error ? `<tr><td>${esc(error.message)}</td></tr>` : (data || []).map(a => `<tr><td class="small">${new Date(a.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</td><td class="small">${esc(a.actor_email || '')}</td><td class="small">${esc(a.action)}</td><td class="small">${esc(a.company_name || '')}</td></tr>`).join('') || '<tr><td class="empty">Nothing yet.</td></tr>'}</tbody></table></div></div>`; return; }
   if (q === 'profiles') {
     const { data, error } = await cloud.sb.rpc('platform_companies'); if (!$('#agBox')) return;
@@ -10478,8 +13117,12 @@ ACT.agProfile = async el => {
   modal({ title: esc(c.name), wide: true, body: `<dl class="pf-dl">${row('Legal name', bp.legalName)}${row('Industries', (p.industries || []).map(k => (DIV[k] || {}).name || k).join(', ') || 'Not set')}${row('Email', p.email)}${row('Phone', p.phone)}${row('Website', p.website)}${row('Address', [p.address, p.city, p.state, bp.zip].filter(Boolean).join(', '))}${row('Time zone', bp.timezone)}${row('Business type', bp.businessType)}${row('Registration', [bp.regType, bp.regNumber].filter(Boolean).join(' · '))}${row('Representative', [rep.first, rep.last, rep.title].filter(Boolean).join(' '))}${row('Plan', c.plan + ' · ' + c.status)}</dl>
     <h4 class="mt">Users</h4>${(c.users || []).map(u => `<div class="list-item"><div style="flex:1"><div class="b">${esc(u.name || u.email)}</div><div class="small muted">${esc(u.email)} · ${esc(ROLE_LABEL[u.role] || u.role)}${u.profile && u.profile.title ? ' · ' + esc(u.profile.title) : ''}${u.profile && u.profile.phone ? ' · ' + esc(u.profile.phone) : ''}</div></div></div>`).join('') || '<p class="muted">No users.</p>'}`, foot: '<button class="btn" data-dismiss>Close</button>' });
 };
-NAV_GROUPS.find(g => g.k === 'team').items.push('agency');
-APP_CATS.find(c => c[0] === 'Business')[1].push(['agency', 'Agency View', 'globe'], ['bizprofile', 'Business Profile', 'home'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield']);
+Object.assign(NAV_PARENT,{setup:'settings',platform:'settings',companies:'settings',agency:'settings'});
+for(const key of ['setup','platform','companies','agency']){
+  const page=ROUTES[key];
+  ROUTES[key]=(...args)=>setWrap(key,page(...args));
+}
+APP_CATS.find(c => c[0] === 'Business')[1].push(['bizprofile', 'Business Profile', 'home'], ['users', 'Users', 'team'], ['perms', 'Roles & permissions', 'shield']);
 // Tarjetas técnicas de Settings (llaves, HighLevel) solo en Agency View.
 { const _sa = ROUTES['settings:after']; ROUTES['settings:after'] = (...a) => {
   const r = _sa ? _sa(...a) : undefined;
@@ -10589,8 +13232,9 @@ const ctCfShow = (f, v) => v == null || v === '' ? '' : f.type === 'checkbox' ? 
 // ── Filtros: los de antes más dueño, compañía, fechas, DND, etapa y campos personalizados ──
 const CU_FKEYS = ['src', 'tag', 'notag', 'city', 'bal', 'owner', 'org', 'from', 'to', 'dnd', 'life', 'cfk', 'cfv', 'stage'];
 { const _cuList = cuList; cuList = function () {
-  const f = CU(), base = _cuList();
+  const f = CU(), base = _cuList(), audience=f.tab==="marketing"?marketingContacts():null;
   const out = base.filter(c => {
+    if (audience&&!audience.has(c.id))return false;
     if (f.notag && (c.tags || []).includes(f.notag)) return false;
     if (f.owner && (f.owner === '__none' ? c.owner : c.owner !== f.owner)) return false;
     if (f.org && (f.org === '__none' ? ctOrgName(c) : c.orgId !== f.org)) return false;
@@ -10607,6 +13251,92 @@ const CU_FKEYS = ['src', 'tag', 'notag', 'city', 'bal', 'owner', 'org', 'from', 
 }; }
 
 // ── Smart Lists: guardadas en settings (compartidas por la compañía) ──
+let audienceRun=null;
+function audienceScope(){return marketingAccess()?JSON.stringify([cloud.company.id,cloud.user.id]):''}
+function audienceKeys(){
+  const ids=new Set(),email=new Set(),tel=new Set();
+  for(const c of db.customers){
+    for(const key of [String(c.id).match(/^hs-c-(\d+)$/)?.[1],String(c.hubspotId).match(/^c(\d+)$/)?.[1]])if(key)ids.add(key);
+    if(c.email)email.add(String(c.email).trim().toLowerCase());
+    for(const v of [c.phone,c.mobile])if(normPhone(v).length===10)tel.add(normPhone(v));
+  }
+  return r=>!ids.has(r.hs_id)&&!email.has(String(r.data.email||'').trim().toLowerCase())&&![r.data.phone,r.data.mobile].some(v=>tel.has(normPhone(v)));
+}
+function audiencePanel(){
+  if(!marketingAccess())return '';
+  setTimeout(()=>audienceMount(),0);
+  return '<section class="card card-b mb" id="marketHub"><b>HubSpot contacts</b> · Checking list…</section>';
+}
+async function audienceMount(){
+  const box=$('#marketHub'),scope=audienceScope();
+  if(!box||!scope||box.dataset.ready)return;
+  box.dataset.ready='1';
+  const valid=()=>scope===audienceScope()&&box.isConnected;
+  const button=(title,fn)=>{
+    const b=document.createElement('button');b.className='btn sm';b.textContent=title;b.onclick=fn;box.appendChild(b);
+  };
+  const fail=e=>{if(valid()){box.textContent='Marketing Contacts · '+e.message+' ';button('Retry',()=>{delete box.dataset.ready;audienceMount()})}};
+  const current=()=>audienceRun?.scope===scope?audienceRun:null;
+  function display(s){
+    if(!valid())return;
+    box.textContent='HubSpot · '+s.seen.toLocaleString()+' checked · '+s.eligible.toLocaleString()+' before Tasquill matching ';
+    if(s.done){button('View contacts',()=>browse('').catch(fail));return}
+    if(current()?.busy){box.append(' · Importing contacts only…');return}
+    button(s.seen?'Resume contact import':'Import contacts only',async()=>{
+      if(current()?.busy||!valid())return;
+      const run=audienceRun={scope,busy:true,s};display(s);
+      try{
+        while(!run.s.done&&scope===audienceScope()){
+          run.s=await hubspotCall('marketing_sync');
+          run.busy=!run.s.done;
+          if(valid())display(run.s);
+          else if($('#marketHub')){delete $('#marketHub').dataset.ready;audienceMount()}
+        }
+      }catch(e){run.busy=false;fail(e)}
+    });
+  }
+  async function browse(after){
+    if(!valid())return;
+    box.textContent='Loading HubSpot contacts…';
+    const res=await hubspotCall('marketing_page',{after});
+    if(!valid())return;
+    const items=res.records.filter(audienceKeys());
+    let n=0;
+    function draw(){
+      if(!valid())return;
+      box.innerHTML='<div class="pjLine"><b>Marketing Contacts · HubSpot</b><span class="small muted">Existing Tasquill matches excluded · Local contacts below</span></div>'+
+        items.slice(n,n+25).map(({data:c,hs_id:id})=>`<div class="list-item" style="flex-wrap:wrap"><div style="flex:1;overflow-wrap:anywhere"><b>${esc(c.name||'Contact #'+id)}</b><div class="small muted">${esc([c.city,c.state].filter(Boolean).join(', '))} · #${esc(id)}</div></div><div class="small" style="overflow-wrap:anywhere">${esc(c.email)}${c.optout?' · Email opt-out':''}<br>${esc(c.phone||c.mobile)}</div></div>`).join('');
+      if(after||n)button('First',()=>browse('').catch(fail));
+      if(n)button('Previous',()=>{n-=25;draw()});
+      if(n+25<items.length)button('Next',()=>{n+=25;draw()});
+      else if(res.next)button('Next',()=>browse(res.next).catch(fail));
+    }
+    draw();
+  }
+  try{display(current()?.busy?current().s:await hubspotCall('marketing_status'))}catch(e){fail(e)}
+}
+function marketingAccess(){
+  return cloud.on && canAdmin() && cloud.company?.home===true && (!cloud.acting?.id||cloud.acting.id===cloud.company.id) && routeAllowed('jobs') && routeAllowed('deal');
+}
+function marketingContacts(){
+  const members=new Set();
+  if(!marketingAccess())return members;
+  const linked=new Set(),emails=new Set(),phones=new Set(),hs=new Set();
+  for(const rows of [db.leads,db.jobs])for(const r of rows){
+    if(r.customerId)linked.add(r.customerId);
+    if(r.contactId)linked.add(r.contactId);
+  }
+  const email=c=>String(c.email||'').trim().toLowerCase();
+  const phone=c=>{const p=normPhone(c.phone);return p.length===10?p:''};
+  const excluded=c=>linked.has(c.id)||c.jobId||c.dealId||c.leadId||c.projectId||c.dealIds?.length||c.projectIds?.length||c.jobIds?.length||c.leadIds?.length||/^hs-co-/.test(c.id)||/^co/.test(c.hubspotId||'')||Number(c.num_associated_deals)>0;
+  for(const c of db.customers)if(excluded(c)){
+    if(email(c))emails.add(email(c));
+    if(phone(c))phones.add(phone(c));
+    if(c.hubspotId)hs.add(c.hubspotId);
+  }
+  for(const c of db.customers)if(!c.archived&&!excluded(c)&&!emails.has(email(c))&&!phones.has(phone(c))&&!hs.has(c.hubspotId))members.add(c.id);
+  return members;
+}
 const smartLists = () => db.settings.smartLists || [];
 const ctViewOf = f => { const o = {}; ['tab', 'q', ...CU_FKEYS].forEach(k => { if (f[k]) o[k] = f[k]; }); return o; };
 function ctMigrateViews() { const old = cuViews(); if (!old.length || db.settings.smartLists) return; db.settings.smartLists = old.map(v => ({ id: uid(), name: v.name, f: v.f, cols: null, sort: null, by: me(), at: iso(new Date()) })); try { localStorage.removeItem('tasquill.cuViews'); } catch (e) { /* ignore */ } save(); }
@@ -10640,7 +13370,8 @@ ROUTES.customers = () => {
   ${showImport ? `<details class="card mb cu-import" open><summary class="card-h"><h3>Import your contact list</h3>${ico('chev')}</summary><div class="card-b"><p class="small muted">Bring your contacts from another system so you can schedule and invoice them here.</p>
     <div class="cu-src">${[['QuickBooks', 'In QuickBooks: Sales → Customers → Export to Excel, then save as CSV.', 'receipt'], ['Google Contacts', 'In contacts.google.com: Export → Google CSV.', 'google'], ['CSV file', 'Any spreadsheet. You choose which column goes to which field.', 'file']].map(([nm, t, i]) => `<div class="cu-src-i">${ico(i)}<div><div class="b">${nm}</div><div class="small muted">${t}</div></div></div>`).join('')}</div>
     <div class="row mt"><button class="btn primary" data-act="cuImport">${ico('upload')} Import contacts</button><button class="btn ghost" data-act="cuNoImport">I don’t have a contact list to import</button></div></div></details>` : ''}
-  <div class="tabs sl-tabs" role="tablist">${[['all', 'All', total], ['area', 'Service area', areaN], ['dns', 'Do not service', dnsN]].map(([k, v, c]) => `<button role="tab" aria-selected="${!f.sl && f.tab === k}" data-act="cuTab" data-v="${k}" class="${!f.sl && f.tab === k ? 'on' : ''}">${v} <span class="muted">${c}</span></button>`).join('')}${smartLists().map(l => `<button role="tab" aria-selected="${f.sl === l.id}" data-act="cuSL" data-id="${l.id}" class="${f.sl === l.id ? 'on' : ''}">${ico('filter')} ${esc(l.name)}</button>`).join('')}</div>
+  ${f.tab==='marketing'?audiencePanel()+'<div class="card card-b mb small">Marketing Contacts · No linked Tasquill deal or project. Shared contact details with linked records are excluded. List membership does not imply marketing consent.</div>':''}
+  <div class="tabs sl-tabs" role="tablist">${[['all', 'All', total], ['area', 'Service area', areaN], ['dns', 'Do not service', dnsN],...(marketingAccess()?[['marketing','Marketing Contacts','']]:[])].map(([k, v, c]) => `<button role="tab" aria-selected="${!f.sl && f.tab === k}" data-act="cuTab" data-v="${k}" class="${!f.sl && f.tab === k ? 'on' : ''}">${v} <span class="muted">${c}</span></button>`).join('')}${smartLists().map(l => `<button role="tab" aria-selected="${f.sl === l.id}" data-act="cuSL" data-id="${l.id}" class="${f.sl === l.id ? 'on' : ''}">${ico('filter')} ${esc(l.name)}</button>`).join('')}</div>
   <div class="card"><div class="toolbar ld-tools">
     <label class="ld-search">${ico('search')}<input id="cuQ" type="search" placeholder="Search contacts" value="${esc(f.q)}" aria-label="Search contacts"></label>
     <button class="btn sm ${f.filters || nFil ? 'on' : ''}" data-act="cuFilters" aria-expanded="${!!f.filters}">${ico('filter')} Filters${nFil ? ` (${nFil})` : ''}</button>
@@ -10671,19 +13402,20 @@ ROUTES.customers = () => {
   <div class="table-wrap"><table class="cu-table"><thead><tr><th style="width:36px"><input type="checkbox" data-act-input="cuSelAll" ${allSel ? 'checked' : ''} aria-label="Select all on this page"></th>${cols.map(sortTh).join('')}</tr></thead><tbody>
   ${rows.map(c => `<tr class="click" data-go="#/customer/${c.id}" tabindex="0"><td><input type="checkbox" data-act-input="cuSel" data-id="${c.id}" ${f.sel.includes(c.id) ? 'checked' : ''} aria-label="Select ${esc(c.name)}"></td>${cols.map(col => `<td>${col[2](c)}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${cols.length + 1}"><div class="empty">${total ? 'No contacts match.' : 'No contacts yet.'}</div></td></tr>`}
   </tbody></table></div>
-  <div class="pager">${n ? `<span class="small b">${n} selected <button class="btn sm ghost" data-act="cuSelNone">Clear</button>${n < all.length && allSel ? ` <button class="btn sm ghost" data-act="cuSelEvery">Select all ${all.length}</button>` : ''}</span>` : ''}<span class="small muted">${all.length ? `${page * per + 1}–${Math.min(all.length, page * per + per)} of ${all.length.toLocaleString('en-US')}` : '0'}</span><label class="small muted">Rows per page <select data-act-input="cuPer">${[25, 50, 100, 200].map(x => `<option ${per === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label><button class="icon-btn" data-act="cuPage" data-v="${page - 1}" ${page ? '' : 'disabled'} aria-label="Previous page">${ico('chevL')}</button><button class="icon-btn" data-act="cuPage" data-v="${page + 1}" ${page < pages - 1 ? '' : 'disabled'} aria-label="Next page">${ico('chev')}</button></div></div>`;
+  <div class="pager">${!n&&all.length?`<button class="btn sm" data-act="cuSelEvery">Select all ${all.length}</button>`:""}${n ? `<span class="small b">${n} selected <button class="btn sm ghost" data-act="cuSelNone">Clear</button>${n < all.length ? ` <button class="btn sm ghost" data-act="cuSelEvery">Select all ${all.length}</button>` : ''}</span>` : ''}<span class="small muted">${all.length ? `${page * per + 1}–${Math.min(all.length, page * per + per)} of ${all.length.toLocaleString('en-US')}` : '0'}</span><label class="small muted">Rows per page <select data-act-input="cuPer">${[25, 50, 100, 200].map(x => `<option ${per === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label><button class="icon-btn" data-act="cuPage" data-v="${page - 1}" ${page ? '' : 'disabled'} aria-label="Previous page">${ico('chevL')}</button><button class="icon-btn" data-act="cuPage" data-v="${page + 1}" ${page < pages - 1 ? '' : 'disabled'} aria-label="Next page">${ico('chev')}</button></div></div>`;
 };
 ROUTES['customers:after'] = () => searchBind('#cuQ', v => { CU().q = v; CU().page = 0; });
 
 // ── Acciones masivas ──
-const cuSelected = () => CU().sel.map(id => byId('customers', id)).filter(Boolean);
+const cuSelected = () => {const members=CU().tab==='marketing'?marketingContacts():null;return CU().sel.filter(id=>!members||members.has(id)).map(id=>byId('customers',id)).filter(Boolean)};
 const cuDone = () => { const f = CU(); f.actions = false; f.sel = []; };
 const cuCsv = (list, cols) => { const C = CU_COLS(); cols = cols.map(k => C.find(x => x[0] === k)).filter(Boolean);
   const plain = (col, c) => { const tmp = document.createElement('div'); tmp.innerHTML = col[2](c); return tmp.textContent.trim(); };
   return [['ID', ...cols.map(x => x[1])], ...list.map(c => [c.id, ...cols.map(col => col[0] === 'tags' ? (c.tags || []).join('; ') : col[0] === 'notes' ? c.notes || '' : plain(col, c))])]; };
 Object.assign(ACT, {
+  openMarketingContacts:()=>{if(!marketingAccess())return;state.cu=null;CU().tab='marketing';location.hash='#/customers';},
   cuSL: el => { slApply(el.dataset.id); render(); },
-  cuTab: el => { const f = CU(); if (f.sl) { CU_FKEYS.forEach(k => { f[k] = ''; }); Object.assign(f, { q: '', cols: null, sort: null, filters: false }); } Object.assign(f, { tab: el.dataset.v, page: 0, sel: [], sl: '' }); render(); },
+  cuTab: el => { const f = CU(); if (f.sl||el.dataset.v==='marketing'||f.tab==='marketing') { CU_FKEYS.forEach(k => { f[k] = ''; }); Object.assign(f, { q: '', cols: null, sort: null, filters: false }); } Object.assign(f, { tab: el.dataset.v, page: 0, sel: [], sl: '' }); render(); },
   cuClear: () => { const f = CU(); CU_FKEYS.forEach(k => { f[k] = ''; }); f.page = 0; render(); },
   cuSort: el => { const f = CU(), k = el.dataset.k; f.sort = f.sort && f.sort.k === k ? (f.sort.dir === 'asc' ? { k, dir: 'desc' } : null) : { k, dir: 'asc' }; f.page = 0; render(); },
   cuSelNone: () => { CU().sel = []; render(); },
@@ -10787,9 +13519,9 @@ ROUTES['ctasks:after'] = () => { const a = ROUTES['tasks:after']; if (a && navOK
 // ── Manage Smart Lists ──
 ROUTES.smartlists = () => {
   const L = smartLists(), desc = l => { const f = l.f || {}, p = [];
-    if (f.tab && f.tab !== 'all') p.push(f.tab === 'dns' ? 'Do not service' : 'Service area'); if (f.q) p.push(`“${f.q}”`); if (f.src) p.push('source ' + f.src); if (f.tag) p.push('tag ' + f.tag); if (f.notag) p.push('no tag ' + f.notag); if (f.city) p.push(f.city); if (f.owner) p.push('owner ' + (f.owner === '__none' ? 'none' : f.owner)); if (f.org) p.push('company ' + (f.org === '__none' ? 'none' : (orgById(f.org) || {}).name || '?')); if (f.life) p.push(f.life); if (f.stage) p.push('stage ' + f.stage); if (f.dnd) p.push('DND ' + f.dnd); if (f.bal) p.push('owes money'); if (f.from || f.to) p.push(`created ${f.from || '…'} – ${f.to || '…'}`); if (f.cfk) p.push(`${((ctFields().find(x => x.key === f.cfk)) || {}).label || f.cfk}${f.cfv ? ' ~ ' + f.cfv : ' set'}`);
+    if (f.tab && f.tab !== 'all') p.push(f.tab === 'marketing'?'Marketing Contacts':f.tab === 'dns' ? 'Do not service' : 'Service area'); if (f.q) p.push(`“${f.q}”`); if (f.src) p.push('source ' + f.src); if (f.tag) p.push('tag ' + f.tag); if (f.notag) p.push('no tag ' + f.notag); if (f.city) p.push(f.city); if (f.owner) p.push('owner ' + (f.owner === '__none' ? 'none' : f.owner)); if (f.org) p.push('company ' + (f.org === '__none' ? 'none' : (orgById(f.org) || {}).name || '?')); if (f.life) p.push(f.life); if (f.stage) p.push('stage ' + f.stage); if (f.dnd) p.push('DND ' + f.dnd); if (f.bal) p.push('owes money'); if (f.from || f.to) p.push(`created ${f.from || '…'} – ${f.to || '…'}`); if (f.cfk) p.push(`${((ctFields().find(x => x.key === f.cfk)) || {}).label || f.cfk}${f.cfv ? ' ~ ' + f.cfv : ' set'}`);
     return p.join(' · ') || 'All contacts'; };
-  return ctNav('smartlists') + head('Manage Smart Lists', 'Saved views of your contacts. Build one in Smart Lists with search, filters, columns and sort, then “Save as smart list”.', `<a class="btn primary" href="#/customers">${ico('plus')} New smart list</a>`) + `<div class="card"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Filters</th><th class="right">Contacts</th><th>Created by</th><th></th></tr></thead><tbody>${L.map((l, i) => { const saved = state.cu; state.cu = null; slApply(l.id); const nn = cuList().length; state.cu = saved; return `<tr><td><a href="#/customers" data-act="cuSL" data-id="${l.id}"><b>${esc(l.name)}</b></a></td><td class="small">${esc(desc(l))}</td><td class="right">${nn}</td><td class="small muted">${esc(l.by || '')}</td><td class="right" style="white-space:nowrap">${ctCanEdit() ? `<button class="icon-btn" data-act="slMove" data-i="${i}" data-d="-1" ${i ? '' : 'disabled'} aria-label="Move up">↑</button><button class="icon-btn" data-act="slMove" data-i="${i}" data-d="1" ${i < L.length - 1 ? '' : 'disabled'} aria-label="Move down">↓</button><button class="btn sm" data-act="slRename" data-id="${l.id}">Rename</button> <button class="btn sm" data-act="slDup" data-id="${l.id}">Duplicate</button> <button class="btn sm ghost danger" data-act="slDel" data-id="${l.id}">Delete</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="5"><div class="empty">No smart lists yet.</div></td></tr>'}</tbody></table></div></div>`;
+  return ctNav('smartlists') + (marketingAccess()?'<div class="card card-b mb"><button class="btn" data-act="openMarketingContacts">Marketing Contacts</button> <span class="small muted">Automatic · no linked deal or project</span></div>':'') + head('Manage Smart Lists', 'Saved views of your contacts. Build one in Smart Lists with search, filters, columns and sort, then “Save as smart list”.', `<a class="btn primary" href="#/customers">${ico('plus')} New smart list</a>`) + `<div class="card"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Filters</th><th class="right">Contacts</th><th>Created by</th><th></th></tr></thead><tbody>${L.map((l, i) => { const saved = state.cu; state.cu = null; slApply(l.id); const nn = cuList().length; state.cu = saved; return `<tr><td><a href="#/customers" data-act="cuSL" data-id="${l.id}"><b>${esc(l.name)}</b></a></td><td class="small">${esc(desc(l))}</td><td class="right">${nn}</td><td class="small muted">${esc(l.by || '')}</td><td class="right" style="white-space:nowrap">${ctCanEdit() ? `<button class="icon-btn" data-act="slMove" data-i="${i}" data-d="-1" ${i ? '' : 'disabled'} aria-label="Move up">↑</button><button class="icon-btn" data-act="slMove" data-i="${i}" data-d="1" ${i < L.length - 1 ? '' : 'disabled'} aria-label="Move down">↓</button><button class="btn sm" data-act="slRename" data-id="${l.id}">Rename</button> <button class="btn sm" data-act="slDup" data-id="${l.id}">Duplicate</button> <button class="btn sm ghost danger" data-act="slDel" data-id="${l.id}">Delete</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="5"><div class="empty">No smart lists yet.</div></td></tr>'}</tbody></table></div></div>`;
 };
 Object.assign(ACT, {
   slRename: el => { const l = smartLists().find(x => x.id === el.dataset.id); if (!l) return; form({ title: 'Rename smart list', fields: [{ k: 'name', label: 'Name', value: l.name, required: true, full: true }], onSave(v) { l.name = v.name; } }); },
@@ -11047,7 +13779,7 @@ function calNew(type) {
 }
 
 // ── Sub-navegación de Calendars ──
-const calNav = active => `<nav class="ct-nav" aria-label="Calendar sections">${[['calendar', 'Calendar', 'calendar'], ['calappts', 'Appointments', 'clock'], ['schedule', 'Dispatch board', 'truck'], ['calsettings', 'Calendar settings', 'settings']].filter(([r]) => navOK(r))
+const calNav = active => calendarLink()+`<nav class="ct-nav" aria-label="Calendar sections">${[['calendar', 'Calendar', 'calendar'], ['calappts', 'Appointments', 'clock'], ['schedule', 'Dispatch board', 'truck'], ['calsettings', 'Calendar settings', 'settings']].filter(([r]) => navOK(r))
   .map(([r, l, i]) => `<a href="#/${r}" class="${r === active ? 'on' : ''}" ${r === active ? 'aria-current="page"' : ''}>${ico(i)}<span>${l}</span></a>`).join('')}</nav>`;
 { const _s = ROUTES.schedule; ROUTES.schedule = (...a) => calNav('schedule') + _s(...a); }
 
@@ -11108,7 +13840,7 @@ ROUTES.calendar = () => {
     <h2 class="sch-title">${calTitle(V)}</h2><span style="flex:1"></span>
     <div class="seg" role="group" aria-label="View">${[['day', 'Day'], ['week', 'Week'], ['month', 'Month']].map(([k, v]) => `<button data-act="calView" data-v="${k}" class="${V.view === k ? 'on' : ''}" aria-pressed="${V.view === k}">${v}</button>`).join('')}<button data-act="go" data-href="#/calappts">List</button></div>
   </div>
-  <div class="cal-fil">${calFilters(V)}
+  ${installQueue(V.day)}<div class="cal-fil">${calFilters(V)}
     <label class="small"><input type="checkbox" data-act-input="calFil" data-k="jobs" ${V.jobs ? 'checked' : ''}> Show jobs</label>
     <label class="small"><input type="checkbox" data-act-input="calFil" data-k="cancelled" ${V.cancelled ? 'checked' : ''}> Show cancelled</label>
     <button class="btn sm ghost" data-act="calManage">${ico('settings')} Manage view</button></div>
@@ -11333,696 +14065,827 @@ function calApptCands(wf) {
 
 /* ── Ficha del contacto: botón "Book appointment" en la pestaña Appointments ── */
 Object.assign(ACT, { ctApptNew: el => calApptModal(null, { customerId: el.dataset.id }) });
-/* ═════════════ Parte 1d: Payments (facturas, recurrentes, plantillas, documentos y contratos, órdenes, enlaces de pago,
-   transacciones, productos, cupones, tarjetas de regalo, ajustes e integraciones) ═════════════ */
-// Colecciones nuevas. Las facturas, propuestas, membresías (= suscripciones) y el price book (= productos) ya existían.
-['recurring', 'invtpls', 'contracts', 'doctpls', 'orders', 'paylinks', 'coupons', 'giftcards', 'previews'].forEach(c => { if (!COLLS.includes(c)) COLLS.push(c); });
-const PAY_ROUTES = ['recurring', 'invtpls', 'orders', 'paylinks', 'transactions', 'products', 'coupons', 'giftcards', 'paysettings', 'payinteg'];
-const DOC_ROUTES = ['contracts', 'contract'];
-PERM_MODULES.find(m => m[0] === 'invoices')[2].push(...PAY_ROUTES);
-PERM_MODULES.splice(PERM_MODULES.findIndex(m => m[0] === 'invoices') + 1, 0, ['contracts', 'Documents & contracts', DOC_ROUTES]);
-ROLE_ALLOW.sales_manager.push(...DOC_ROUTES); if (ROLE_ALLOW.sales) ROLE_ALLOW.sales.push(...DOC_ROUTES);
-['tech', 'sub', 'purchasing'].forEach(r => { ROLE_DENY_BASE[r] = [...new Set([...(ROLE_DENY_BASE[r] || []), ...PAY_ROUTES, ...DOC_ROUTES])]; });
-ROLE_DENY_BASE.sales = [...new Set([...(ROLE_DENY_BASE.sales || []), ...PAY_ROUTES])];
-permSig = '';
-Object.assign(NAV_LABEL, { invoices: 'Payments', recurring: 'Recurring invoices', invtpls: 'Invoice templates', contracts: 'Documents & contracts', contract: 'Document', orders: 'Orders', paylinks: 'Payment links', transactions: 'Transactions', products: 'Products', coupons: 'Coupons', giftcards: 'Gift cards', paysettings: 'Payment settings', payinteg: 'Payment integrations' });
-[...PAY_ROUTES, 'contracts'].forEach(r => { NAV_PARENT[r] = 'invoices'; }); NAV_PARENT.contract = 'contracts';
-Object.assign(ICONS, {
-  link: '<path d="M10 13a5 5 0 0 0 7.1 0l3-3a5 5 0 0 0-7.1-7.1l-1.2 1.2"/><path d="M14 11a5 5 0 0 0-7.1 0l-3 3a5 5 0 0 0 7.1 7.1l1.2-1.2"/>',
-  card: '<rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M2.5 10h19M6 15h4"/>',
-  gift: '<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M5 12v9h14v-9M12 8v13M12 8S10.5 3 8 4s0 4 4 4zm0 0s1.5-5 4-4 0 4-4 4z"/>',
-  box: '<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/>',
-  repeat: '<path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/>',
-  pen: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
-});
 
-function payInit() {
-  ['recurring', 'invtpls', 'contracts', 'doctpls', 'orders', 'paylinks', 'coupons', 'giftcards', 'previews'].forEach(c => { db[c] = db[c] || []; });
-  const s = db.settings; s.pay = Object.assign({ currency: 'USD', invPrefix: 'INV-', ordPrefix: 'ORD-', docPrefix: 'DOC-', dueDays: 15, footer: '', taxName: 'Sales tax', taxId: '', lowStock: 3, gateways: {} }, s.pay || {});
-  s.pay.issuer = Object.assign({ name: '', address: '', phone: '', email: '' }, s.pay.issuer || {});
-  s.collections = s.collections || []; s.counters = s.counters || {};
+// Settings use the original checklist and handover formats for compatibility.
+const appInstall = () => isStandalone() ? '<span class="pill ok">App installed</span>' : '<button class="btn" id="installBtn">Install app</button>';
+function packageRow(w, row, enabled=true) {
+  const [name,provider,years,reg] = row;
+  return `<div class="pkgRow">
+  ${w?`<label><input type="checkbox" data-included ${enabled?'checked':''}> Include</label>`:''}
+  <label class="f">${w?'Warranty':'Photo'}<input class="inp" data-name value="${esc(name)}" placeholder="${w?'Workmanship':'Example – panel label'}"></label>
+  ${w?`<label class="f">Provider<input class="inp" data-provider value="${esc(provider||'')}"></label>
+  <label class="f">Years<input data-years type="number" min="1" step="1" class="inp" value="${esc(years??'')}"></label>
+  <label><input type="checkbox" data-reg ${reg?'checked':''}> Registration required</label>`:
+  `<label class="f">Requirement<select class="inp" data-mode><option>Required</option><option ${provider?'selected':''}>Optional</option></select></label>`}
+  <button type="button" class="btn sm" data-act="pkgRemove">Remove</button></div>`;
 }
-const payCan = () => !cloud.on || ['owner', 'admin', 'finance', 'office', 'ops', 'ops_manager'].includes(cloud.role);
-const docCan = () => !cloud.on || ['owner', 'admin', 'finance', 'office', 'ops', 'ops_manager', 'sales_manager', 'sales'].includes(cloud.role);
-const payKey = () => { const a = new Uint8Array(15); (window.crypto || {}).getRandomValues ? crypto.getRandomValues(a) : a.forEach((_, i) => a[i] = Math.random() * 256); return [...a].map(x => 'abcdefghijkmnpqrstuvwxyz23456789'[x % 32]).join('') + 'pay'; };
-const payUrl = (page, q) => new URL(page + '?' + q, location.href.split('#')[0]).href;
-const yesNo = [['1', 'Yes'], ['0', 'No']];
-const asBool = v => v === true || v === '1' || v === 1;
-const pbItem = id => (db.pricebook || []).find(p => p.id === id);
-const payNum = (coll, k, pre) => { const max = Math.max(num(db.settings.counters[k]), ...(db[coll] || []).map(x => parseInt(String(x.number || '').replace(/\D/g, ''), 10) || 0)); db.settings.counters[k] = max + 1; return pre + (max + 1); };
-// Líneas en texto: "Nombre | cantidad | precio" — una por línea (fácil en celular).
-const itemsToText = items => (items || []).map(i => `${i.name} | ${num(i.qty) || 1} | ${num(i.price)}`).join('\n');
-const textToItems = t => String(t || '').split('\n').map(l => l.split('|').map(x => x.trim())).filter(p => p[0]).map(([name, q, p]) => ({ id: uid(), name, qty: num(q) || 1, price: num(String(p || '0').replace(/[$,]/g, '')), cost: 0 }));
-const ITEMS_HINT = '<p class="small muted full" style="margin:-4px 0 0">One line per item: <code>Name | quantity | price</code>, e.g. <code>Maintenance visit | 1 | 149</code></p>';
+function packageList(w,k) {
+  const s=db.settings;
+  const rows=w?(s.warrantyDefaults?.[k]||[]):photoReqs(k).map(r=>[r.label,!r.required]);
+  const off=w?s.warrantyOff?.[k]||[]:[];
+  return `<details class="card mb" data-packedit="${k}" data-kind="${w?'w':'p'}"><summary class="card-h"><b>${PHOTO_PACKS[k]}</b><span class="pill">${w?rows.length+' included':rows.filter(a=>!a[1]).length+' required'} ▾</span></summary>
+  <fieldset class="card-b" style="border:0;min-width:0" ${canAdmin()?'':'disabled'}>
+  <div class="pkgRows">${rows.map(r=>packageRow(w,r)).join('')}${off.map(r=>packageRow(w,r,false)).join('')}</div>
+  <div class="row mt"><button class="btn" data-act="pkgAdd">＋ Add ${w?'warranty':'photo'}</button>
+  <button class="btn primary" data-act="pkgSave">Save package</button></div></fieldset></details>`;
+}
+function packagePage(w){
+  return setWrap(w?'coverage':'photoSetup',head(w?'Warranty packages':'Required photos',w?'Choose coverage for each service. Selected warranties start when the installation is completed.':'Choose the shots your crew needs. Required photos block completion. Changes also affect open projects.')+
+  Object.keys(PHOTO_PACKS).filter(k=>!w||k!=='survey').map(k=>packageList(w,k)).join(''));
+}
+ROUTES.coverage=()=>packagePage(true);
+ROUTES.photoSetup=()=>packagePage(false);
+ACT.pkgRemove=el=>{if(canAdmin())el.closest('.pkgRow').remove()};
+ACT.pkgAdd=el=>{
+  if(!canAdmin())return;
+  const box=el.closest('[data-packedit]'),rows=$('.pkgRows',box);
+  rows.insertAdjacentHTML('beforeend',packageRow(box.dataset.kind==='w',['']));
+  rows.lastElementChild.querySelector('[data-name]').focus();
+};
+ACT.pkgSave=el=>{
+  if(!canAdmin())return;
+  const box=el.closest('[data-packedit]'),k=box.dataset.packedit,w=box.dataset.kind==='w',s=db.settings;
+  const rows=[],off=[],seen=new Set();
+  for(const r of $$('.pkgRow',box)){
+    const n=$('[data-name]',r).value.trim(), provider=w?$('[data-provider]',r).value.trim():'';
+    const key=w?JSON.stringify([n,provider]).toLowerCase():pslug(n);
+    if(!n||!key||(!w&&key==='extra-shot')||seen.has(key)||(!w&&n.startsWith('?')))return toast('Use distinct, non-empty names');
+    seen.add(key);
+    if(w){
+      const y=Number($('[data-years]',r).value);
+      if(!provider||!Number.isInteger(y)||y<1||y>999)return toast('Enter a provider and whole years from 1 to 999');
+      ($('[data-included]',r).checked?rows:off).push([n,provider,y,$('[data-reg]',r).checked]);
+    }else rows.push(($('[data-mode]',r).value==='Optional'?'? ':'')+n);
+  }
+  if(w){(s.warrantyDefaults||={})[k]=rows;(s.warrantyOff||={})[k]=off}
+  else (s.photoReqs||={})[k]=rows;
+  save();box.outerHTML=packageList(w,k).replace('<details ','<details open ');toast('Package saved');
+};
+function userGroups(){
+  if(!navOK('team'))return '';
+  return '<nav class="deptTabs mb" aria-label="User groups">'+[['','All users'],...Object.entries(teamGroups)].map(([k,name])=>{
+    const href='#/team'+(k?'/'+k:'');
+    return `<a href="${href}" class="btn sm ${location.hash===href?'primary':''}">${name}</a>`;
+  }).join('')+'</nav>';
+}
+function googleSteps(){
+  return `<details class="card card-b mb setupGoogle"><summary>Google Calendar & Gmail · Setup guide</summary>
+  <ol><li>Choose Connect Google Calendar below. Sign in with your work account and approve access.</li>
+  <li>Choose Sync now and check an assigned visit in <a href="https://calendar.google.com/" target="_blank" rel="noopener">Google Calendar</a>. Busy times appear on the dispatch board.</li>
+  ${!compactRole()||isSales()?'<li>Connect Gmail separately. Send a test email to yourself from a contact and check <a href="https://mail.google.com/" target="_blank" rel="noopener">Sent</a>. Enable Gmail replies to see customer replies in Communications. Incoming messages stay in Gmail.</li>':''}</ol>
+  ${cloud.platform||cloud.superadmin?`<details><summary>Platform setup · only if Connect is missing</summary><ol>
+  <li>Use the existing Tasquill project or <a href="https://console.cloud.google.com/projectcreate">create a project</a>. Enable <a href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com">Calendar</a>, <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com">Gmail</a> and optionally <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com">Drive</a>.</li>
+  <li>Set <a href="https://console.cloud.google.com/auth/overview">Google Auth</a> branding to Tasquill, tasquill.com and your support email. Choose <a href="https://console.cloud.google.com/auth/audience">External</a>, add test users and complete verification before public use if requested.</li>
+  <li>In <a href="https://console.cloud.google.com/auth/scopes">Data Access</a> add openid and https://www.googleapis.com/auth/ scopes for userinfo.email, calendar.events, calendar.freebusy and gmail.send.</li>
+  <li>Create a <a href="https://console.cloud.google.com/auth/clients/create">Web application client</a> with origin https://tasquill.com and both redirects
+  <code>${esc(CFG.url)}/functions/v1/opsboss-gcal</code><code>${esc(CFG.url)}/functions/v1/opsboss-connect</code></li>
+  <li>Store GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in <a href="https://supabase.com/dashboard/project/nkmgpsbqmqwlsaxtbgaq/functions/secrets">Supabase Secrets</a>. Never paste secrets into chat. Return here and connect each account.</li></ol></details>`:''}</details>`;
+}
+function salesBoard(rows,rank){
+  const sorted=rows.filter(x=>x.rep).sort((a,b)=>b.amount-a.amount||b.wins-a.wins||a.rep.localeCompare(b.rep));
+  const amount=sumBy(rows,x=>num(x.amount)),wins=sumBy(rows,x=>num(x.wins)),missing=sumBy(rows.filter(x=>!x.rep),x=>num(x.wins));
+  let place=0;
+  return `<div class="grid g3 mb">${kpi('Total sales',money2(amount))}${kpi('Won deals',wins)}${kpi('Average sale',wins?money2(amount/wins):'—')}</div>
+  ${missing?'<p class="small muted">'+missing+' won deals included in totals have no linked seller. They are excluded from ranking.</p>':''}
+  <div class="card card-b"><h3>${rank?'Sales ranking':'Sales by seller'}</h3>
+  ${[...sorted,...(rank?[]:rows.filter(x=>!x.rep))].map((x,i)=>{
+    if(!i||+x.amount!==+sorted[i-1]?.amount)place=i+1;
+    return `<div class="salesLine">${rank?'<b>#'+place+'</b>':''}<div><b>${esc(x.rep||'Unassigned or unmatched')}</b><div class="small muted">${num(x.wins)} won</div></div><strong>${money2(num(x.amount))}</strong></div>`;
+  }).join('')||'<p>No ranked sellers yet.</p>'}</div>`;
+}
+function localSales(){
+  const demo=new Map();
+  for(const l of db.leads.filter(x=>!x.archived&&x.stage==='won')){
+    const t=tech(l.owner),k=t?.id||'',x=demo.get(k)||{rep:t?.name||'',wins:0,amount:0};
+    x.wins++;x.amount+=num(l.value);demo.set(k,x);
+  }
+  return [...demo.values()];
+}
+function salesPage(rank){
+  return head(rank?'Sales ranking':'Total sales','All dates · Won stage · current owner · all services')+
+    '<nav class="deptTabs mb"><a class="btn sm" href="#/salesRank">Sales ranking</a>'+(!compactRole()?'<a class="btn sm" href="#/salesTotal">Total sales</a>':'')+'</nav>'+
+    '<section id="salesResults" aria-live="polite">'+(cloud.on?'Loading sales…':salesBoard(localSales(),rank))+'</section>';
+}
+async function loadSales(rank){
+  const box=$('#salesResults');if(!box||!cloud.on)return;
+  try{
+    const {data,error}=await cloud.sb.rpc('tasquill_sales_summary');
+    if(error||!Array.isArray(data))throw Error();
+    if(box.isConnected)box.innerHTML=salesBoard(data,rank);
+  }catch{if(box.isConnected)box.innerHTML=compactRole()?'<p class="muted">Shared rankings are awaiting activation.</p>':'<p class="small muted">Based on deals visible in your account.</p>'+salesBoard(localSales(),rank)}
+}
+ROUTES.salesRank=()=>salesPage(true);
+ROUTES.salesTotal=()=>salesPage(false);
+ROUTES['salesRank:after']=()=>loadSales(true);
+ROUTES['salesTotal:after']=()=>loadSales(false);
+ROUTES.salesReps=()=>ROUTES.team('sales');
+ROUTES.subs=()=>ROUTES.team('sub');
+Object.assign(NAV_LABEL,{team:'Users',field:'Field work orders',permits:'Permits & inspections',service:'Service & warranties',salesRank:'Sales ranking',salesTotal:'Total sales',salesReps:'Sales reps',subs:'Subs'});
+ROUTES['salesReps:after']=ROUTES['subs:after']=ROUTES['team:after'];
+const teamGroups={sub:'Subs',ops:'Operations team',sales:'Sales team'};
+function teamGroup(t){
+  const access=t.email&&(cloud.members||[]).find(m=>m.email&&m.email.toLowerCase()===t.email.toLowerCase());
+  const role=String(access?.role||t.role||'').toLowerCase();
+  return /^(sub|contractor|subcontractor)\b/.test(role)||(!access&&t.contractor)?'sub':/sales|setter|closer|representative|^rep$/.test(role)?'sales':
+    'ops';
+}
+function teamLinks(){
+  return (canAdmin()?`<a href="#/team" data-act="teamPlus"><span>＋ Add member</span></a>`:'')+
+    '';
+}
+ACT.teamPlus=()=>{if(canAdmin())cloud.on?inviteModal(null):techModal()};
 
-// ── Sub-navegación de Payments ──
-const PAY_TABS = () => [['invoices', 'Invoices', 'receipt'], ['recurring', 'Recurring', 'repeat'], ['invtpls', 'Templates', 'file'], ['estimates', 'Estimates', 'form'], ['contracts', 'Documents & contracts', 'pen'],
-  ['orders', 'Orders', 'box'], ['plans', 'Subscriptions', 'repeat'], ['paylinks', 'Payment links', 'link'], ['transactions', 'Transactions', 'dollar'], ['products', 'Products', 'tag'],
-  ['coupons', 'Coupons', 'tag'], ['giftcards', 'Gift cards', 'gift'], ['accounting', 'Accounting sync', 'book'], ['paysettings', 'Settings', 'settings'], ['payinteg', 'Integrations', 'plug']].filter(([r]) => navOK(r));
-const payNav = active => `<nav class="ct-nav" aria-label="Payments sections">${PAY_TABS().map(([r, l, i]) => `<a href="#/${r}" class="${r === active ? 'on' : ''}" ${r === active ? 'aria-current="page"' : ''}>${ico(i)}<span>${l}</span></a>`).join('')}</nav>`;
-['invoices', 'plans'].forEach(r => { const _r = ROUTES[r]; ROUTES[r] = (...a) => { payInit(); payRecurAuto(); return payNav(r) + _r(...a); }; });
-const payTabs = (key, tabs) => { const cur = (state.tabs = state.tabs || {})[key] || tabs[0][0]; return [cur, `<div class="tabs mb">${tabs.map(([k, l]) => `<a href="javascript:void 0" class="tab ${k === cur ? 'active' : ''}" data-act="payTab" data-k="${key}" data-v="${k}">${l}</a>`).join('')}</div>`]; };
-const noRight = t => head(t, '') + '<div class="card"><div class="empty">Your role can’t open this page. Ask an admin if you need access.</div></div>';
 
-/* ─── Recurring invoices ─── */
-const EVERY = [['week', 'Every week'], ['biweek', 'Every 2 weeks'], ['month', 'Every month'], ['quarter', 'Every 3 months'], ['halfyear', 'Every 6 months'], ['year', 'Every year']];
-const REC_ST = { active: ['Active', 'ok'], paused: ['Paused', 'warn'], ended: ['Ended', ''] };
-const recurNext = (d, every) => { const t = parseLocal(d, '12:00'); if (every === 'week') t.setDate(t.getDate() + 7); else if (every === 'biweek') t.setDate(t.getDate() + 14); else t.setMonth(t.getMonth() + ({ quarter: 3, halfyear: 6, year: 12 }[every] || 1)); return ymd(t); };
-const recTotal = r => totalOf(r.items || []);
-// Crea las facturas que se deben. En la nube lo hace el servidor (opsboss_recurring_run), sin duplicados.
-let payRecurBusy = false, payRecurAt = 0;
-async function payRecurRun(force) {
-  payInit(); if (!payCan() || payRecurBusy) return 0;
-  if (!force && Date.now() - payRecurAt < 10 * 6e4) return 0;
-  payRecurBusy = true; payRecurAt = Date.now();
-  try {
-    if (cloud.on) { await sync(); const { data, error } = await cloud.sb.rpc('opsboss_recurring_run'); if (error) throw error; return num(data && data.made); }
-    const today = ymd(new Date()); let made = 0;
-    for (const r of db.recurring) {
-      for (let i = 0; i < 12 && r.status === 'active' && r.next && r.next <= today; i++) {
-        if (num(r.endAfter) > 0 && num(r.count) >= num(r.endAfter)) { r.status = 'ended'; break; }
-        if (r.endDate && r.next > r.endDate) { r.status = 'ended'; break; }
-        const inv = createInvoice({ customerId: r.customerId, division: r.division, items: JSON.parse(JSON.stringify(r.items || [])), note: r.notes });
-        Object.assign(inv, { createdAt: r.next + 'T12:00:00.000Z', due: ymd(addDays(parseLocal(r.next, '12:00'), num(r.dueDays) || 15)), recurringId: r.id, period: r.next, status: asBool(r.autoSend) ? 'sent' : 'draft' });
-        r.count = num(r.count) + 1; r.last = r.next; r.lastInvoiceId = inv.id; r.next = recurNext(r.next, r.every); made++;
-      }
+function compactRole(){return cloud.on&&['sales','sub'].includes(cloud.role)}
+function fieldAccess(k){return (cloud.perms||['projects','calendar','photos']).includes(k)}
+function myWorkRows(){
+  const t=cloud.techId;
+  if(!t||!compactRole())return [];
+  return isSales()?db.leads.filter(l=>l.owner===t&&!l.archived):
+    db.jobs.filter(j=>!j.archived&&Array.isArray(j.techIds)&&j.techIds.includes(t)).sort((a,b)=>String(a.start||'z').localeCompare(String(b.start||'z')));
+}
+function pickerCustomers(){
+  if(!isSales())return db.customers;
+  const ids=new Set(myWorkRows().map(l=>l.customerId));
+  return db.customers.filter(c=>ids.has(c.id));
+}
+let workFilter={key:'',tab:'all',q:''};
+function repReport(rows){
+  const open=rows.filter(r=>workFlags(r).open),won=rows.filter(r=>workFlags(r).won),lost=rows.length-open.length-won.length;
+  const services=new Map();
+  for(const r of rows){
+    const key=scheduleService(r)||'other',entry=services.get(key)||{open:0,won:0,value:0,lost:0};
+    if(workFlags(r).open){entry.open++;entry.value+=num(r.value)}
+    else if(workFlags(r).won)entry.won++;else entry.lost++;
+    services.set(key,entry);
+  }
+  return head('My reports','All dates · currently assigned deals','<a class="btn primary" href="#/salesRank">Sales ranking</a> <a class="btn" href="#/leads">My leads</a>')+
+    `<div class="grid g4 mb">${kpi('Open deals',open.length,money(sumBy(open,r=>r.value))+' pipeline')+kpi('Won',won.length,money(sumBy(won,r=>r.value))+' won')+kpi('Lost',lost,'Closed without a sale')+kpi('Close rate',won.length+lost?pct2(won.length/(won.length+lost)):'—','Won ÷ closed deals')}</div>
+    <div class="card card-b"><h3>My pipeline by service</h3>${[...services].map(([key,x])=>`<div class="dealLine"><div><b>${esc(projectServices[key]||'Other')}</b><div class="small muted">${x.open} open · ${x.won} won · ${x.lost} lost</div></div><strong>${money(x.value)} open</strong></div>`).join('')||'No assignments yet.'}</div>`;
+}
+function repPortalLink(){
+  if(!isSales()||!cloud.techId||cloud.company?.home!==true||cloud.acting?.id&&cloud.acting.id!==cloud.company.id||!compactAllowed('pipeline')||!roleAllowList()?.includes('estimates'))return '';
+  return `<a class="btn" href="${esc(NEXIS_ROI)}" target="_blank" rel="noopener noreferrer">Nexis proposals ↗</a>`;
+}
+function repWhen(r){
+  return [r.next,repFollow(r)?.due].filter(Boolean).map(v=>String(v).slice(0,10)).sort()[0]||'';
+}
+function repVisits(rows){
+  if(!compactAllowed('schedule')||!cloud.techId)return [];
+  const ids=new Set(rows.map(r=>r.id));
+  return (db.appts||[]).filter(a=>ids.has(a.leadId)&&a.status==='booked'&&(!a.techId||a.techId===cloud.techId)&&Number.isFinite(Date.parse(a.start))).sort((a,b)=>Date.parse(a.start)-Date.parse(b.start));
+}
+function repStart(rows){
+  const now=new Date(),today=ymd(now),visits=repVisits(rows).filter(a=>ymd(new Date(a.start))===today);
+  const next=visits.find(a=>Date.parse(a.start)>=now.getTime()),r=next&&rows.find(l=>l.id===next.leadId);
+  const open=rows.filter(l=>workFlags(l).open);
+  return `<section class="repStart card card-b mb"><div class="repMetrics"><div><span>Open pipeline</span><strong>${money(sumBy(open,l=>l.value))}</strong></div>
+    ${compactAllowed('schedule')?`<a href="#/schedule"><span>Visits today</span><strong>${visits.length} ›</strong></a>`:''}
+    ${compactAllowed('mycomm')?'<a href="#/mycomm"><span>My commissions</span><strong>View ›</strong></a>':''}</div>
+    ${r&&compactAllowed('deal')?`<a class="repVisit" href="#/deal/${esc(r.id)}">Next visit · ${esc(fTime(next.start))} · ${esc(cust(r.customerId).name||r.title)} →</a>`:''}</section>`;
+}
+function repRecord(r){
+  const id=esc(r.id),next=repVisits([r]).find(a=>Date.parse(a.start)>=Date.now()),pics=(r.docs||[]).filter(d=>d.type?.startsWith('image/'));
+  return `<div class="repExtra">
+    ${next?`<a class="repVisit" href="#/schedule">Next visit · ${esc(fDay(next.start))} · ${esc(fTime(next.start))} →</a>`:''}
+    ${repPortalLink()&&r.nexisQuoteId?`<div class="dealLine"><b>Nexis proposal · ${esc(r.nexisQuoteStatus||'Linked')}</b><strong>${money2(r.nexisQuoteAmount??r.value)}</strong></div>`:''}
+    ${repPortalLink()}
+    <details><summary>Photos · ${pics.length}</summary>
+    <label class="btn" role="button" tabindex="0">Choose photos<input type="file" accept="image/*" multiple hidden data-doc-upload="lead" data-id="${id}"></label>
+    ${pics.map(d=>`<button class="linkbtn" data-act="docOpen" data-kind="lead" data-id="${id}" data-doc="${esc(d.id)}">${esc(d.name)}</button>`).join('')}</details>
+    <details><summary>My communications</summary>${conversationPanel(cust(r.customerId),r,true)}</details>
+    <details><summary>My recent updates</summary>${(r.history||[]).filter(h=>h.repId===cloud.techId).slice(0,10).map(h=>`<p class="small"><b>${esc(fDT(h.ts))}</b><br>${esc(h.text)}</p>`).join('')||'No updates yet.'}</details></div>`;
+}
+ACT.repUpdate=el=>{
+  const r=myWorkRows().find(x=>x.id===el.dataset.id);
+  if(!isSales()||!r||!compactAllowed('pipeline'))return;
+  const rep=cloud.techId,company=cloud.company?.id,original=r.next||'',today=ymd(new Date());
+  const log={note:'Note',call:'Call',text:'Text',email:'Email'};
+  form({title:'Follow-up · '+esc(cust(r.customerId).name||r.title),saveLabel:'Save update',fields:[
+    {k:'kind',label:'Log activity',type:'select',options:Object.entries(log)},
+    {k:'message',type:'textarea',label:'What happened?',full:true},
+    ...(workFlags(r).open?[{k:'next',type:'date',label:'Next follow-up',value:original,full:true},{type:'html',html:`<div class="f full row">${[0,1,3,7].map((n,i)=>`<button type="button" class="btn sm" data-days="${n}">${['Today','Tomorrow','+3 days','+1 week'][i]}</button>`).join('')}</div>`}]:[])],
+    mount(bg){$$('[data-days]',bg).forEach(b=>b.onclick=()=>{$('[name=next]',bg).value=ymd(addDays(parseLocal(today),Number(b.dataset.days)))})},
+    onSave(v){
+      if(!isSales()||rep!==cloud.techId||company!==cloud.company?.id||!compactAllowed('pipeline')||!myWorkRows().includes(r)||(r.next||'')!==original){toast('Assignment or follow-up changed. Reopen the deal.');return false}
+      const change=v.next!==undefined&&v.next!==original;
+      if(change&&(!workFlags(r).open||v.next&&v.next<today)){toast('Choose today or a future date.');return false}
+      if(!change&&!v.message){toast('Add a note or change the follow-up date.');return false}
+      if(change)r.next=v.next;
+      const text=[v.message?(log[v.kind]||'Note')+' · '+v.message:'',change?(v.next?'Follow up · '+v.next:'Follow-up date removed'):''].filter(Boolean).join(' · ');
+      r.history=[{ts:iso(new Date()),by:me(),repId:rep,text},...(r.history||[])].slice(0,120);
+      toast('Update saved');
+    }});
+};
+function repCommissionList(owed,paid){
+  const group=(label,rows,k)=>`<section class="card card-b mb"><div class="workLine"><h3>${label} · ${rows.length}</h3><strong>${money2(sumBy(rows,c=>c.amount))}</strong></div>
+    ${rows.slice().sort((a,b)=>String(b[k]||'').localeCompare(String(a[k]||''))).map(c=>`<div class="dealLine"><div><b>${esc(c.customer||c.title||c.number||'Project')}</b><div class="small muted">${esc([c.number,c[k]&&String(c[k]).slice(0,10),k==='paidAt'&&c.payMethod,k==='paidAt'&&c.payRef].filter(Boolean).join(' · '))}</div></div><strong>${money2(c.amount)}</strong></div>`).join('')||'<p class="muted">No commissions in this group.</p>'}</section>`;
+  return group('Owed to you',owed,'approvedAt')+group('Paid to you',paid,'paidAt');
+}
+function repFollow(r){
+  return isSales()&&r.owner===cloud.techId&&leadTasks(r).find(t=>!t.done&&!t.archived&&t.assignee===cloud.techId&&t.followKey);
+}
+function workFlags(r){
+  const today=ymd(new Date());
+  if(isSales()){
+    const status=leadCat(r), open=!['won','lost'].includes(status);
+    const next=repWhen(r);return {all:true,focus:open&&(!next||next<=today),open,due:!!(open&&next&&next<=today),late:!!(open&&next&&next<today),today:open&&next===today,missing:open&&!next,won:status==='won',lost:status==='lost'};
+  }
+  const active=crewActive(r);
+  const returned=active&&r.crewReview?.state==="returned";
+  return {all:true,focus:!!(returned||(active&&r.start&&ymd(new Date(r.start))===today)),returned,review:active&&r.crewReview?.state==="sent",finished:r.status==="completed"||!!r.ops?.closed,today:!!(active&&r.start&&ymd(new Date(r.start))===today),active,
+    photos:!!(active&&compactAllowed('photos')&&((p)=>p.missing||p.pending)(crewPhotos(r)))};
+}
+function filterWork(){
+  const q=workFilter.q.trim().toLowerCase(), digits=q.replace(/\D/g,'');
+  const rows=new Map(myWorkRows().map(r=>[r.id,r]));
+  let n=0;
+  $$('.compactCards article[data-work]').forEach(card=>{
+    const r=rows.get(card.dataset.work),c=r&&cust(r.customerId);
+    const match=r&&workFlags(r)[workFilter.tab]&&([c?.name,r.title,r.division,...(isSales()?[c?.phone,c?.email,c?.city,c?.address,c?.zip,leadStageName(r)]:[r.number,...(compactAllowed('job')?[c?.address,c?.city,c?.zip]:[])])].join(' ').toLowerCase().includes(q)||
+      (isSales()&&digits.length>=3&&String(c?.phone||'').replace(/\D/g,'').includes(digits)));
+    card.hidden=!match;if(match)n++;
+  });
+  $$('.workFilters button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.filter===workFilter.tab)));
+  $('#assignedCount').textContent=n+(n===1?' result':' results');
+  $('#workEmpty').hidden=!!n;
+}
+document.addEventListener('input',e=>{
+  if(e.target.id==='assignedSearch'&&compactRole()){workFilter.q=e.target.value;filterWork();}
+});
+ACT.workFilter=el=>{
+  if(!compactRole()||!$('#assignedSearch'))return;
+  workFilter.tab=el.dataset.filter;
+  if(el.dataset.reset){workFilter.q='';$('#assignedSearch').value='';}
+  filterWork();
+};
+function calendarLink(){
+  return `<div class="card mb"><div class="card-b" id="personalGoogle">${cloud.on?'Checking Google Calendar…':'Sign in to connect Google Calendar'}</div></div>`;
+}
+async function personalGoogle(){
+  const box=$('#personalGoogle'),tid=cloud.techId;
+  if(!box||!cloud.on)return;
+  const valid=()=>box===$('#personalGoogle')&&tid===cloud.techId;
+  try{
+    const s=await gcalCall('status');
+    if(!valid())return;
+    if(!s.configured){box.textContent='Google Calendar is not configured. Contact your administrator.';return}
+    if(!s.connected){
+      box.innerHTML=`<button class="btn primary" data-act="gcalConnect">${ico('google')} Connect Google Calendar</button><p class="small muted">Sync assigned visits and projects and show your busy times.</p>`;
+      return;
     }
-    if (made) save();
-    return made;
-  } catch (e) { toast('Recurring invoices: ' + (e.message || e)); return 0; } finally { payRecurBusy = false; }
+    box.innerHTML=`<div class="row" style="flex-wrap:wrap"><b>Google Calendar · ${esc(s.googleEmail||'Connected')}</b><button class="btn" data-act="personalSync">Sync now</button><button class="btn ghost" data-act="gcalDisconnect">Disconnect</button></div><div class="small muted">${s.lastError?esc(s.lastError):s.lastSync?'Last sync '+esc(new Date(s.lastSync).toLocaleString()):'Connected'}${!tid?' · Ask an admin to link your Team profile.':''}</div>`;
+    if(!tid||!['calendar','schedule'].includes(navParse(location.hash).r))return;
+    const [start,end]=compactRole()?[sod(new Date()),addDays(sod(new Date()),14)]:navParse(location.hash).r==='calendar'?calRange(CALV()):[sod(new Date()),addDays(sod(new Date()),7)];
+    const result=await gcalCall('busy',{from:iso(start),to:iso(end)});
+    const times=result.busy?.[tid]||[];
+    if(valid()&&times.length)box.insertAdjacentHTML('beforeend',`<details class="mt"><summary>My Google busy times (${times.length})</summary>${times.map(b=>`<div class="list-item">${esc(new Date(b.start).toLocaleString())} – ${esc(new Date(b.end).toLocaleString())}</div>`).join('')}</details>`);
+  }catch(err){if(valid())box.insertAdjacentHTML('beforeend','<div class="small">Google Calendar unavailable · '+esc(err.message)+' <button class="btn sm" data-act="retryCalendar">Retry</button></div>')}
 }
-function payRecurAuto() { if (payCan() && (db.recurring || []).some(r => r.status === 'active' && r.next && r.next <= ymd(new Date()))) setTimeout(() => payRecurRun().then(n => { if (n) { toast(`${n} recurring invoice${n === 1 ? '' : 's'} created`); render(); } }), 0); }
-ROUTES.recurring = () => {
-  payInit(); if (!payCan()) return noRight('Recurring invoices'); payRecurAuto();
-  const L = [...db.recurring].sort((a, b) => String(a.next || '9').localeCompare(String(b.next || '9'))), act = L.filter(r => r.status === 'active');
-  const mrr = act.reduce((s, r) => s + recTotal(r) * ({ week: 52 / 12, biweek: 26 / 12, month: 1, quarter: 1 / 3, halfyear: 1 / 6, year: 1 / 12 }[r.every] || 1), 0);
-  return payNav('recurring') + head('Recurring invoices', 'Invoices that create themselves on a schedule', `<button class="btn" data-act="recRun">${ico('repeat')} Run now</button><button class="btn primary" data-act="recEdit">＋ Recurring invoice</button>`) +
-  `<div class="grid g3 mb">${kpi('Active schedules', act.length)}${kpi('Monthly recurring (est.)', money(mrr))}${kpi('Due in 7 days', act.filter(r => r.next <= ymd(addDays(new Date(), 7))).length)}</div>
-  <div class="card"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Customer</th><th>Repeats</th><th class="right">Amount</th><th>Next invoice</th><th>Sent</th><th>Status</th><th></th></tr></thead><tbody>
-  ${L.map(r => `<tr><td class="b">${esc(r.name || 'Recurring invoice')}</td><td>${custLink(r.customerId)}</td><td>${esc((EVERY.find(e => e[0] === r.every) || EVERY[2])[1])}</td><td class="right">${money2(recTotal(r))}</td>
-    <td>${r.status === 'active' ? fDate(parseLocal(r.next)) : '—'}</td><td>${num(r.count)}${num(r.endAfter) ? ' / ' + num(r.endAfter) : ''}${r.lastInvoiceId ? ` · <a href="#/invoice/${r.lastInvoiceId}">last</a>` : ''}</td><td>${pill(REC_ST, r.status)}</td>
-    <td class="right"><button class="btn sm" data-act="recEdit" data-id="${r.id}">Edit</button>${r.status !== 'ended' ? `<button class="btn sm" data-act="recToggle" data-id="${r.id}">${r.status === 'active' ? 'Pause' : 'Resume'}</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="8"><div class="empty">No recurring invoices yet. Create one for maintenance plans, rentals or monthly service.</div></td></tr>'}
-  </tbody></table></div></div>`;
+ACT.retryCalendar=()=>render();
+ACT.personalSync=async el=>{
+  el.disabled=true;
+  try{await gcalCall('sync');gcalState=null;gcalBusy.key='';render()}
+  catch(err){toast(err.message);el.disabled=false}
 };
-function recModal(r) {
-  payInit(); const isNew = !r;
-  r = r || { name: '', customerId: (db.customers[0] || {}).id, every: 'month', next: ymd(new Date()), items: [], dueDays: db.settings.pay.dueDays, endAfter: 0, endDate: '', autoSend: false, status: 'active', division: state.div !== 'all' ? state.div : 'hvac' };
-  form({ title: isNew ? 'New recurring invoice' : 'Edit recurring invoice', wide: true, fields: [
-    { k: 'name', label: 'Name', value: r.name, required: true, ph: 'Monthly maintenance' }, { k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: r.customerId },
-    { k: 'every', label: 'Repeats', type: 'select', options: EVERY, value: r.every }, { k: 'next', label: isNew ? 'First invoice on' : 'Next invoice on', type: 'date', value: r.next },
-    { k: 'tpl', label: 'Fill lines from a template', type: 'select', options: [['', '—'], ...db.invtpls.map(t => [t.id, t.name])], value: '' }, { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: r.division },
-    { k: 'items', label: 'Line items', type: 'textarea', value: itemsToText(r.items), full: true }, { type: 'html', html: ITEMS_HINT },
-    { k: 'dueDays', label: 'Due (days after issue)', type: 'number', value: r.dueDays }, { k: 'autoSend', label: 'Mark as sent automatically', type: 'select', options: yesNo, value: asBool(r.autoSend) ? '1' : '0' },
-    { k: 'endAfter', label: 'End after (invoices, 0 = never)', type: 'number', value: r.endAfter }, { k: 'endDate', label: 'Or end on', type: 'date', value: r.endDate || '' },
-    { k: 'notes', label: 'Notes on each invoice', type: 'textarea', value: r.notes || '', full: true }],
-    extraFoot: isNew ? '' : '<button class="btn danger" id="recDel" style="margin-right:auto">Delete</button>',
-    onSave(v) {
-      const tpl = db.invtpls.find(t => t.id === v.tpl), items = tpl ? JSON.parse(JSON.stringify(tpl.items)) : textToItems(v.items);
-      if (!items.length) { toast('Add at least one line item'); return false; }
-      if (!v.next) { toast('Pick the date of the first invoice'); return false; }
-      const o = { name: v.name, customerId: v.customerId, every: v.every, next: v.next, division: v.division, items, dueDays: num(v.dueDays) || 15, autoSend: v.autoSend === '1', endAfter: Math.max(0, Math.round(num(v.endAfter))), endDate: v.endDate, notes: v.notes };
-      if (isNew) { db.recurring.unshift({ id: uid(), ...o, status: 'active', count: 0, createdAt: iso(new Date()) }); log(`Recurring invoice “${o.name}” created for ${cust(o.customerId).name}`); }
-      else Object.assign(r, o, r.status === 'ended' && (!o.endAfter || num(r.count) < o.endAfter) ? { status: 'active' } : {});
-      setTimeout(() => payRecurRun(true).then(n => { if (n) { toast(`${n} invoice${n === 1 ? '' : 's'} created`); render(); } }), 50);
-    } });
-  if (!isNew) $('#recDel').onclick = () => { $('.modal-bg:last-child').remove(); confirmDlg('Delete this recurring schedule? Invoices already created stay.', () => { db.recurring = db.recurring.filter(x => x.id !== r.id); }); };
+function workCalendar(){
+  const days=Array.from({length:14},(_,i)=>ymd(addDays(new Date(),i)));
+  return head('My calendar','Next 14 days','<a href="#/integrations" class="btn">Calendar settings</a>')+calendarLink()+
+    (days.map(day=>{
+      const items=mobileAgenda(day);
+      return items.length?`<div class="card mb"><div class="card-h"><b>${esc(fDate(parseLocal(day)))}</b></div>${items.map(a=>`<div class="list-item">${esc(new Date(a.start).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))} · ${(isSales()&&a.href.startsWith("#/deal/")||!isSales()&&a.href.startsWith("#/job/"))?`<a href="${esc(a.href)}">${esc(a.label)} ↗</a>`:esc(a.label)}</div>`).join('')}</div>`:'';
+    }).join('')||'<div class="empty">Nothing scheduled in the next 14 days</div>');
 }
+function compactTabs(){
+  const tabs=isSales()?[['leads','Leads','pipeline'],['mycomm','Commissions','dollar'],['reports','Reports','chart']]:[['home',fieldAccess('projects')?'Projects':'My work','briefcase']];
+  if(compactAllowed("schedule"))tabs.splice(1,0,["schedule","Calendar","calendar"]);
+  return tabs.filter(([r])=>!(ROLE_DENY[cloud.role]||[]).includes(r)).concat([['integrations','Settings','settings']]);
+}
+function compactAllowed(r){
+  if(r==='salesRank')return isSales();
+  if(r==='reminders')return true;
+  if((ROLE_DENY[cloud.role]||[]).includes(r))return false;
+  if(r==='calendar')return compactAllowed('schedule');
+  if(r==='schedule')return isSales()||fieldAccess('calendar');
+  if(['home','integrations','mywork'].includes(r))return true;
+  return isSales()?['leads','deal','pipeline','mycomm','reports'].includes(r)&&!(r==='deal'&&ROLE_DENY.sales?.includes('pipeline')):
+  (['job','jobs'].includes(r)&&fieldAccess('projects'))||(r==='photos'&&fieldAccess('photos'));
+}
+function compactNav(){
+  const links=compactTabs().map(([r,label,ic])=>`<a href="#/${r}" class="${(navParse(location.hash).r===r||(r==="home"&&["job","photos","jobs"].includes(navParse(location.hash).r))||(r==='leads'&&['home','pipeline','deal','mywork'].includes(navParse(location.hash).r)))?'active on':''}">${ico(ic)}<span>${label}</span></a>`).join('');
+  const rank=isSales()?'<a href="#/salesRank">'+ico('chart')+'<span>Sales ranking</span></a>':'';
+  $('#nav').innerHTML=links+rank;$('#tabbar').innerHTML=links;
+}
+function crewActive(j){return !j.ops?.closed&&!['completed','cancelled','canceled'].includes(j.status)}
+function crewJob(id,perm='job'){
+  if(!compactRole()||cloud.role!=='sub'||!compactAllowed(perm))return;
+  return myWorkRows().find(j=>j.id===id);
+}
+function crewPacks(j){
+  const survey=j.jobTypes?.includes('Site survey');
+  if(survey&&j.jobTypes.length===1)return ['survey'];
+  return photoPacksFor(j).filter(k=>k!=='survey'||survey||!PHOTO_PACKS[j.division]);
+}
+function crewPhotos(j){
+  const packs=crewPacks(j),stats=packs.map(k=>photoStatus(j,k));
+  const pending=(j.reqPhotos||[]).filter(s=>s.pending).length;
+  const total=sumBy(stats,s=>s.required),missing=sumBy(stats,s=>s.missing.length);
+  return {packs,pending,total,missing,done:total-missing};
+}
+function crewUpdate(j,text){
+  (j.history||=[]).unshift({ts:iso(new Date()),by:me(),text,crewId:cloud.techId});
+}
+function crewSubmitOK(j){
+  if(!crewActive(j)||['sent','accepted'].includes(j.crewReview?.state))return false;
+  const p=crewPhotos(j);
+  return !p.pending&&!p.missing;
+}
+ACT.crewFinish=el=>{
+  const j=crewJob(el.dataset.id),techId=cloud.techId;
+  if(!j||!crewSubmitOK(j))return;
+  form({title:'Complete assigned work',saveLabel:'Send to office',fields:[
+    {type:'html',html:'<p class="f full">Confirm your assigned work is finished. The office will review it before closing the project.</p>'},
+    {type:'html',html:fieldChecks(j).map(x=>'<label class="check f full"><input type="checkbox" data-verify> '+esc(x)+'</label>').join('')},
+    {k:'message',type:'textarea',label:'Completion notes',required:true,full:true}
+  ],onSave(v,bg){
+    if(bg.querySelector('[data-verify]:not(:checked)')){toast('Complete the checklist before submitting');return false}
+    if(techId!==cloud.techId||crewJob(j.id)!==j||!crewSubmitOK(j)){toast('Assignment or photo status changed. Reopen the project.');return false}
+    j.crewReview={state:'sent',at:iso(new Date()),techId,message:v.message};
+    crewUpdate(j,'Checklist confirmed · '+fieldChecks(j).join(' / ')+' · Ready for review · '+v.message);toast('Submitted for office review');
+  }});
+};
+function crewOffice(j){
+  const review=j.crewReview,edit=canPlanStage(j);
+  return `<section class="card mt"><div class="card-h"><h3>Crew instructions</h3></div><div class="card-b">
+  <p class="small muted">Visible to assigned contractors with project access. Keep private information in Private notes.</p>
+  ${edit?`<textarea class="inp" rows="3" aria-label="Crew instructions" data-act-input="crewBrief" data-id="${esc(j.id)}">${esc(j.crewBrief||'')}</textarea>`:`<p>${esc(j.crewBrief||'—')}</p>`}
+  ${requestBox(j,true)}${review?`<div class="crewNotice"><b>${review.state==='sent'?'Submitted for review':review.state==='accepted'?'Field work accepted':'Corrections requested'} · ${esc(fDT(review.at))}</b><p>${esc(review.message)}</p>
+  ${review.state==='sent'&&edit?`<button class="btn sm" data-act="crewAccept" data-id="${esc(j.id)}">Accept field work</button> <button class="btn sm" data-act="crewReturn" data-id="${esc(j.id)}">Request corrections</button>`:''}</div>`:''}
+  <details><summary>Field updates</summary>${(j.history||[]).filter(h=>h.crewId).map(h=>`<p class="small">${esc(fDT(h.ts))} · ${esc(techName(h.crewId)||h.by)}<br>${esc(h.text)}</p>`).join('')||'No updates yet.'}</details></div></section>`;
+}
+function crewManager(id){
+  const j=byId('jobs',id);
+  return j&&routeAllowed('job')&&!compactRole()&&canPlanStage(projInit(j))?j:null;
+}
+INPUT.crewBrief=el=>{
+  const j=crewManager(el.dataset.id);if(!j)return;
+  j.crewBrief=el.value.trim();save();toast('Crew instructions updated');
+};
+ACT.crewAccept=el=>{
+  const j=crewManager(el.dataset.id),prev=j?.crewReview;if(prev?.state!=='sent')return;
+  confirmDlg('Accept this field work? Project closure and payments remain separate.',()=>{
+    if(crewManager(j.id)!==j||j.crewReview!==prev)return;
+    const p=crewPhotos(j);if(p.pending||p.missing){toast('Review outstanding photos first');return}
+    j.crewReview={...prev,state:'accepted',acceptedBy:me(),acceptedAt:iso(new Date())};
+    hist(j,'Field work accepted');
+  });
+};
+ACT.crewReturn=el=>{
+  const j=crewManager(el.dataset.id),prev=j?.crewReview;if(prev?.state!=='sent')return;
+  form({title:'Request corrections',saveLabel:'Return to crew',fields:[{k:'message',type:'textarea',required:true,full:true,label:'What needs to be corrected? Visible to assigned crew.'}],onSave(v){
+    if(crewManager(j.id)!==j||j.crewReview!==prev)return false;
+    j.crewReview={state:'returned',at:iso(new Date()),message:v.message};hist(j,'Corrections requested · '+v.message);
+  }});
+};
+function crewCard(j,detail){
+  const projects=compactAllowed('job'),photos=compactAllowed('photos'),active=crewActive(j),id=esc(j.id),c=cust(j.customerId),p=crewPhotos(j);
+  const addr=projects?[c.address,c.city,c.zip].filter(Boolean).join(', '):'';
+  const accepted=active&&j.crewReview?.state==='accepted',sent=active&&j.crewReview?.state==='sent',returned=active&&j.crewReview?.state==='returned';
+  const date=j.start?fDay(j.start)+' · '+fTime(j.start):'Not scheduled';
+  const link='#/'+(projects?'job':'photos')+'/'+id;
+  const pack=state.tabs.ppack?.[j.id]?photoPackOf(j):p.packs.find(k=>photoStatus(j,k).missing.length)||p.packs[0]||photoPackOf(j),st=photos&&photoStatus(j,pack);
+  const photo=(req,label,gallery=false)=>`<label class="btn workPhoto" tabindex="0" role="button">${esc(label)}<input hidden type="file" accept="image/*" ${gallery?'multiple':'capture="environment"'} data-job="${id}" data-act-input="reqPhoto" data-pack="${esc(pack)}" data-req="${esc(req)}"></label>`;
+  const missing=p.missing+p.pending;
+  const status=accepted?'Accepted':sent?'In review':returned?'Corrections':j.ops?.closed?'Closed':JOB_ST[j.status]?.[0]||'Assigned';
+  return `<article class="card crewCard ${detail?'crewDetail':''}" data-work="${id}"><div class="card-b">
+  <div class="workLine"><span class="workTag ${returned?'urgent':sent?'success':''}">${esc(status)}</span><b>${esc(date)}</b></div>
+  <h3><a href="${link}">${esc(c.name||j.title||j.number)}</a></h3>
+  <div class="workMeta">${esc([j.number,j.title].filter(Boolean).join(' · '))}</div>
+  ${addr?`<a class="workMap" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}" target="_blank" rel="noopener noreferrer">${ico('pin')}${esc(addr)} ↗</a>`:''}
+  ${projects&&returned?`<div class="crewNotice"><b>Corrections requested</b><p>${esc(j.crewReview.message)}</p></div>`:''}
+  ${projects&&j.crewBrief?`<section class="crewNotice"><b>Instructions from the office</b><p>${esc(j.crewBrief)}</p></section>`:''}
+  ${projects&&detail?fieldKit(j):""}${photos?`<section class="workProgress"><div class="workLine"><b>Required photos</b><span>${p.done} of ${p.total}</span></div>
+    ${p.total?`<progress aria-label="Required photos" max="${p.total}" value="${p.done}"></progress>`:''}
+    ${p.pending?`<button class="btn sm" data-act="uqRetry">${p.pending} pending · Retry upload</button>`:''}
+    ${detail?`${photoPacksFor(j).length>1?photoPackTabs(j,pack):''}
+    ${active&&st.missing.length?photo(st.missing[0].id,'Take photo · '+st.missing[0].label)+photo(st.missing[0].id,'Choose this photo from gallery',true):''}
+    <details><summary>${esc(PHOTO_PACKS[pack])} · ${st.missing.length} required left</summary>${st.reqs.map(q=>{
+      const label=(st.shots.some(s=>s.reqId===q.id)?'✓ ':q.required?'':'Optional · ')+q.label;
+      return active?photo(q.id,label):`<p>${esc(label)}</p>`}).join('')}</details>
+    ${active?`<div class="crewActions">${photo('extra-shot','Extra photo')}${photo('extra-shot','From gallery',true)}</div>`:''}`:''}</section>`:''}
+  ${detail?`${projects?`<section class="crewActions">${active?`<button class="btn" data-act="fieldNote" data-id="${id}">Add note</button>`:''}
+    ${active&&!sent&&!accepted?`<button class="btn primary" data-act="crewFinish" data-id="${id}" ${missing?'disabled':''}>${serviceVisit(j)||j.jobTypes?.includes("Site survey")?"Complete work":"Complete installation"}</button>`:''}</section>
+    ${accepted?'<p class="small">Office accepted your field work.</p>':sent?'<p class="small">Work submitted. Waiting for office review.</p>':active&&missing?`<p class="small muted">${photos?'Finish required photos and uploads before submitting.':'Ask the office to review outstanding photo requirements.'}</p>`:''}
+    <details><summary>My updates</summary>${(j.history||[]).filter(h=>h.crewId===cloud.techId).map(h=>`<p class="small">${esc(fDT(h.ts))} · ${esc(h.text)}</p>`).join('')||'No updates yet.'}</details>`:''}`:
+    `<div class="crewActions"><a class="btn primary" href="${link}">${projects?'Open project':'Open photos'} →</a>${projects&&active?`<button class="btn" data-act="fieldNote" data-id="${id}">Add note</button>`:''}</div>`}
+  </div></article>`;
+}
+function myWorkCard(r,detail=false){
+  if(!isSales())return crewCard(r,detail);
+  const sales=isSales(), c=cust(r.customerId)||{}, id=esc(r.id), phone=String(c.phone||'').replace(/[^+0-9]/g,'');
+  const addr=[c.address,c.city,c.zip].filter(Boolean).join(', ');
 
-/* ─── Invoice templates ─── */
-ROUTES.invtpls = () => {
-  payInit(); if (!payCan()) return noRight('Invoice templates');
-  return payNav('invtpls') + head('Invoice templates', 'Reusable line items, notes and terms', `<button class="btn primary" data-act="tplEdit">＋ Template</button>`) +
-  `<div class="grid g3">${db.invtpls.map(t => `<div class="card"><div class="card-b"><div class="b">${esc(t.name)}</div><div class="small muted mb">${(t.items || []).length} line${(t.items || []).length === 1 ? '' : 's'} · ${money2(totalOf(t.items || []))} · due in ${num(t.dueDays) || 15} days</div>
-    <div class="small">${(t.items || []).slice(0, 4).map(i => esc(i.name)).join('<br>')}</div>
-    <div class="row mt"><button class="btn sm primary" data-act="tplUse" data-id="${t.id}">Use</button><button class="btn sm" data-act="tplEdit" data-id="${t.id}">Edit</button></div></div></div>`).join('') || '<div class="card"><div class="empty">No templates yet. Save one from any invoice (“Save as template”) or create it here.</div></div>'}</div>`;
-};
-function tplModal(t, fromItems) {
-  payInit(); const isNew = !t; t = t || { name: '', items: fromItems || [], dueDays: db.settings.pay.dueDays, notes: '' };
-  form({ title: isNew ? 'New invoice template' : 'Edit template', wide: true, fields: [{ k: 'name', label: 'Template name', value: t.name, required: true, full: true },
-    { k: 'items', label: 'Line items', type: 'textarea', value: itemsToText(t.items), full: true }, { type: 'html', html: ITEMS_HINT },
-    { k: 'dueDays', label: 'Due (days)', type: 'number', value: t.dueDays }, { k: 'notes', label: 'Notes / terms', type: 'textarea', value: t.notes || '', full: true }],
-    extraFoot: isNew ? '' : '<button class="btn danger" id="tplDel" style="margin-right:auto">Delete</button>',
-    onSave(v) { const items = fromItems && isNew && v.items === itemsToText(fromItems) ? JSON.parse(JSON.stringify(fromItems)) : textToItems(v.items); if (!items.length) { toast('Add at least one line item'); return false; }
-      const o = { name: v.name, items, dueDays: num(v.dueDays) || 15, notes: v.notes };
-      if (isNew) db.invtpls.unshift({ id: uid(), ...o, createdAt: iso(new Date()) }); else Object.assign(t, o); toast('Template saved'); } });
-  if (!isNew) $('#tplDel').onclick = () => { $('.modal-bg:last-child').remove(); confirmDlg('Delete this template?', () => { db.invtpls = db.invtpls.filter(x => x.id !== t.id); }); };
-}
-// Botones extra en la factura: guardar como plantilla, cupón, tarjeta de regalo.
-{ const _inv = ROUTES.invoice; ROUTES.invoice = id => {
-  const html = _inv(id), i = db.invoices.find(x => x.id === id); if (!i || !payCan()) return html; payInit();
-  const st = invStatus(i), extra = `<div class="row mb pay-invx"><button class="btn sm" data-act="tplFromInv" data-id="${i.id}">${ico('file')} Save as template</button>${!i.payments.length && st !== 'void' ? `<button class="btn sm" data-act="invCoupon" data-id="${i.id}">${ico('tag')} Apply coupon</button>` : ''}${invBal(i) > 0.009 && st !== 'void' && st !== 'draft' ? `<button class="btn sm" data-act="invGift" data-id="${i.id}">${ico('gift')} Redeem gift card</button>` : ''}${i.orderId ? `<a class="btn sm" href="#/orders">${ico('box')} Order</a>` : ''}</div>`;
-  const k = html.indexOf('<div id="portalInfo"'); return k > 0 ? html.slice(0, k) + extra + html.slice(k) : html + extra;
-}; }
+  const flags=workFlags(r),day=r.start&&new Date(r.start);
+  const when=day?day.toLocaleString('en-US',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'Unscheduled';
+  const pending=repFollow(r),next=sales?repWhen(r):r.next;
+  const due=flags.due?(String(next).slice(0,10)===ymd(new Date())?'Due today':'Overdue'):'';
+  const actionTitle=sales?due||leadStageName(r):flags.today?'Today':String(r.status||'').replaceAll('_',' ');
 
-/* ─── Documents & contracts ─── */
-const DOC_ST = { draft: ['Draft', ''], sent: ['Sent', 'info'], viewed: ['Viewed', 'warn'], signed: ['Signed', 'ok'], declined: ['Declined', 'bad'], void: ['Void', ''] };
-const DOC_VARS = [['customer', 'Customer name'], ['first_name', 'First name'], ['address', 'Customer address'], ['phone', 'Customer phone'], ['email', 'Customer email'], ['company', 'Your company'], ['company_phone', 'Company phone'], ['date', 'Today’s date'], ['job', 'Project title'], ['amount', 'Project amount']];
-function docFill(body, c, job) {
-  const s = db.settings, v = { customer: c.name || '', first_name: String(c.name || '').split(' ')[0], address: [c.address, c.city, c.zip].filter(Boolean).join(', '), phone: c.phone || '', email: c.email || '', company: s.company || '', company_phone: s.phone || '', date: fDate(new Date()), job: job ? job.title || '' : '__________', amount: job ? money2(totalOf(job.items || [])) : '__________' };
-  return String(body || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (m, k) => v[k] ?? m);
-}
-function docRender(t) {
-  const inl = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
-  return String(t || '').split(/\n{2,}/).map(b => { const L = b.split('\n');
-    if (L.every(l => /^\s*[-•] /.test(l))) return '<ul>' + L.map(l => `<li>${inl(l.replace(/^\s*[-•] /, ''))}</li>`).join('') + '</ul>';
-    if (/^## /.test(b)) return `<h3>${inl(b.slice(3))}</h3>`; if (/^# /.test(b)) return `<h2>${inl(b.slice(2))}</h2>`;
-    return `<p>${L.map(inl).join('<br>')}</p>`; }).join('');
-}
-const DOC_STARTERS = [
-  ['Service agreement', '# Service agreement\n\nThis agreement is between **{{company}}** and **{{customer}}** ({{address}}), dated {{date}}.\n\n## Work\n\n{{company}} will perform the work described in the estimate for {{job}}.\n\n## Payment\n\n- Total: {{amount}}\n- Payment is due as stated on each invoice.\n\n## Warranty\n\nWorkmanship is warranted as described in our warranty terms.\n\n## Signatures\n\nBy signing below, {{customer}} accepts these terms.'],
-  ['Change order', '# Change order\n\nProject: **{{job}}** for {{customer}}\nDate: {{date}}\n\n## Change\n\nDescribe the change here.\n\n## Price change\n\nNew amount: \n\nBy signing, {{customer}} approves this change.'],
-  ['Photo & marketing release', '# Photo release\n\nI, {{customer}}, allow {{company}} to take and use photos of the work at {{address}} for marketing. No personal information will be shared.'],
-];
-const docVisible = () => db.contracts.filter(d => !cloud.on || cloud.role !== 'sales' || d.ownerId === cloud.techId);
-ROUTES.contracts = () => {
-  payInit(); if (!docCan()) return noRight('Documents & contracts');
-  const [tab, tabs] = payTabs('docs', [['docs', 'All documents & contracts'], ['tpls', 'Templates']]);
-  const nav = navOK('invoices') ? payNav('contracts') : '';
-  if (tab === 'tpls') return nav + head('Documents & contracts', 'Agreements your customers sign online', `${!db.doctpls.length ? '<button class="btn" data-act="docStarters">Add starter templates</button>' : ''}<button class="btn primary" data-act="dtplEdit">＋ Template</button>`) + tabs +
-    `<div class="grid g3">${db.doctpls.map(t => `<div class="card"><div class="card-b"><div class="b">${esc(t.name)}</div><div class="small muted mb">${esc(String(t.body || '').replace(/[#*]/g, '').slice(0, 140))}…</div><div class="row"><button class="btn sm primary" data-act="docNew" data-tpl="${t.id}">Use</button><button class="btn sm" data-act="dtplEdit" data-id="${t.id}">Edit</button></div></div></div>`).join('') || '<div class="card"><div class="empty">No templates yet.</div></div>'}</div>`;
-  const f = state.filters.docSt || 'all', all = docVisible(), list = all.filter(d => f === 'all' || d.status === f).sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)));
-  return nav + head('Documents & contracts', 'Agreements your customers sign online', `<button class="btn primary" data-act="docNew">＋ New document</button>`) + tabs +
-  `<div class="grid g4 mb">${kpi('Waiting for signature', all.filter(d => ['sent', 'viewed'].includes(d.status)).length)}${kpi('Viewed, not signed', all.filter(d => d.status === 'viewed').length)}${kpi('Signed (30 days)', all.filter(d => d.status === 'signed' && Date.now() - new Date(d.signedAt) < 30 * DAY).length)}${kpi('Drafts', all.filter(d => d.status === 'draft').length)}</div>
-  <div class="card"><div class="toolbar">${[['all', 'All'], ...Object.entries(DOC_ST).map(([k, v]) => [k, v[0]])].map(([k, v]) => `<button class="btn sm ${f === k ? 'primary' : ''}" data-act="filt" data-f="docSt" data-v="${k}">${v}</button>`).join('')}</div>
-  <div class="table-wrap"><table><thead><tr><th>#</th><th>Title</th><th>Customer</th><th>Status</th><th>Updated</th></tr></thead><tbody>
-  ${list.map(d => `<tr class="click" data-go="#/contract/${d.id}"><td class="b">${esc(d.number || '')}</td><td>${esc(d.title)}</td><td>${d.customerId ? custLink(d.customerId) : '—'}</td><td>${pill(DOC_ST, d.status)}</td><td>${fDate(d.signedAt || d.viewedAt || d.sentAt || d.createdAt)}</td></tr>`).join('') || '<tr><td colspan="5"><div class="empty">No documents yet.</div></td></tr>'}
-  </tbody></table></div></div>`;
-};
-ROUTES.contract = id => {
-  payInit(); const d = docVisible().find(x => x.id === id); if (!d) return '<div class="empty">Document not found</div>';
-  const open = ['sent', 'viewed'].includes(d.status);
-  return `<div class="small muted mb"><a href="#/contracts">Documents & contracts</a> / ${esc(d.number || '')}</div>` + head(esc(d.title), `${d.customerId ? custLink(d.customerId) : 'No customer'} · ${pill(DOC_ST, d.status)}${d.expires ? ' · Sign by ' + fDate(parseLocal(d.expires)) : ''}`,
-    `${d.status === 'draft' ? `<button class="btn" data-act="docEdit" data-id="${d.id}">${ico('edit')} Edit</button><button class="btn primary" data-act="docSend" data-id="${d.id}">${ico('pen')} Send for signature</button>` : ''}${open ? `<button class="btn primary" data-act="docSend" data-id="${d.id}">${ico('link')} Signing link</button>` : ''}<button class="btn" data-act="docPrint" data-id="${d.id}">⎙ Print / PDF</button>${['draft', 'sent', 'viewed'].includes(d.status) ? `<button class="btn danger" data-act="docVoid" data-id="${d.id}">Void</button>` : ''}`) +
-  `<div class="grid g-2-1"><div class="card"><div class="card-b doc-body">${docRender(d.body)}${d.status === 'signed' ? `<p class="mt small muted">Signed electronically by <b>${esc(d.signedBy)}</b> on ${fDate(d.signedAt)}${d.signedIp ? ' · IP ' + esc(d.signedIp) : ''}.</p>` : ''}</div></div>
-  <div><div class="card"><div class="card-h"><h3>History</h3></div><div class="card-b small">${[['createdAt', 'Created'], ['sentAt', 'Sent'], ['viewedAt', 'Viewed by customer'], ['signedAt', 'Signed'], ['declinedAt', 'Declined'], ['voidAt', 'Voided']].filter(([k]) => d[k]).map(([k, l]) => `<div class="list-item"><div style="flex:1"><b>${l}</b><div class="muted">${fDate(d[k])}</div></div></div>`).join('')}
-    ${d.declineReason ? `<p class="mt"><b>Reason:</b> ${esc(d.declineReason)}</p>` : ''}${d.status === 'signed' && cloud.on ? `<button class="btn sm mt" data-act="docSig" data-id="${d.id}">View signature</button>` : ''}</div></div></div></div>`;
-};
-function docModal(d, tplId) {
-  payInit(); const isNew = !d, t = db.doctpls.find(x => x.id === tplId);
-  d = d || { title: t ? t.name : '', customerId: (db.customers[0] || {}).id, body: t ? t.body : '', expires: '', jobId: '' };
-  const jobs = db.jobs.filter(j => !d.customerId || j.customerId === d.customerId);
-  form({ title: isNew ? 'New document' : 'Edit document', wide: true, fields: [{ k: 'title', label: 'Title', value: d.title, required: true }, { k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: d.customerId },
-    { k: 'jobId', label: 'Project (optional)', type: 'select', options: [['', '—'], ...jobs.map(j => [j.id, `${j.number || ''} ${j.title || ''}`])], value: d.jobId || '' }, { k: 'expires', label: 'Sign by (optional)', type: 'date', value: d.expires || '' },
-    { k: 'body', label: 'Document text', type: 'textarea', value: d.body, full: true },
-    { type: 'html', html: `<p class="small muted full" style="margin:-4px 0 0">Formatting: <code># Heading</code>, <code>## Subheading</code>, <code>- bullet</code>, <code>**bold**</code>. Fields filled in when you save: ${DOC_VARS.map(([k, l]) => `<code title="${l}">{{${k}}}</code>`).join(' ')}</p>` }],
-    onSave(v) {
-      if (!v.body) { toast('Write the document text'); return false; }
-      const c = cust(v.customerId), job = db.jobs.find(j => j.id === v.jobId), o = { title: v.title, customerId: v.customerId, jobId: v.jobId, expires: v.expires, body: docFill(v.body, c, job), updatedAt: iso(new Date()) };
-      if (isNew) { const nd = { id: uid(), number: payNum('contracts', 'doc', db.settings.pay.docPrefix || 'DOC-'), status: 'draft', tplId: tplId || '', ownerId: cloud.techId || '', createdAt: iso(new Date()), ...o }; db.contracts.unshift(nd); log(`Document ${nd.number} “${nd.title}” created for ${c.name}`); setTimeout(() => { location.hash = '#/contract/' + nd.id; }, 0); }
-      else Object.assign(d, o);
-    } });
-}
-function dtplModal(t) {
-  payInit(); const isNew = !t; t = t || { name: '', body: '' };
-  form({ title: isNew ? 'New document template' : 'Edit template', wide: true, fields: [{ k: 'name', label: 'Name', value: t.name, required: true, full: true }, { k: 'body', label: 'Text', type: 'textarea', value: t.body, full: true },
-    { type: 'html', html: `<p class="small muted full" style="margin:-4px 0 0">Fields: ${DOC_VARS.map(([k, l]) => `<code title="${l}">{{${k}}}</code>`).join(' ')}</p>` }],
-    extraFoot: isNew ? '' : '<button class="btn danger" id="dtDel" style="margin-right:auto">Delete</button>',
-    onSave(v) { if (isNew) db.doctpls.unshift({ id: uid(), name: v.name, body: v.body, createdAt: iso(new Date()) }); else Object.assign(t, { name: v.name, body: v.body }); } });
-  if (!isNew) $('#dtDel').onclick = () => { $('.modal-bg:last-child').remove(); confirmDlg('Delete this template?', () => { db.doctpls = db.doctpls.filter(x => x.id !== t.id); }); };
-}
-async function docSend(d) {
-  const c = cust(d.customerId), first = String(c.name || '').split(' ')[0], co = db.settings.company || '';
-  if (!cloud.on) { if (d.status === 'draft') { d.status = 'sent'; d.sentAt = iso(new Date()); save(); render(); } toast('Demo mode: sign in to get a real signing link'); return; }
-  await sync();
-  const { data: token, error } = await cloud.sb.rpc('opsboss_doc_link', { p_id: d.id });
-  if (error) { toast('Could not create the link: ' + error.message); return; }
-  if (d.status === 'draft') { d.status = 'sent'; d.sentAt = iso(new Date()); log(`Document ${d.number} sent to ${c.name}`); save(); render(); }
-  const url = payUrl('sign.html', 't=' + token), sms = `Hi ${first}, please review and sign “${d.title}” from ${co}: ${url}`;
-  modal({ title: 'Signing link', body: `<p class="muted">The customer doesn’t need an account. The link is private and expires in 90 days; you’ll see here when they open and sign it.</p><input class="inp" readonly value="${esc(url)}" onclick="this.select()">
-    <div class="row mt"><button class="btn" data-act="portalCopy" data-url="${esc(url)}">Copy link</button>${c.phone ? `<a class="btn" href="sms:${esc(c.phone)}?&body=${encodeURIComponent(sms)}">${ico('sms')} Text</a>` : ''}${c.email ? `<a class="btn" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(`${d.title} — ${co}`)}&body=${encodeURIComponent(`Hi ${c.name},\n\nPlease review and sign “${d.title}” here:\n\n${url}\n\nThank you,\n${co}`)}">${ico('mail')} Email</a>` : ''}<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open</a></div>`, foot: '<button class="btn" data-dismiss>Close</button>' });
-}
-function docPrint(d) {
-  const w = window.open('', '_blank'); if (!w) { toast('Allow pop-ups to print'); return; }
-  w.document.write(`<!doctype html><title>${esc(d.title)}</title><style>body{font:15px/1.6 system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#1e293b}h2{font-size:20px}h3{font-size:16px}</style><p style="color:#64748b">${esc(db.settings.company || '')} · ${esc(d.number || '')}</p>${docRender(d.body)}${d.status === 'signed' ? `<p><i>Signed electronically by ${esc(d.signedBy)} on ${esc(fDate(d.signedAt))}.</i></p>` : ''}<script>print()<\/script>`);
-  w.document.close();
-}
+  return `<article class="card" data-work="${id}"><div class="card-b">
+    <div class="workLine"><span class="workTag ${due?'urgent':flags.won?'success':''}">${esc(actionTitle)}</span><strong>${sales?money(r.value):esc(when)}</strong></div>
+    <h3>${sales&&!detail?`<a href="#/deal/${id}">${esc(c.name||r.title||"Unnamed")} ↗</a>`:esc(c.name||r.title||"Unnamed")}</h3>
+    <div class="workMeta">${esc([r.title!==c.name?r.title:'',sales&&c.city,!sales&&r.number].filter(Boolean).join(' · '))}</div>
+    <div class="workLine workFollow"><span>${ico('clock')}${esc(!flags.open?'Closed':next?'Follow up · '+shortDay(next):'No follow-up scheduled')}</span><span>${(r.docs||[]).filter(d=>d.type?.startsWith('image/')).length} photos</span></div>
+    ${pending&&flags.open?`<div class="followItem"><b>Assigned task ${pending.due?"· "+shortDay(pending.due):""}</b><button class="btn sm" data-act="repFollowDone" data-id="${id}">Mark done</button></div>`:''}
+    <label class="workStage">Stage<select class="inp" data-act-input="pvStage" data-id="${id}">${stageOptionsForPipe(leadPipe(r)).map(([key,label])=>`<option value="${esc(key)}" ${key===r.stage?'selected':''}>${esc(label)}</option>`).join('')}</select></label>
 
-/* ─── Orders & abandoned checkouts ─── */
-const ORD_ST = { open: ['Awaiting payment', 'info'], partial: ['Partially paid', 'warn'], paid: ['Paid', 'ok'], fulfilled: ['Fulfilled', 'ok'], abandoned: ['Abandoned', 'warn'], cancelled: ['Cancelled', ''] };
-function orderStatus(o) {
-  if (o.status === 'cancelled') return 'cancelled';
-  const i = db.invoices.find(x => x.id === o.invoiceId), st = i ? invStatus(i) : 'sent';
-  if (st === 'void') return 'cancelled';
-  if (st === 'paid') return o.fulfillment === 'fulfilled' ? 'fulfilled' : 'paid';
-  if (st === 'partial') return 'partial';
-  return o.source === 'paylink' && Date.now() - new Date(o.createdAt) > 36e5 ? 'abandoned' : 'open';
-}
-const orderTotal = o => { const i = db.invoices.find(x => x.id === o.invoiceId); return i ? invTotal(i) : totalOf(o.items || []); };
-ROUTES.orders = () => {
-  payInit(); if (!payCan()) return noRight('Orders');
-  const [tab, tabs] = payTabs('orders', [['all', 'Orders'], ['abandoned', 'Abandoned checkouts']]);
-  const all = [...db.orders].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))), aband = all.filter(o => orderStatus(o) === 'abandoned');
-  const list = tab === 'abandoned' ? aband : all.filter(o => orderStatus(o) !== 'abandoned');
-  const paid30 = all.filter(o => ['paid', 'fulfilled'].includes(orderStatus(o)) && Date.now() - new Date(o.createdAt) < 30 * DAY);
-  return payNav('orders') + head('Orders', 'Purchases from payment links and orders you enter', `<button class="btn primary" data-act="ordNew">＋ Order</button>`) + tabs +
-  `<div class="grid g4 mb">${kpi('Orders (30 days)', paid30.length, money(sumBy(paid30, orderTotal)) + ' paid')}${kpi('To fulfill', all.filter(o => orderStatus(o) === 'paid').length)}${kpi('Awaiting payment', all.filter(o => ['open', 'partial'].includes(orderStatus(o))).length)}${kpi('Abandoned checkouts', aband.length, money(sumBy(aband, orderTotal)) + ' left behind')}</div>
-  <div class="card"><div class="table-wrap"><table><thead><tr><th>#</th><th>Customer</th><th>Items</th><th>Source</th><th>Date</th><th class="right">Total</th><th>Status</th><th></th></tr></thead><tbody>
-  ${list.map(o => { const st = orderStatus(o); return `<tr><td class="b">${esc(o.number)}</td><td>${o.customerId ? custLink(o.customerId) : esc((o.buyer || {}).name || '')}${tab === 'abandoned' && o.buyer ? `<div class="small muted">${esc([o.buyer.email, o.buyer.phone].filter(Boolean).join(' · '))}</div>` : ''}</td>
-    <td class="small">${(o.items || []).filter(i => num(i.price) >= 0).map(i => `${esc(i.name)} × ${num(i.qty)}`).join('<br>')}${o.coupon ? `<div class="muted">Coupon ${esc(o.coupon)}</div>` : ''}</td><td>${o.source === 'paylink' ? 'Payment link' : 'Manual'}</td><td>${fDate(o.createdAt)}</td><td class="right">${money2(orderTotal(o))}</td><td>${pill(ORD_ST, st)}</td>
-    <td class="right">${o.invoiceId ? `<a class="btn sm" href="#/invoice/${o.invoiceId}">Invoice</a>` : ''}${st === 'paid' ? `<button class="btn sm primary" data-act="ordFulfill" data-id="${o.id}">Fulfill</button>` : ''}${['open', 'abandoned', 'partial'].includes(st) && o.invoiceId ? `<button class="btn sm" data-act="portalLink" data-kind="invoice" data-id="${o.invoiceId}">Send link</button>` : ''}${['open', 'abandoned'].includes(st) ? `<button class="btn sm danger" data-act="ordCancel" data-id="${o.id}">Cancel</button>` : ''}</td></tr>`; }).join('') || `<tr><td colspan="8"><div class="empty">${tab === 'abandoned' ? 'No abandoned checkouts. A checkout counts as abandoned when it isn’t paid within an hour.' : 'No orders yet. Share a payment link or add an order.'}</div></td></tr>`}
-  </tbody></table></div></div>`;
-};
-function ordModal() {
-  payInit(); const prods = db.pricebook.filter(p => num(p.price) > 0);
-  form({ title: 'New order', wide: true, fields: [{ k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: (db.customers[0] || {}).id },
-    { k: 'p1', label: 'Product', type: 'select', options: [['', '—'], ...prods.map(p => [p.id, `${p.name} — ${money2(num(p.price))}`])], value: '' }, { k: 'q1', label: 'Quantity', type: 'number', value: 1 },
-    { k: 'items', label: 'Or line items', type: 'textarea', value: '', full: true }, { type: 'html', html: ITEMS_HINT }],
-    onSave(v) {
-      const p = pbItem(v.p1), items = [...(p ? [{ id: uid(), name: p.name, qty: Math.max(1, num(v.q1) || 1), price: num(p.price), cost: num(p.cost), pbId: p.id }] : []), ...textToItems(v.items)];
-      if (!items.length) { toast('Pick a product or add line items'); return false; }
-      const inv = createInvoice({ customerId: v.customerId, division: (p && p.division) || (state.div !== 'all' ? state.div : 'hvac'), items }); inv.status = 'sent';
-      const o = { id: uid(), number: payNum('orders', 'ord', db.settings.pay.ordPrefix || 'ORD-'), source: 'manual', customerId: v.customerId, invoiceId: inv.id, items: items.map(({ cost, ...x }) => x), subtotal: subtotal(items), discount: 0, status: 'open', fulfillment: 'unfulfilled', createdAt: iso(new Date()) };
-      inv.orderId = o.id; db.orders.unshift(o); log(`Order ${o.number} created for ${cust(v.customerId).name}`); toast(`Order ${o.number} created`);
-    } });
-}
-function ordFulfill(o) {
-  o.fulfillment = 'fulfilled'; o.fulfilledAt = iso(new Date());
-  (o.items || []).forEach(i => { const p = pbItem(i.pbId); if (p && p.trackStock) { p.stock = num(p.stock) - num(i.qty); (p.stockLog = p.stockLog || []).unshift({ ts: iso(new Date()), qty: -num(i.qty), note: `Order ${o.number}` }); p.stockLog = p.stockLog.slice(0, 50); } });
-  log(`Order ${o.number} fulfilled`); save(); render(); toast('Order fulfilled');
-}
+    <div class="workActions">
+    ${phone?`<a class="btn" href="tel:${phone}">${ico('phone')}Call</a><a class="btn" href="sms:${phone}">${ico('sms')}Text</a>`:''}
+    ${c.email?`<button class="btn" data-act="ctEmail" data-id="${esc(c.id)}" data-deal="${esc(r.id)}">${ico('mail')}Email</button>`:''}
+    <label class="btn" tabindex="0" role="button">${ico('upload')}Photo<input hidden type="file" capture="environment" accept="image/*" data-doc-upload="lead" data-id="${id}"></label></div>
+    <div class="repQuick"><button class="btn sm" data-act="repUpdate" data-id="${id}">${flags.open?'Note / follow-up':'Add note'}</button>
+    ${!detail&&compactAllowed('deal')?`<a class="btn sm" href="#/deal/${id}">Open deal →</a>`:''}</div>
+    ${detail?repRecord(r):''}
+    ${detail?`<section class="repSteps"><h4>My open tasks</h4>${leadTasks(r).filter(t=>t.assignee===cloud.techId).map(t=>`<div class="dealLine"><span>${esc(t.title)}</span><b>${t.due?shortDay(t.due):"No date"}</b></div>`).join("")||"No open tasks"}</section>`:""}
 
-/* ─── Payment links ─── */
-ROUTES.paylinks = () => {
-  payInit(); if (!payCan()) return noRight('Payment links');
-  const L = db.paylinks, st = id => { const os = db.orders.filter(o => o.paylinkId === id); return [os.length, os.filter(o => ['paid', 'fulfilled'].includes(orderStatus(o))).reduce((s, o) => s + orderTotal(o), 0)]; };
-  return payNav('paylinks') + head('Payment links', 'Share a link — customers pay without an invoice. Each purchase creates an order, an invoice and a contact.', `<button class="btn primary" data-act="plEdit">＋ Payment link</button>`) +
-  `${!db.settings.paymentsEnabled ? `<div class="warn-box mb">Online card payments are off, so customers will see your payment instructions after ordering. <a href="#/payinteg">Connect Stripe</a></div>` : ''}
-  <div class="card"><div class="table-wrap"><table><thead><tr><th>Name</th><th class="right">Price</th><th>Options</th><th class="right">Orders</th><th class="right">Collected</th><th>Status</th><th></th></tr></thead><tbody>
-  ${L.map(l => { const [n, c] = st(l.id), p = pbItem(l.productId), price = l.mode === 'product' ? num((p || {}).price) : num(l.amount); return `<tr><td class="b">${esc(l.title || (p || {}).name || 'Payment link')}<div class="small muted">${l.mode === 'product' ? 'Product: ' + esc((p || {}).name || 'deleted') : 'Fixed amount'}</div></td><td class="right">${money2(price)}</td>
-    <td class="small">${[asBool(l.allowQty) && `Quantity up to ${num(l.maxQty) || 10}`, asBool(l.allowCoupon) && 'Coupons', l.tax === false || l.tax === '0' ? 'Tax included' : 'Plus tax'].filter(Boolean).join(' · ')}</td><td class="right">${n}</td><td class="right">${money(c)}</td><td>${l.active === false ? '<span class="pill">Off</span>' : '<span class="pill ok">Active</span>'}</td>
-    <td class="right"><button class="btn sm" data-act="portalCopy" data-url="${esc(payUrl('pay.html', 'k=' + l.pub))}">Copy link</button><a class="btn sm" href="${esc(payUrl('pay.html', 'k=' + l.pub))}" target="_blank" rel="noopener">Open</a><button class="btn sm" data-act="plEdit" data-id="${l.id}">Edit</button></td></tr>`; }).join('') || '<tr><td colspan="7"><div class="empty">No payment links yet. Create one for deposits, tune-ups or any product.</div></td></tr>'}
-  </tbody></table></div></div>`;
-};
-function plModal(l) {
-  payInit(); const isNew = !l;
-  l = l || { title: '', desc: '', mode: 'amount', amount: 0, productId: '', allowQty: false, maxQty: 10, allowCoupon: false, tax: true, active: true, division: state.div !== 'all' ? state.div : '' };
-  form({ title: isNew ? 'New payment link' : 'Edit payment link', wide: true, fields: [{ k: 'title', label: 'Name customers see', value: l.title, ph: 'e.g. Heat pump deposit' }, { k: 'mode', label: 'Charge', type: 'select', options: [['amount', 'A fixed amount'], ['product', 'A product from the price book']], value: l.mode },
-    { k: 'amount', label: 'Amount ($)', type: 'number', step: '0.01', value: l.amount }, { k: 'productId', label: 'Product', type: 'select', options: [['', '—'], ...db.pricebook.filter(p => num(p.price) > 0).map(p => [p.id, `${p.name} — ${money2(num(p.price))}`])], value: l.productId },
-    { k: 'desc', label: 'Description', type: 'textarea', value: l.desc, full: true },
-    { k: 'allowQty', label: 'Let customers choose quantity', type: 'select', options: yesNo, value: asBool(l.allowQty) ? '1' : '0' }, { k: 'maxQty', label: 'Maximum quantity', type: 'number', value: l.maxQty },
-    { k: 'allowCoupon', label: 'Accept coupon codes', type: 'select', options: yesNo, value: asBool(l.allowCoupon) ? '1' : '0' }, { k: 'tax', label: 'Sales tax', type: 'select', options: [['1', 'Add sales tax'], ['0', 'Price already includes tax']], value: l.tax === false || l.tax === '0' ? '0' : '1' },
-    { k: 'division', label: 'Division', type: 'select', options: [['', 'From the product'], ...divOptions()], value: l.division || '' }, { k: 'active', label: 'Status', type: 'select', options: [['1', 'Active'], ['0', 'Off']], value: l.active === false ? '0' : '1' }],
-    extraFoot: isNew ? '' : '<button class="btn danger" id="plDel" style="margin-right:auto">Delete</button>',
-    onSave(v) {
-      if (v.mode === 'amount' && !(num(v.amount) >= 0.5)) { toast('Enter an amount of at least $0.50'); return false; }
-      if (v.mode === 'product' && !pbItem(v.productId)) { toast('Pick a product'); return false; }
-      if (!v.title && v.mode === 'amount') { toast('Give the link a name'); return false; }
-      const o = { title: v.title, desc: v.desc, mode: v.mode, amount: num(v.amount), productId: v.mode === 'product' ? v.productId : '', allowQty: v.allowQty === '1', maxQty: Math.min(999, Math.max(1, Math.round(num(v.maxQty) || 10))), allowCoupon: v.allowCoupon === '1', tax: v.tax === '1', division: v.division, active: v.active === '1' };
-      if (isNew) db.paylinks.unshift({ id: uid(), pub: payKey(), createdAt: iso(new Date()), ...o }); else Object.assign(l, o); toast('Payment link saved');
-    } });
-  if (!isNew) $('#plDel').onclick = () => { $('.modal-bg:last-child').remove(); confirmDlg('Delete this payment link? The link stops working; past orders stay.', () => { db.paylinks = db.paylinks.filter(x => x.id !== l.id); }); };
-}
 
-/* ─── Transactions ─── */
-ROUTES.transactions = () => {
-  payInit(); if (!payCan()) return noRight('Transactions');
-  const F = state.payTx = state.payTx || { range: '30', method: '', q: '' };
-  const from = F.range === 'all' ? 0 : Date.now() - num(F.range) * DAY, q = F.q.toLowerCase();
-  const all = allPayments().filter(divOK).sort((a, b) => new Date(b.date) - new Date(a.date));
-  const L = all.filter(p => new Date(p.date).getTime() >= from && (!F.method || p.method === F.method) && (!q || `${p.inv.number} ${cust(p.inv.customerId).name} ${p.ref || ''}`.toLowerCase().includes(q)));
-  const gross = sumBy(L.filter(p => num(p.amount) > 0), p => num(p.amount)), refunds = -sumBy(L.filter(p => num(p.amount) < 0), p => num(p.amount)), fees = sumBy(L, p => num(p.fee));
-  const methods = [...new Set(all.map(p => p.method).filter(Boolean))];
-  return payNav('transactions') + head('Transactions', 'Every payment and refund across invoices, orders and payment links', `<button class="btn" data-act="txCsv">⇩ CSV</button>`) +
-  `<div class="grid g4 mb">${kpi('Collected', money2(gross), L.filter(p => num(p.amount) > 0).length + ' payments')}${kpi('Refunds', money2(refunds))}${kpi('Processing fees', money2(fees))}${kpi('Net', money2(gross - refunds - fees))}</div>
-  <div class="card"><div class="toolbar"><select class="inp sm" style="width:auto" data-act-input="txF" data-k="range">${[['7', 'Last 7 days'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], ['365', 'Last 12 months'], ['all', 'All time']].map(([k, l]) => `<option value="${k}" ${F.range === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
-    <select class="inp sm" style="width:auto" data-act-input="txF" data-k="method"><option value="">All methods</option>${methods.map(m => `<option ${F.method === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
-    <input class="inp sm" style="max-width:240px" type="search" placeholder="Search invoice, customer, reference" value="${esc(F.q)}" data-act-input="txF" data-k="q"></div>
-  <div class="table-wrap"><table><thead><tr><th>Date</th><th>Customer</th><th>Invoice</th><th>Method</th><th>Reference</th><th class="right">Amount</th><th class="right">Fee</th><th></th></tr></thead><tbody>
-  ${L.map(p => `<tr><td>${fDate(p.date)}</td><td>${custLink(p.inv.customerId)}</td><td><a href="#/invoice/${p.inv.id}">${esc(p.inv.number)}</a></td><td>${esc(p.method || '')}${p.online ? ' <span class="pill info">online</span>' : ''}</td><td class="small muted">${esc(p.ref || '')}</td>
-    <td class="right b ${num(p.amount) < 0 ? 'down' : ''}">${money2(num(p.amount))}</td><td class="right">${num(p.fee) ? money2(num(p.fee)) : '—'}</td><td class="right">${num(p.amount) > 0 && !p.refunded ? `<button class="btn sm" data-act="txRefund" data-inv="${p.inv.id}" data-id="${p.id}">Refund</button>` : p.refunded ? '<span class="small muted">Refunded</span>' : ''}</td></tr>`).join('') || '<tr><td colspan="8"><div class="empty">No transactions in this period.</div></td></tr>'}
-  </tbody></table></div></div>`;
-};
-function txRefund(inv, p) {
-  form({ title: `Refund — ${inv.number}`, fields: [{ k: 'amount', label: 'Amount ($)', type: 'number', step: '0.01', value: num(p.amount).toFixed(2), required: true }, { k: 'note', label: 'Reason', value: '' }],
-    saveLabel: 'Record refund',
-    onSave(v) { const a = Math.min(num(v.amount), num(p.amount)); if (!(a > 0)) { toast('Invalid amount'); return false; }
-      inv.payments.push({ id: uid(), amount: -Math.round(a * 100) / 100, method: 'Refund', date: iso(new Date()), ref: [p.ref, v.note].filter(Boolean).join(' · '), refundOf: p.id }); p.refunded = true;
-      log(`Refund of ${money2(a)} recorded on ${inv.number}`); toast(p.online ? 'Refund recorded — also refund it in Stripe' : 'Refund recorded'); } });
-}
 
-/* ─── Products: products, collections, inventory, reviews ─── */
-const prodCol = id => (db.settings.collections || []).find(c => c.id === id);
-ROUTES.products = () => {
-  payInit(); if (!payCan()) return noRight('Products');
-  const [tab, tabs] = payTabs('prod', [['items', 'Products'], ['cols', 'Collections'], ['inv', 'Inventory'], ['rev', 'Reviews']]);
-  const P = db.pricebook, nav = payNav('products');
-  if (tab === 'cols') return nav + head('Products', 'Group products into collections', `<button class="btn primary" data-act="colEdit">＋ Collection</button>`) + tabs +
-    `<div class="grid g3">${db.settings.collections.map(c => `<div class="card"><div class="card-b"><div class="b">${esc(c.name)}</div><div class="small muted">${P.filter(p => p.collectionId === c.id).length} products</div><p class="small">${esc(c.desc || '')}</p><button class="btn sm" data-act="colEdit" data-id="${c.id}">Edit</button></div></div>`).join('') || '<div class="card"><div class="empty">No collections yet.</div></div>'}</div>`;
-  if (tab === 'inv') { const low = num(db.settings.pay.lowStock), T = P.filter(p => p.trackStock);
-    return nav + head('Products', 'Stock on hand — fulfilling an order takes items out', '') + tabs +
-    `<div class="grid g3 mb">${kpi('Tracked products', T.length)}${kpi('Low stock', T.filter(p => num(p.stock) > 0 && num(p.stock) <= low).length, `${low} or fewer`)}${kpi('Out of stock', T.filter(p => num(p.stock) <= 0).length)}</div>
-    <div class="card"><div class="table-wrap"><table><thead><tr><th>Product</th><th>SKU</th><th class="right">In stock</th><th>Last change</th><th></th></tr></thead><tbody>${T.map(p => `<tr><td class="b">${esc(p.name)}</td><td>${esc(p.sku || '')}</td><td class="right b ${num(p.stock) <= 0 ? 'down' : ''}">${num(p.stock)}${num(p.stock) > 0 && num(p.stock) <= low ? ' <span class="pill warn">Low</span>' : num(p.stock) <= 0 ? ' <span class="pill bad">Out</span>' : ''}</td><td class="small muted">${p.stockLog && p.stockLog[0] ? `${p.stockLog[0].qty > 0 ? '+' : ''}${p.stockLog[0].qty} · ${esc(p.stockLog[0].note || '')} · ${fDate(p.stockLog[0].ts)}` : '—'}</td><td class="right"><button class="btn sm" data-act="stockAdj" data-id="${p.id}">Adjust</button></td></tr>`).join('') || '<tr><td colspan="5"><div class="empty">No products track stock. Turn on “Track inventory” on a product.</div></td></tr>'}</tbody></table></div></div>`; }
-  if (tab === 'rev') { const R = [...db.previews].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))), pub = R.filter(r => r.status === 'published');
-    return nav + head('Products', 'Product reviews from your customers', `<button class="btn primary" data-act="revEdit">＋ Review</button>`) + tabs +
-    `<div class="grid g3 mb">${kpi('Reviews', R.length)}${kpi('Average rating', pub.length ? (sumBy(pub, r => num(r.rating)) / pub.length).toFixed(1) + ' ★' : '—')}${kpi('Waiting for approval', R.filter(r => r.status === 'pending').length)}</div>
-    <div class="card"><div class="card-b">${R.map(r => `<div class="list-item"><div style="flex:1"><div class="b">${'★'.repeat(num(r.rating))}${'☆'.repeat(5 - num(r.rating))} · ${esc((pbItem(r.productId) || {}).name || 'Product')}</div><div class="small">${esc(r.text || '')}</div><div class="small muted">${esc(r.name || (r.customerId ? cust(r.customerId).name : ''))} · ${fDate(r.createdAt)}</div></div>
-      <span class="pill ${r.status === 'published' ? 'ok' : r.status === 'hidden' ? '' : 'warn'}">${{ published: 'Published', hidden: 'Hidden', pending: 'Pending' }[r.status] || r.status}</span><button class="btn sm" data-act="revSt" data-id="${r.id}">${r.status === 'published' ? 'Hide' : 'Publish'}</button><button class="btn sm" data-act="revEdit" data-id="${r.id}">Edit</button></div>`).join('') || '<div class="empty">No reviews yet.</div>'}</div></div>`; }
-  const q = (state.payProdQ || '').toLowerCase(), L = P.filter(p => !q || `${p.name} ${p.sku || ''}`.toLowerCase().includes(q));
-  return nav + head('Products', 'What you sell — the same items as your price book', `<button class="btn primary" data-act="prodEdit">＋ Product</button>`) + tabs +
-  `<div class="card"><div class="toolbar"><input class="inp sm" style="max-width:260px" type="search" placeholder="Search products" value="${esc(state.payProdQ || '')}" data-act-input="prodQ"></div><div class="table-wrap"><table><thead><tr><th>Product</th><th>SKU</th><th>Collection</th><th class="right">Price</th><th>Stock</th><th>Online</th><th></th></tr></thead><tbody>
-  ${L.map(p => `<tr><td class="b">${p.image ? `<img src="${esc(p.image)}" alt="" class="prod-th">` : ''}${esc(p.name)}<div class="small muted">${esc(p.unit || '')}${p.division ? ' · ' + divPill(p.division) : ''}</div></td><td>${esc(p.sku || '')}</td><td>${esc((prodCol(p.collectionId) || {}).name || '—')}</td><td class="right">${money2(num(p.price))}</td><td>${p.trackStock ? num(p.stock) : '—'}</td><td>${p.online ? '<span class="pill ok">Yes</span>' : '—'}</td>
-    <td class="right"><button class="btn sm" data-act="prodEdit" data-id="${p.id}">Edit</button>${num(p.price) > 0 ? `<button class="btn sm" data-act="prodLink" data-id="${p.id}">${ico('link')} Link</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="7"><div class="empty">No products yet.</div></td></tr>'}
-  </tbody></table></div></div>`;
-};
-function prodModal(p) {
-  payInit(); const isNew = !p; p = p || { name: '', price: 0, unit: 'each', division: state.div !== 'all' ? state.div : 'hvac', kind: 'material' };
-  form({ title: isNew ? 'New product' : 'Edit product', wide: true, fields: [{ k: 'name', label: 'Name', value: p.name, required: true }, { k: 'sku', label: 'SKU', value: p.sku || '' },
-    { k: 'description', label: 'Description', type: 'textarea', value: p.description || '', full: true }, { k: 'price', label: 'Price ($)', type: 'number', step: '0.01', value: p.price }, { k: 'unit', label: 'Unit', value: p.unit || '' },
-    { k: 'collectionId', label: 'Collection', type: 'select', options: [['', '—'], ...db.settings.collections.map(c => [c.id, c.name])], value: p.collectionId || '' }, { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: p.division },
-    { k: 'image', label: 'Image URL (https)', value: p.image || '', ph: 'https://…' }, { k: 'online', label: 'Sell online (payment links)', type: 'select', options: yesNo, value: p.online ? '1' : '0' },
-    { k: 'trackStock', label: 'Track inventory', type: 'select', options: yesNo, value: p.trackStock ? '1' : '0' }, { k: 'stock', label: isNew ? 'Starting stock' : 'In stock', type: 'number', value: num(p.stock) }],
-    onSave(v) {
-      if (v.image && !/^https:\/\//.test(v.image)) { toast('The image link must start with https://'); return false; }
-      const o = { name: v.name, sku: v.sku, description: v.description, price: num(v.price), unit: v.unit, collectionId: v.collectionId, division: v.division, image: v.image, online: v.online === '1', trackStock: v.trackStock === '1' };
-      if (isNew) db.pricebook.unshift({ id: uid(), kind: 'material', cost: 0, ...o, stock: num(v.stock), stockLog: num(v.stock) ? [{ ts: iso(new Date()), qty: num(v.stock), note: 'Starting stock' }] : [] });
-      else { if (num(v.stock) !== num(p.stock)) (p.stockLog = p.stockLog || []).unshift({ ts: iso(new Date()), qty: num(v.stock) - num(p.stock), note: 'Edited' }); Object.assign(p, o, { stock: num(v.stock) }); }
-    } });
-}
 
-/* ─── Coupons ─── */
-const cpnText = c => c.type === 'fixed' ? money2(num(c.value)) + ' off' : num(c.value) + '% off';
-const cpnStatus = c => !c.active ? 'off' : c.expires && c.expires < ymd(new Date()) ? 'expired' : num(c.maxUses) && num(c.used) >= num(c.maxUses) ? 'used' : c.starts && c.starts > ymd(new Date()) ? 'scheduled' : 'active';
-const CPN_ST = { active: ['Active', 'ok'], scheduled: ['Scheduled', 'info'], expired: ['Expired', ''], used: ['Used up', ''], off: ['Off', ''] };
-const cpnCode = () => 'SAVE' + Math.random().toString(36).slice(2, 7).toUpperCase();
-ROUTES.coupons = () => {
-  payInit(); if (!payCan()) return noRight('Coupons');
-  return payNav('coupons') + head('Coupons', 'Discount codes for invoices and payment links', `<button class="btn primary" data-act="cpnEdit">＋ Coupon</button>`) +
-  `<div class="card"><div class="table-wrap"><table><thead><tr><th>Code</th><th>Discount</th><th>Minimum</th><th>Used</th><th>Valid</th><th>Status</th><th></th></tr></thead><tbody>
-  ${db.coupons.map(c => `<tr><td class="b"><code>${esc(c.code)}</code></td><td>${cpnText(c)}</td><td>${num(c.minAmount) ? money(num(c.minAmount)) : '—'}</td><td>${num(c.used)}${num(c.maxUses) ? ' / ' + num(c.maxUses) : ''}</td><td class="small">${c.starts ? fDate(parseLocal(c.starts)) : 'Now'} → ${c.expires ? fDate(parseLocal(c.expires)) : 'no end'}</td><td>${pill(CPN_ST, cpnStatus(c))}</td><td class="right"><button class="btn sm" data-act="cpnEdit" data-id="${c.id}">Edit</button></td></tr>`).join('') || '<tr><td colspan="7"><div class="empty">No coupons yet.</div></td></tr>'}
-  </tbody></table></div></div>`;
-};
-function cpnModal(c) {
-  payInit(); const isNew = !c; c = c || { code: cpnCode(), type: 'percent', value: 10, minAmount: 0, maxUses: 0, starts: '', expires: '', active: true, used: 0 };
-  form({ title: isNew ? 'New coupon' : 'Edit coupon', fields: [{ k: 'code', label: 'Code', value: c.code, required: true }, { k: 'type', label: 'Type', type: 'select', options: [['percent', 'Percent off'], ['fixed', 'Dollar amount off']], value: c.type },
-    { k: 'value', label: 'Discount (% or $)', type: 'number', step: '0.01', value: c.value }, { k: 'minAmount', label: 'Minimum purchase ($)', type: 'number', value: c.minAmount },
-    { k: 'maxUses', label: 'Total uses (0 = unlimited)', type: 'number', value: c.maxUses }, { k: 'active', label: 'Status', type: 'select', options: [['1', 'On'], ['0', 'Off']], value: c.active === false ? '0' : '1' },
-    { k: 'starts', label: 'Starts', type: 'date', value: c.starts || '' }, { k: 'expires', label: 'Expires', type: 'date', value: c.expires || '' }],
-    extraFoot: isNew ? '' : '<button class="btn danger" id="cpDel" style="margin-right:auto">Delete</button>',
-    onSave(v) {
-      const code = v.code.toUpperCase().replace(/\s+/g, ''); if (!/^[A-Z0-9_-]{2,40}$/.test(code)) { toast('Use 2–40 letters, numbers, - or _'); return false; }
-      if (db.coupons.some(x => x.id !== c.id && x.code.toUpperCase() === code)) { toast('That code already exists'); return false; }
-      if (!(num(v.value) > 0) || (v.type === 'percent' && num(v.value) > 100)) { toast('Enter a valid discount'); return false; }
-      const o = { code, type: v.type, value: num(v.value), minAmount: num(v.minAmount), maxUses: Math.max(0, Math.round(num(v.maxUses))), starts: v.starts, expires: v.expires, active: v.active === '1' };
-      if (isNew) db.coupons.unshift({ id: uid(), used: 0, createdAt: iso(new Date()), ...o }); else Object.assign(c, o);
-    } });
-  if (!isNew) $('#cpDel').onclick = () => { $('.modal-bg:last-child').remove(); confirmDlg('Delete this coupon?', () => { db.coupons = db.coupons.filter(x => x.id !== c.id); }); };
-}
-// Cupón en una factura: misma regla que el servidor; agrega una línea negativa.
-function invCoupon(i) {
-  form({ title: `Apply coupon — ${i.number}`, fields: [{ k: 'code', label: 'Coupon code', value: '', required: true }], saveLabel: 'Apply',
-    onSave(v) {
-      const c = db.coupons.find(x => x.code.toUpperCase() === v.code.toUpperCase().trim()), sub = subtotal(i.items.filter(x => !x.coupon));
-      if (!c || cpnStatus(c) !== 'active') { toast('That coupon isn’t valid'); return false; }
-      if (i.items.some(x => x.coupon)) { toast('This invoice already has a coupon'); return false; }
-      if (sub < num(c.minAmount)) { toast(`Needs a purchase of at least ${money(num(c.minAmount))}`); return false; }
-      const off = Math.min(sub, c.type === 'fixed' ? num(c.value) : sub * num(c.value) / 100);
-      i.items.push({ id: uid(), name: `Coupon ${c.code}`, qty: 1, price: -Math.round(off * 100) / 100, cost: 0, coupon: c.id }); c.used = num(c.used) + 1;
-      log(`Coupon ${c.code} applied to ${i.number} (−${money2(off)})`); toast(`${cpnText(c)} applied`);
-    } });
-}
 
-/* ─── Gift cards ─── */
-const gcCode = () => { const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 12; i++) s += a[Math.floor(Math.random() * a.length)]; return s.replace(/(.{4})(?=.)/g, '$1-'); };
-const gcStatus = g => g.status === 'void' ? 'void' : g.expires && g.expires < ymd(new Date()) ? 'expired' : num(g.balance) <= 0.009 ? 'spent' : 'active';
-const GC_ST = { active: ['Active', 'ok'], spent: ['Spent', ''], expired: ['Expired', ''], void: ['Void', ''] };
-ROUTES.giftcards = () => {
-  payInit(); if (!payCan()) return noRight('Gift cards');
-  const G = db.giftcards, act = G.filter(g => gcStatus(g) === 'active');
-  return payNav('giftcards') + head('Gift cards', 'Sell or give gift cards; customers use them to pay invoices', `<button class="btn primary" data-act="gcNew">＋ Gift card</button>`) +
-  `<div class="grid g3 mb">${kpi('Active cards', act.length)}${kpi('Outstanding balance', money2(sumBy(act, g => num(g.balance))), 'owed to customers')}${kpi('Redeemed', money2(sumBy(G, g => num(g.amount) - num(g.balance))))}</div>
-  <div class="card"><div class="table-wrap"><table><thead><tr><th>Code</th><th>Customer</th><th class="right">Value</th><th class="right">Balance</th><th>Issued</th><th>Expires</th><th>Status</th><th></th></tr></thead><tbody>
-  ${G.map(g => `<tr><td class="b"><code>${esc(g.code)}</code></td><td>${g.customerId ? custLink(g.customerId) : '—'}</td><td class="right">${money2(num(g.amount))}</td><td class="right b">${money2(num(g.balance))}</td><td>${fDate(g.createdAt)}</td><td>${g.expires ? fDate(parseLocal(g.expires)) : '—'}</td><td>${pill(GC_ST, gcStatus(g))}</td>
-    <td class="right">${g.invoiceId ? `<a class="btn sm" href="#/invoice/${g.invoiceId}">Invoice</a>` : ''}${gcStatus(g) === 'active' ? `<button class="btn sm danger" data-act="gcVoid" data-id="${g.id}">Void</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="8"><div class="empty">No gift cards yet.</div></td></tr>'}
-  </tbody></table></div></div>`;
-};
-function gcModal() {
-  payInit();
-  form({ title: 'New gift card', fields: [{ k: 'amount', label: 'Value ($)', type: 'number', step: '0.01', value: 100, required: true }, { k: 'customerId', label: 'Customer (optional)', type: 'select', options: [['', '—'], ...custOptions()], value: '' },
-    { k: 'expires', label: 'Expires (optional)', type: 'date', value: '' }, { k: 'sell', label: 'How', type: 'select', options: [['sell', 'Sell it — create an invoice for the customer'], ['give', 'Give it (promotion, apology, prize)']], value: 'sell' },
-    { k: 'note', label: 'Note', value: '', full: true }],
-    onSave(v) {
-      if (!(num(v.amount) >= 1)) { toast('Enter a value of at least $1'); return false; }
-      if (v.sell === 'sell' && !v.customerId) { toast('Pick the customer who buys it'); return false; }
-      const g = { id: uid(), code: gcCode(), amount: num(v.amount), balance: num(v.amount), customerId: v.customerId, expires: v.expires, note: v.note, status: 'active', history: [], createdAt: iso(new Date()) };
-      if (v.sell === 'sell') { const inv = createInvoice({ customerId: v.customerId, division: state.div !== 'all' ? state.div : 'hvac', items: [{ id: uid(), name: `Gift card ${g.code}`, qty: 1, price: num(v.amount) / (1 + num(db.settings.taxRate) / 100), cost: 0 }] }); g.invoiceId = inv.id; }
-      db.giftcards.unshift(g); log(`Gift card ${g.code} (${money2(g.amount)}) issued`); modal({ title: 'Gift card created', body: `<p>Give the customer this code:</p><p style="font-size:24px;font-weight:800;letter-spacing:1px;text-align:center"><code>${esc(g.code)}</code></p>`, foot: `<button class="btn" data-act="portalCopy" data-url="${esc(g.code)}">Copy code</button><button class="btn primary" data-dismiss>Done</button>` });
-    } });
+
+
+    </div></article>`;
 }
-function invGift(i) {
-  form({ title: `Redeem gift card — ${i.number}`, fields: [{ k: 'code', label: 'Gift card code', value: '', required: true }], saveLabel: 'Redeem',
-    onSave(v) {
-      const code = v.code.toUpperCase().replace(/[^A-Z0-9]/g, ''), g = db.giftcards.find(x => x.code.replace(/-/g, '') === code);
-      if (!g || gcStatus(g) !== 'active') { toast('That gift card isn’t valid or has no balance'); return false; }
-      const amt = Math.round(Math.min(num(g.balance), invBal(i)) * 100) / 100; if (!(amt > 0)) { toast('Nothing to pay'); return false; }
-      i.payments.push({ id: uid(), amount: amt, method: 'Gift card', date: iso(new Date()), ref: g.code });
-      g.balance = Math.round((num(g.balance) - amt) * 100) / 100; (g.history = g.history || []).unshift({ ts: iso(new Date()), amount: -amt, invoice: i.number });
-      log(`Gift card ${g.code} paid ${money2(amt)} of ${i.number}`); toast(`${money2(amt)} paid — card balance ${money2(g.balance)}`);
-      if (invStatus(i) === 'paid') emit('invoice.paid', 'invoice', i);
-    } });
-}
-
-/* ─── Payment settings ─── */
-ROUTES.paysettings = () => {
-  payInit(); if (!payCan()) return noRight('Payment settings');
-  const s = db.settings, P = s.pay, ed = canEditSettings(), dis = ed ? '' : 'disabled', f = (k, l, v, t = 'text', extra = '') => `<label class="f">${l}<input class="inp" type="${t}" ${dis} data-act-input="paySet" data-k="${k}" value="${esc(v ?? '')}" ${extra}></label>`;
-  return payNav('paysettings') + head('Payment settings', 'Taxes, currency, numbering, terms and the business on your invoices') + (ed ? '' : '<div class="warn-box mb">Only owners and admins can change these settings.</div>') +
-  `<div class="grid g2"><div class="card"><div class="card-h"><h3>Taxes & currency</h3></div><div class="card-b form">
-    ${f('taxRate', 'Sales tax rate (%)', s.taxRate, 'number', 'step="0.001"')}${f('pay.taxName', 'Tax name on invoices', P.taxName)}${f('pay.taxId', 'Tax ID / EIN (optional)', P.taxId)}
-    <label class="f">Currency<select class="inp" ${dis} data-act-input="paySet" data-k="pay.currency">${['USD', 'CAD', 'MXN', 'EUR'].map(c => `<option ${P.currency === c ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
-    <p class="small muted full">Amounts show in US dollars today; the currency is saved for invoices and integrations.</p></div></div>
-  <div class="card"><div class="card-h"><h3>Numbering</h3></div><div class="card-b form">
-    ${f('pay.invPrefix', 'Invoice prefix', P.invPrefix, 'text', 'maxlength="10"')}<label class="f">Next invoice number<input class="inp" type="number" ${dis} data-act-input="payCounter" data-k="inv" value="${Math.max(num(s.counters.inv), ...db.invoices.map(x => parseInt(String(x.number || '').replace(/\D/g, ''), 10) || 0)) + 1}"></label>
-    ${f('pay.ordPrefix', 'Order prefix', P.ordPrefix, 'text', 'maxlength="10"')}${f('pay.docPrefix', 'Document prefix', P.docPrefix, 'text', 'maxlength="10"')}
-    <p class="small muted full">Prefixes use letters, spaces and dashes only (e.g. <code>INV-</code>). Numbers never go backwards, so nothing gets a duplicate number.</p></div></div>
-  <div class="card"><div class="card-h"><h3>Terms</h3></div><div class="card-b form">
-    ${f('pay.dueDays', 'Invoices due after (days)', P.dueDays, 'number')}${f('pay.lowStock', 'Low-stock warning at', P.lowStock, 'number')}
-    <label class="f full">Terms printed on invoices and estimates<textarea class="inp" ${dis} data-act-input="paySet" data-k="terms">${esc(s.terms || '')}</textarea></label>
-    <label class="f full">How to pay (shown in the customer portal when card payments are off)<textarea class="inp" ${dis} data-act-input="paySet" data-k="payInstructions">${esc(s.payInstructions || '')}</textarea></label>
-    <label class="f full">Invoice footer<input class="inp" ${dis} data-act-input="paySet" data-k="pay.footer" value="${esc(P.footer)}"></label></div></div>
-  <div class="card"><div class="card-h"><h3>Issuer</h3></div><div class="card-b form"><p class="small muted full">Who the invoices are from. Leave blank to use your <a href="#/bizprofile">Business profile</a> (${esc(s.company || '—')}).</p>
-    ${f('pay.issuer.name', 'Legal business name', P.issuer.name, 'text', `placeholder="${esc(s.company || '')}"`)}${f('pay.issuer.phone', 'Phone', P.issuer.phone, 'tel', `placeholder="${esc(s.phone || '')}"`)}
-    ${f('pay.issuer.email', 'Billing email', P.issuer.email, 'email', `placeholder="${esc(s.email || '')}"`)}${f('pay.issuer.address', 'Address', P.issuer.address, 'text', `placeholder="${esc(s.address || '')}"`)}</div></div></div>`;
-};
-
-/* ─── Payment integrations ─── */
-const PAY_GATEWAYS = [['stripe', 'Stripe', 'Cards, Apple Pay, Google Pay and ACH bank transfer. Money goes straight to your Stripe account.', true],
-  ['paypal', 'PayPal', 'PayPal and Venmo checkout.'], ['square', 'Square', 'Card payments with your Square account.'], ['authorize', 'Authorize.net', 'Card processing through your merchant account.'], ['nmi', 'NMI', 'Gateway for merchant accounts.']];
-ROUTES.payinteg = () => {
-  payInit(); if (!payCan()) return noRight('Payment integrations');
-  const s = db.settings, ed = canEditSettings(), G = s.pay.gateways;
-  return payNav('payinteg') + head('Payment integrations', 'Where your customers’ payments go') +
-  `<div class="grid g3">${PAY_GATEWAYS.map(([k, n, d, live]) => `<div class="card"><div class="card-b"><div class="row" style="justify-content:space-between"><div class="b">${n}</div>${live ? (s.paymentsEnabled ? '<span class="pill ok">On</span>' : '<span class="pill">Off</span>') : G[k] && G[k].wanted ? '<span class="pill info">Requested</span>' : '<span class="pill">Coming soon</span>'}</div>
-    <p class="small muted">${d}</p>${live ? `<p class="small" id="stripeSt">${cloud.on ? 'Checking…' : 'Sign in to connect.'}</p>
-    <div class="row">${ed ? `<button class="btn sm ${s.paymentsEnabled ? '' : 'primary'}" data-act="payStripeToggle">${s.paymentsEnabled ? 'Turn off online payments' : 'Turn on online payments'}</button><a class="btn sm" href="#/settings">Stripe keys</a>` : ''}</div>`
-    : `<button class="btn sm" ${ed ? '' : 'disabled'} data-act="payGwWant" data-k="${k}">${G[k] && G[k].wanted ? 'Requested ✓' : 'I want this'}</button>`}</div></div>`).join('')}
-    <div class="card"><div class="card-b"><div class="row" style="justify-content:space-between"><div class="b">Manual payments</div><span class="pill ok">On</span></div><p class="small muted">Check, cash, Zelle, financing or bank transfer — record them on the invoice.</p><a class="btn sm" href="#/paysettings">Payment instructions</a></div></div>
-    <div class="card"><div class="card-b"><div class="row" style="justify-content:space-between"><div class="b">QuickBooks Online</div></div><p class="small muted">Send invoices and payments to your accounting.</p><a class="btn sm" href="#/accounting">Accounting sync</a></div></div></div>
-  <p class="small muted mt">Secret keys are never shown in Tasquill after you save them, and only owners and admins can change them.</p>`;
-};
-ROUTES['payinteg:after'] = () => {
-  if (!cloud.on || !$('#stripeSt')) return;
-  cloud.sb.rpc('opsboss_keys_status').then(({ data: k, error }) => { const el = $('#stripeSt'); if (!el) return; const st = k && k.stripe && k.stripe.secretKey;
-    el.innerHTML = error ? 'Couldn’t check the connection.' : st || (k && k.home) ? `✓ Stripe key saved${st ? ` (…${esc(String(st).slice(-4))})` : ''}` : 'No Stripe key yet — add it in Settings › Integrations & keys.'; });
-};
-
-Object.assign(ACT, {
-  payTab: el => { (state.tabs = state.tabs || {})[el.dataset.k] = el.dataset.v; render(); },
-  recEdit: el => recModal(el.dataset.id ? db.recurring.find(x => x.id === el.dataset.id) : null),
-  recToggle: el => { const r = db.recurring.find(x => x.id === el.dataset.id); r.status = r.status === 'active' ? 'paused' : 'active'; save(); render(); if (r.status === 'active') payRecurAuto(); },
-  recRun: async () => { const n = await payRecurRun(true); toast(n ? `${n} invoice${n === 1 ? '' : 's'} created` : 'Nothing due today'); render(); },
-  tplEdit: el => tplModal(el.dataset.id ? db.invtpls.find(x => x.id === el.dataset.id) : null),
-  tplFromInv: el => { const i = db.invoices.find(x => x.id === el.dataset.id); tplModal(null, JSON.parse(JSON.stringify(i.items.filter(x => !x.coupon)))); },
-  tplUse: el => { const t = db.invtpls.find(x => x.id === el.dataset.id);
-    form({ title: `New invoice from “${t.name}”`, fields: [{ k: 'customerId', label: 'Customer', type: 'select', options: custOptions(), value: (db.customers[0] || {}).id }], saveLabel: 'Create invoice',
-      onSave(v) { const inv = createInvoice({ customerId: v.customerId, division: state.div !== 'all' ? state.div : 'hvac', items: JSON.parse(JSON.stringify(t.items)).map(x => ({ ...x, id: uid() })), note: t.notes }); inv.due = ymd(addDays(new Date(), num(t.dueDays) || 15)); setTimeout(() => { location.hash = '#/invoice/' + inv.id; }, 0); } }); },
-  invCoupon: el => invCoupon(db.invoices.find(x => x.id === el.dataset.id)),
-  invGift: el => invGift(db.invoices.find(x => x.id === el.dataset.id)),
-  docNew: el => docModal(null, el.dataset.tpl || ''),
-  docEdit: el => docModal(db.contracts.find(x => x.id === el.dataset.id)),
-  docSend: el => docSend(db.contracts.find(x => x.id === el.dataset.id)),
-  docPrint: el => docPrint(db.contracts.find(x => x.id === el.dataset.id)),
-  docVoid: el => confirmDlg('Void this document? Its signing link stops working.', () => { const d = db.contracts.find(x => x.id === el.dataset.id); d.status = 'void'; d.voidAt = iso(new Date()); log(`Document ${d.number} voided`); }),
-  docSig: async el => { const { data } = await cloud.sb.from('opsboss_portal_events').select('id').eq('kind', 'doc').eq('record_id', el.dataset.id).eq('event', 'signed').order('created_at', { ascending: false }).limit(1);
-    if (data && data[0]) ACT.viewSig({ dataset: { ev: data[0].id } }); else toast('Signature not found'); },
-  docStarters: () => { payInit(); DOC_STARTERS.forEach(([name, body]) => db.doctpls.push({ id: uid(), name, body, createdAt: iso(new Date()) })); save(); render(); toast('Starter templates added — edit them to fit your business'); },
-  dtplEdit: el => dtplModal(el.dataset.id ? db.doctpls.find(x => x.id === el.dataset.id) : null),
-  ordNew: () => ordModal(),
-  ordFulfill: el => ordFulfill(db.orders.find(x => x.id === el.dataset.id)),
-  ordCancel: el => confirmDlg('Cancel this order? Its invoice is voided.', () => { const o = db.orders.find(x => x.id === el.dataset.id), i = db.invoices.find(x => x.id === o.invoiceId); o.status = 'cancelled'; o.cancelledAt = iso(new Date()); if (i && !i.payments.length) i.status = 'void'; log(`Order ${o.number} cancelled`); }),
-  plEdit: el => plModal(el.dataset.id ? db.paylinks.find(x => x.id === el.dataset.id) : null),
-  prodEdit: el => prodModal(el.dataset.id ? pbItem(el.dataset.id) : null),
-  prodLink: el => { payInit(); const p = pbItem(el.dataset.id); let l = db.paylinks.find(x => x.mode === 'product' && x.productId === p.id);
-    if (!l) { l = { id: uid(), pub: payKey(), title: '', desc: '', mode: 'product', productId: p.id, allowQty: true, maxQty: 10, allowCoupon: true, tax: true, division: '', active: true, createdAt: iso(new Date()) }; db.paylinks.unshift(l); p.online = true; save(); render(); }
-    ACT.portalCopy({ dataset: { url: payUrl('pay.html', 'k=' + l.pub) } }); },
-  colEdit: el => { payInit(); const c = el.dataset.id ? prodCol(el.dataset.id) : null;
-    form({ title: c ? 'Edit collection' : 'New collection', fields: [{ k: 'name', label: 'Name', value: c ? c.name : '', required: true, full: true }, { k: 'desc', label: 'Description', type: 'textarea', value: c ? c.desc : '', full: true }],
-      extraFoot: c ? '<button class="btn danger" id="colDel" style="margin-right:auto">Delete</button>' : '',
-      onSave(v) { if (c) Object.assign(c, v); else db.settings.collections.push({ id: uid(), ...v }); } });
-    if (c) $('#colDel').onclick = () => { $('.modal-bg:last-child').remove(); confirmDlg('Delete this collection? Its products stay.', () => { db.settings.collections = db.settings.collections.filter(x => x.id !== c.id); db.pricebook.forEach(p => { if (p.collectionId === c.id) p.collectionId = ''; }); }); }; },
-  stockAdj: el => { const p = pbItem(el.dataset.id);
-    form({ title: `Adjust stock — ${p.name}`, fields: [{ k: 'qty', label: 'Change (+ received, − used or lost)', type: 'number', value: 0, required: true }, { k: 'note', label: 'Reason', value: '' }],
-      onSave(v) { if (!num(v.qty)) { toast('Enter a change'); return false; } p.stock = num(p.stock) + num(v.qty); (p.stockLog = p.stockLog || []).unshift({ ts: iso(new Date()), qty: num(v.qty), note: v.note || 'Adjustment' }); p.stockLog = p.stockLog.slice(0, 50); } }); },
-  revEdit: el => { payInit(); const r = el.dataset.id ? db.previews.find(x => x.id === el.dataset.id) : null;
-    form({ title: r ? 'Edit review' : 'Add a review', fields: [{ k: 'productId', label: 'Product', type: 'select', options: db.pricebook.map(p => [p.id, p.name]), value: r ? r.productId : (db.pricebook[0] || {}).id },
-      { k: 'customerId', label: 'Customer', type: 'select', options: [['', '—'], ...custOptions()], value: r ? r.customerId : '' }, { k: 'rating', label: 'Rating', type: 'select', options: [5, 4, 3, 2, 1].map(n => [String(n), '★'.repeat(n)]), value: r ? String(r.rating) : '5' },
-      { k: 'status', label: 'Status', type: 'select', options: [['pending', 'Pending'], ['published', 'Published'], ['hidden', 'Hidden']], value: r ? r.status : 'published' }, { k: 'text', label: 'Review', type: 'textarea', value: r ? r.text : '', full: true }],
-      extraFoot: r ? '<button class="btn danger" id="revDel" style="margin-right:auto">Delete</button>' : '',
-      onSave(v) { const o = { ...v, rating: num(v.rating) }; if (r) Object.assign(r, o); else db.previews.unshift({ id: uid(), createdAt: iso(new Date()), ...o }); } });
-    if (r) $('#revDel').onclick = () => { $('.modal-bg:last-child').remove(); confirmDlg('Delete this review?', () => { db.previews = db.previews.filter(x => x.id !== r.id); }); }; },
-  revSt: el => { const r = db.previews.find(x => x.id === el.dataset.id); r.status = r.status === 'published' ? 'hidden' : 'published'; save(); render(); },
-  cpnEdit: el => cpnModal(el.dataset.id ? db.coupons.find(x => x.id === el.dataset.id) : null),
-  gcNew: () => gcModal(),
-  gcVoid: el => confirmDlg('Void this gift card? Its balance can no longer be used.', () => { const g = db.giftcards.find(x => x.id === el.dataset.id); g.status = 'void'; log(`Gift card ${g.code} voided`); }),
-  txRefund: el => { const i = db.invoices.find(x => x.id === el.dataset.inv); txRefund(i, i.payments.find(p => p.id === el.dataset.id)); },
-  txCsv: () => { const rows = [['Date', 'Customer', 'Invoice', 'Method', 'Reference', 'Amount', 'Fee'], ...allPayments().filter(divOK).map(p => [ymd(new Date(p.date)), cust(p.inv.customerId).name, p.inv.number, p.method || '', p.ref || '', num(p.amount).toFixed(2), num(p.fee).toFixed(2)])];
-    const csv = rows.map(r => r.map(x => `"${String(x).replace(/"/g, '""')}"`).join(',')).join('\n'), a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = `transactions-${ymd(new Date())}.csv`; a.click(); },
-  payStripeToggle: () => { db.settings.paymentsEnabled = !db.settings.paymentsEnabled; save(); render(); toast(db.settings.paymentsEnabled ? 'Online payments on — customers see “Pay” in the portal' : 'Online payments off'); },
-  payGwWant: el => { payInit(); const G = db.settings.pay.gateways; G[el.dataset.k] = { wanted: !(G[el.dataset.k] || {}).wanted, at: iso(new Date()) }; save(); render(); },
+document.addEventListener('keydown',e=>{
+  if(['Enter',' '].includes(e.key)&&e.target.matches?.('.compactCards label[role="button"]')){
+    e.preventDefault();e.target.querySelector('input[type="file"]')?.click();
+  }
 });
-Object.assign(INPUT, {
-  paySet: el => { if (!canEditSettings()) return; payInit(); const path = el.dataset.k.split('.'); let o = db.settings; path.slice(0, -1).forEach(k => { o = o[k] = o[k] || {}; });
-    let v = el.type === 'number' ? num(el.value) : el.value; const last = path[path.length - 1];
-    if (/Prefix$/.test(last) && v && !/^[A-Za-z][A-Za-z -]{0,9}$/.test(v)) { toast('Prefixes use letters, spaces and dashes only'); el.value = o[last] || ''; return; }
-    o[last] = v; save(); },
-  payCounter: el => { if (!canEditSettings()) return; payInit(); const cur = Math.max(num(db.settings.counters.inv), ...db.invoices.map(x => parseInt(String(x.number || '').replace(/\D/g, ''), 10) || 0)), want = Math.round(num(el.value)) - 1;
-    if (want < cur) { toast(`The next number can’t be lower than ${cur + 1}`); el.value = cur + 1; return; } db.settings.counters.inv = want; save(); },
-  txF: el => { state.payTx[el.dataset.k] = el.value; setTimeout(render, 0); },
-  prodQ: el => { state.payProdQ = el.value; setTimeout(render, 0); },
-});
-// Apps: grupo Payments (solo lo que el rol puede abrir; appOK lo filtra).
-APP_CATS.splice(APP_CATS.findIndex(c => c[0] === 'Business'), 0, ['Payments', [['invoices', 'Invoices', 'receipt'], ['recurring', 'Recurring invoices', 'repeat'], ['contracts', 'Documents & contracts', 'pen'], ['orders', 'Orders', 'box'], ['paylinks', 'Payment links', 'link'], ['transactions', 'Transactions', 'dollar'], ['plans', 'Subscriptions', 'repeat'], ['products', 'Products', 'tag'], ['coupons', 'Coupons', 'tag'], ['giftcards', 'Gift cards', 'gift']]]);
-/* ═════════════ Leads → Marketing Leads; Closed Won → deal en el pipeline del servicio ═════════════ */
-// La etapa "Closed Won" de Marketing Leads (clave mwon). Si la empresa ya editó sus pipelines, se agrega antes de "Not Interested".
-function mktEnsureWon() {
-  const L = db && db.settings && db.settings.pipelines; if (!L) return false;
-  const mk = L.find(p => p.marketing); if (!mk || mk.stages.some(st => st[0] === 'mwon' || st[2] === 'won')) return false;
-  const i = mk.stages.findIndex(st => st[0] === 'notint'); mk.stages.splice(i < 0 ? mk.stages.length : i, 0, ['mwon', 'Closed Won', 'won']); return true;
+ACT.repFollowDone=el=>{
+  if(!isSales()||!compactRole())return;
+  const r=myWorkRows().find(l=>l.id===el.dataset.id), t=r&&repFollow(r);
+  if(!t||t.done||!compactAllowed('pipeline')||!workFlags(r).open)return;
+  t.done=true;t.doneAt=iso(new Date());leadTaskIdx=null;
+  if(r.next&&t.followKey==='lead:'+r.id+'@'+r.next)r.next='';
+  (r.history||=[]).unshift({ts:t.doneAt,by:me(),text:'Follow-up task completed'});
+  save();render();toast('Follow-up completed');
+};
+ACT.fieldNote=el=>{
+  const j=crewJob(el.dataset.id),author=cloud.techId;
+  if(!j||!crewActive(j))return;
+  form({title:'Project note',fields:[{k:'note',type:'textarea',label:'Update for the office',required:true,full:true}],onSave(v){
+    if(crewJob(j.id)!==j||!crewActive(j)||author!==cloud.techId)return false;
+    crewUpdate(j,v.note);
+    toast('Note added');
+  }});
+};
+function compactPage(route,id){
+  if(route==='reminders')return reminderPage();
+  const sales=isSales(), denied=head('Not available','This page is outside your assignments.','<a href="#/home" class="btn">My work</a>');
+  if(!compactAllowed(route))return denied;
+  if(route==='integrations')return head('Settings','Integrations · Personal connections',appInstall())+googleSteps()+
+    '<div class="in-grid">'+integFor().map(integCard).join('')+'</div><button class="btn mt" data-act="signOut">Sign out</button>';
+  if(route==='salesRank')return salesPage(true);
+  if(route==='mycomm')return ROUTES.mycomm();
+  if(route==='schedule'||route==='calendar')return workCalendar();
+  if(!cloud.techId)return head('Profile needed','Ask an administrator to link your sign-in email to a Team member.');
+  if(sales?!compactAllowed('pipeline'):!compactAllowed('job')&&!compactAllowed('photos'))return denied;
+  const rows=myWorkRows();
+  if(route==='reports')return repReport(rows);
+  const detail=['deal','job','photos'].includes(route);
+  const list=detail?rows.filter(r=>r.id===id):rows;
+  if(detail&&!list.length)return denied;
+  const key=JSON.stringify([cloud.company?.id,cloud.user?.id,cloud.techId,cloud.role]);
+  if(key!==workFilter.key)workFilter={key,tab:'all',q:''};
+  const filters=sales?[['all','All'],['late','Overdue'],['today','Today'],['missing','No date'],['open','Open'],['won','Won'],['lost','Lost']]:[['all','All'],['today','Today'],['active','Active'],...(compactAllowed('photos')?[['photos','Photos']]:[]),['review','Review'],['finished','Done']];
+  filters.splice(1,0,['focus',sales?'Due or no date':'Today or returned']);
+  if(!sales)filters.splice(2,0,['returned','Returned']);
+  if(!filters.some(([k])=>k===workFilter.tab))workFilter.tab='all';
+  const flags=list.map(workFlags);
+  if(sales)list.sort((a,b)=>Number(workFlags(b).due)-Number(workFlags(a).due)||Number(workFlags(b).open)-Number(workFlags(a).open)||String(repWhen(a)||'z').localeCompare(String(repWhen(b)||'z')));
+  else list.sort((a,b)=>Number(workFlags(b).returned)-Number(workFlags(a).returned)||Number(workFlags(b).today)-Number(workFlags(a).today)||Number(workFlags(b).active)-Number(workFlags(a).active)||String(a.start||'z').localeCompare(String(b.start||'z')));
+  return '<section class="workHub '+(sales?'repHub':'crewHub')+'">'+head(sales?(detail?'Deal details':'My leads'):(detail?'Work details':'My projects'),new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}),detail?'<a class="btn" href="#/home">Back to list</a>':sales?repPortalLink()+'<button class="btn primary" data-act="newLead">＋ Create New Opportunity</button>':'')+
+    (sales&&!detail?'<a class="btn sm mb" href="#/salesRank">Sales ranking →</a>'+repStart(rows):'')+
+    (!detail&&list.length?`<div class="workTools"><label>${ico('search')}<input class="inp" id="assignedSearch" type="search" value="${esc(workFilter.q)}" placeholder="${sales?'Name, phone, city or service':'Customer, project or service'}" aria-label="Search my assignments"></label>
+    <div class="workFilters">${filters.map(([k,label])=>`<button data-act="workFilter" data-filter="${k}" aria-pressed="${k===workFilter.tab}">${label} <b>${flags.filter(f=>f[k]).length}</b></button>`).join('')}</div></div>
+    <div class="workLine workMeta"><span id="assignedCount" aria-live="polite"></span><span>${sales?'Due first':'Returned first'}</span></div>
+    <div class="empty" hidden id="workEmpty">No matches <button class="btn" data-act="workFilter" data-filter="all" data-reset="1">Reset filters</button></div>`:'')+
+    '<div class="grid g3 compactCards">'+(list.map(r=>myWorkCard(r,detail)).join('')||'<div class="card card-b">No assignments yet. New work will appear here.</div>')+'</div></section>';
 }
-const mktWonKey = () => { const mk = (db.settings.pipelines || []).find(p => p.marketing); const st = mk && mk.stages.find(x => x[2] === 'won' || x[0] === 'mwon'); return st ? st[0] : 'mwon'; };
-// Pipeline del servicio para un lead de marketing: el pipeline propio de su división (Solar, HVAC, Roofing).
-function svcPipeFor(l) {
-  const div = l.division && DIV[l.division] ? l.division : 'solar';
-  const P = (db.settings.pipelines || DEFAULT_PIPES()).find(p => !p.marketing && p.builtin && p.division === div) || (db.settings.pipelines || DEFAULT_PIPES()).find(p => !p.marketing && p.division === div);
-  return P ? [P.key, div, (P.stages.find(st => !st[2]) || P.stages[0])[0]] : [div, div, 'new'];
+
+function hsDealKey(l){
+ const native=String(l.id||'').match(/^hs-d-(\d+)$/);
+ if(native)return native[1];
+ const linked=String(l.hubspotId||'');
+ return /^\d+$/.test(linked)?linked:'';
 }
-// Crea (una sola vez) el deal de servicio de un lead de marketing cerrado. El id fijo evita duplicados entre dispositivos.
-function mktWonDeal(l) {
-  if (!l || l.stage !== mktWonKey()) return null;
-  const id = 'mw-' + l.id; let d = db.leads.find(x => x.id === id || x.fromLeadId === l.id);
-  if (d) { if (!l.dealId) l.dealId = d.id; return d; }
-  const [pk, div, stage] = svcPipeFor(l), now = iso(new Date());
-  d = { id, customerId: l.customerId, division: div, pipeline: pk, stage, stageAt: now, createdAt: now, title: l.title || `${DIV[div].name} — ${cust(l.customerId).name}`, value: num(l.value), owner: l.owner || '', source: l.source || 'Marketing', sourceKey: l.sourceKey || '', fromLeadId: l.id, notes: l.notes || '',
-    history: [{ ts: now, by: me(), text: `Created from marketing lead (Closed Won)` }] };
-  db.leads.unshift(d); l.dealId = id;
-  l.history = [{ ts: now, by: me(), text: `Closed Won → deal created in ${PIPELINES[pk] ? PIPELINES[pk].name : DIV[div].name}` }, ...(l.history || [])].slice(0, 120);
-  log(`Marketing lead closed: deal created in ${PIPELINES[pk] ? PIPELINES[pk].name : DIV[div].name} for ${cust(l.customerId).name}`); emit('lead.created', 'lead', d);
-  return d;
+function hsDeals(){
+ return db.leads.filter(l=>hsDealKey(l));
 }
-{ const _mv = moveLeadStage; moveLeadStage = (l, to) => { const ok = _mv(l, to); if (ok && l && l.stage === mktWonKey()) { const d = mktWonDeal(l); if (d) { save(); setTimeout(() => toast(`Deal created in ${PIPELINES[d.pipeline] ? PIPELINES[d.pipeline].name : 'its pipeline'}`), 50); } } return ok; }; }
-// Al abrir Tasquill: agrega la etapa Closed Won y crea los deals de leads cerrados en otro dispositivo o por una automatización.
-let mktSweepAt = 0;
-function mktSweep() {
-  if (!db || !db.settings || Date.now() - mktSweepAt < 60e3) return; mktSweepAt = Date.now();
-  if (cloud.on && !canEditSettings() && !['office', 'ops', 'ops_manager', 'sales_manager', 'marketing'].includes(cloud.role)) return;
-  let ch = false; if (canEditSettings() && mktEnsureWon()) { ch = true; applyPipelines(); }
-  const k = mktWonKey(); db.leads.filter(l => l.stage === k && !l.dealId).forEach(l => { if (mktWonDeal(l)) ch = true; });
-  if (ch) save();
+function hsReviewAllowed(){return cloud.on&&canAdmin()&&routeAllowed('jobs')&&routeAllowed('deal')}
+function hsReviewRows(){
+  const customers=new Map(db.customers.map(c=>[c.id,c]));
+  const ops=['solar','hs_29151873','hs_8165027','hs_70702005'];
+  return hsDeals().map(l=>{
+    const c=customers.get(l.customerId),j=leadJob(l),stage=leadStageName(l)||l.stage||'';
+    const pipe=PIPELINES[l.pipeline]?.name||l.pipeline||'Unknown';
+    const missing=!c||c.archived||/^hs-co-deal/.test(c.id);
+    const closed=l.archived||leadCat(l)==='lost'||/cancel|complete|withdraw|inactiv|terminated|closed lost/i.test(stage);
+    const candidate=!closed&&!j&&(ops.includes(l.pipeline)||l.stage==='won'||/\b(contract signed|closed won|install scheduled)\b/i.test(stage));
+    const conflict=!!(l.jobId||db.leads.some(x=>x.id!==l.id&&x.customerId===l.customerId&&!x.archived&&ops.includes(x.pipeline)&&!CLOSED.includes(x.stage))||db.jobs.some(x=>x.leadId===l.id||x.customerId===l.customerId)||l.estimateId&&db.estimates.some(e=>e.id===l.estimateId&&(e.jobId||e.status!=='approved')));
+    const status=j?'Linked':l.hsReviewReason?'Check links':closed?'Closed / inactive':missing?'Check contact':conflict?'Check links':candidate?'Review for scheduling':'Sales';
+    const search=[c?.name,l.hsReviewReason,l.title,l.id,hsDealKey(l),l.hubspotOwnerName,l.ownerName,stage,pipe].join(' ').toLowerCase();
+    return {l,j,c,stage,pipe,status,search,missing};
+  });
 }
-{ const _r = render; render = (...a) => { try { mktSweep(); } catch (e) { console.warn('mktSweep', e); } return _r(...a); }; }
-// Ajustes › Pipelines: cómo entran los leads.
-{ const _pe = ROUTES.pipelinesEdit; ROUTES.pipelinesEdit = (...a) => { const h = _pe(...a); if (!canEditSettings()) return h;
-  const card = `<div class="card mb" id="leadRouting"><div class="card-h"><h3>How leads come in</h3></div><div class="card-b small">
-    <p>Every new lead (HighLevel forms, website, Meta, calendars) lands in <b>Marketing Leads</b>. It moves to the Solar, HVAC or Roofing pipeline only when it reaches <b>Closed Won</b> — Tasquill then creates the deal in that service’s pipeline.</p>
-    <label class="f" style="max-width:420px">Tasks for marketing leads<select class="inp" data-act-input="mktTasks"><option value="1" ${db.settings.noMarketingTasks ? '' : 'selected'}>Create tasks (first call, visit prep, automations)</option><option value="0" ${db.settings.noMarketingTasks ? 'selected' : ''}>Don’t create tasks — only operations tasks</option></select></label></div></div>`;
-  const k = h.indexOf('<div class="card'); return k > 0 ? h.slice(0, k) + card + h.slice(k) : h + card; }; }
-INPUT.mktTasks = el => { if (!canEditSettings()) return; db.settings.noMarketingTasks = el.value === '0'; save(); toast(db.settings.noMarketingTasks ? 'Marketing leads won’t get tasks' : 'Marketing leads get tasks again'); };
-// Color de marca (Settings › Company › Brand color) en toda la interfaz: selección, íconos activos, pestañas, casillas.
-let brandApplied = null;
-function applyBrandColor() {
-  const c = /^#[0-9a-f]{6}$/i.test((db && db.settings && db.settings.brandColor) || '') ? db.settings.brandColor.toLowerCase() : '';
-  if (c === brandApplied) return; brandApplied = c; const h = document.documentElement;
-  if (c) { h.style.setProperty('--brand', c); h.classList.add('cbrand'); } else { h.style.removeProperty('--brand'); h.classList.remove('cbrand'); }
+function hsCompare(text,kind){
+  const [header,...rows]=csvParse(text.replace(/^\uFEFF/,''));
+  const deal=kind==='deal',idx=header?.findIndex(h=>(deal?/^(record id|deal id|hs_object_id|id de registro|id del negocio)$/i:/^(record id|contact id|hs_object_id|id de registro|id del contacto)$/i).test(h.trim()));
+  if(!(idx>=0)||!rows.length)throw Error('Use a HubSpot CSV with a Record ID column and at least one row.');
+  const existing=new Set(deal?hsDeals().map(hsDealKey):db.customers.flatMap(c=>[String(c.id).match(/^hs-c-(\d+)$/)?.[1],String(c.hubspotId).match(/^c(\d+)$/)?.[1]]).filter(Boolean));
+  const ids=new Set();let invalid=0,duplicates=0;
+  for(const row of rows){
+    const id=String(row[idx]||'').trim();
+    if(!/^\d+$/.test(id)){invalid++;continue}
+    if(ids.has(id))duplicates++;
+    ids.add(id);
+  }
+  const missing=[...ids].filter(id=>!existing.has(id));
+  return {matched:ids.size-missing.length,missing,invalid,duplicates};
 }
-{ const _r = render; render = (...a) => { try { applyBrandColor(); } catch (e) { /* ignore */ } return _r(...a); }; }
-{ const _s = INPUT.setting; INPUT.setting = el => { _s(el); if (el.dataset.k === 'brandColor') applyBrandColor(); }; }
-// Menú: grupo Operations con Tasks (y el trabajo de campo), para encontrar las tareas sin buscarlas en Inbox.
-{ const ops = ['tasks', 'field', 'permits', 'service'];
-  NAV_GROUPS.forEach(g => { g.items = g.items.filter(r => !ops.includes(r)); });
-  NAV_GROUPS.splice(NAV_GROUPS.findIndex(g => g.k === 'inbox') + 1, 0, { k: 'operations', label: 'Operations', ic: 'briefcase', items: ops });
-  const so = APP_CATS.find(c => c[0] === 'Sales & Operations'); if (so && !so[1].some(x => x[0] === 'tasks')) so[1].splice(0, 0, ['tasks', 'Tasks', 'checkSquare']);
-  NAV_ICON.tasks = NAV_ICON.tasks || 'checkSquare'; }
-/* ═════════════ Acciones masivas: deals y proyectos (seleccionar todo de una) ═════════════ */
-const dealSel = new Set(), jobSel = new Set(); let pvLastIds = [], jobLastIds = [];
-const csvOut = (name, rows) => download(`${name}-${ymd(new Date())}.csv`, '\ufeff' + rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n'), 'text/csv');
-const bkBar = (kind, n, total, acts) => `<div class="tk-bulk bk-bar${n ? ' on' : ''}"><label class="tk-all"><input type="checkbox" class="tk-sel" data-act-input="bkAll" data-k="${kind}" ${n && n === total ? 'checked' : ''} ${total ? '' : 'disabled'}> Select all <span class="muted">(${total})</span></label>${n ? `<b class="tk-count">${n} selected</b><div class="tk-acts">${acts}<button class="btn sm ghost" data-act="bkClear" data-k="${kind}">Clear</button></div>` : `<span class="muted small">Tick rows, or select all, to act on many at once.</span>`}</div>`;
-const bkBox = (kind, id, on, label) => `<input type="checkbox" class="tk-sel" data-act-input="bkOne" data-k="${kind}" data-id="${id}" ${on ? 'checked' : ''} aria-label="Select ${esc(label)}" onclick="event.stopPropagation()">`;
-// Deals: vista de tabla con casillas.
-{ const _pt = pvTable; pvTable = (pk, P, leads) => {
-  pvLastIds = leads.map(l => l.id); const vis = new Set(pvLastIds); [...dealSel].forEach(id => { if (!vis.has(id)) dealSel.delete(id); });
-  const n = dealSel.size, all = n > 0 && n === pvLastIds.length;
-  let h = _pt(pk, P, leads).replace('<thead><tr>', `<thead><tr><th style="width:34px"><input type="checkbox" class="tk-sel" data-act-input="bkAll" data-k="deal" ${all ? 'checked' : ''} aria-label="Select all deals"></th>`)
-    .replace(/<tr class="pv-row([^"]*)" data-lead-row="([^"]+)">/g, (m, cls, id) => `<tr class="pv-row${cls}${dealSel.has(id) ? ' tk-on' : ''}" data-lead-row="${id}"><td>${bkBox('deal', id, dealSel.has(id), 'deal')}</td>`)
-    .replace('<td colspan="8"><div class="empty">No deals match', '<td colspan="9"><div class="empty">No deals match');
-  const acts = `<button class="btn sm primary" data-act="dealBulk" data-op="stage">Move to stage</button><button class="btn sm" data-act="dealBulk" data-op="owner">${ico('userPlus')} Assign owner</button><button class="btn sm" data-act="dealBulk" data-op="csv">${ico('download')} Export</button>${canAdmin() ? `<button class="btn sm danger" data-act="dealBulk" data-op="delete">${ico('trash')} Delete</button>` : ''}`;
-  return bkBar('deal', n, pvLastIds.length, acts) + h;
-}; }
-// En el tablero, un acceso directo a la selección masiva (cambia a la vista de tabla).
-{ const _p = ROUTES.pipeline; ROUTES.pipeline = (...a) => { const h = _p(...a); if (PV().view === 'table') return h;
-  const k = h.indexOf('<div class="kanban hs"'); return k > 0 ? h.slice(0, k) + `<div class="bk-hint"><button class="btn sm" data-act="pvView" data-v="table">${ico('check')} Select deals for bulk actions</button></div>` + h.slice(k) : h; }; }
-// Proyectos.
-{ const _j = ROUTES.jobs; ROUTES.jobs = (...a) => {
-  let h = _j(...a); const ids = [...h.matchAll(/<tr class="click" data-go="#\/job\/([^"]+)">/g)].map(m => m[1]); jobLastIds = ids;
-  const vis = new Set(ids); [...jobSel].forEach(id => { if (!vis.has(id)) jobSel.delete(id); });
-  const n = jobSel.size, all = n > 0 && n === ids.length;
-  h = h.replace('<table class="jb-table"><thead><tr>', `<table class="jb-table"><thead><tr><th style="width:34px"><input type="checkbox" class="tk-sel" data-act-input="bkAll" data-k="job" ${all ? 'checked' : ''} aria-label="Select all projects"></th>`)
-    .replace(/<tr class="click" data-go="#\/job\/([^"]+)">/g, (m, id) => `<tr class="click${jobSel.has(id) ? ' tk-on' : ''}" data-go="#/job/${id}"><td>${bkBox('job', id, jobSel.has(id), 'project')}</td>`);
-  const acts = `<button class="btn sm primary" data-act="jobBulk" data-op="status">Change status</button><button class="btn sm" data-act="jobBulk" data-op="crew">${ico('userPlus')} Add crew</button><button class="btn sm" data-act="jobBulk" data-op="csv">${ico('download')} Export</button>${canAdmin() ? `<button class="btn sm danger" data-act="jobBulk" data-op="delete">${ico('trash')} Delete</button>` : ''}`;
-  const k = h.indexOf('<div class="table-wrap"><table class="jb-table">'); return k > 0 ? h.slice(0, k) + bkBar('job', n, ids.length, acts) + h.slice(k) : h;
-}; }
-const bkSet = k => k === 'deal' ? dealSel : jobSel, bkIds = k => k === 'deal' ? pvLastIds : jobLastIds;
-const toTrash = (coll, rec, name) => { db.trash = db.trash || []; db.trash = db.trash.filter(t => t.id !== rec.id); db.trash.unshift({ id: rec.id, coll, name, data: JSON.parse(JSON.stringify(rec)), deletedAt: iso(new Date()), deletedBy: me() }); };
-Object.assign(INPUT, {
-  bkOne: el => { const s = bkSet(el.dataset.k); el.checked ? s.add(el.dataset.id) : s.delete(el.dataset.id); render(); },
-  bkAll: el => { const s = bkSet(el.dataset.k); if (el.checked) bkIds(el.dataset.k).forEach(id => s.add(id)); else s.clear(); render(); },
-});
-Object.assign(ACT, {
-  bkClear: el => { bkSet(el.dataset.k).clear(); render(); },
-  dealBulk: el => {
-    const op = el.dataset.op, L = db.leads.filter(l => dealSel.has(l.id)), n = L.length, w = n === 1 ? 'deal' : 'deals', now = iso(new Date());
-    const fin = msg => { dealSel.clear(); save(); render(); toast(msg); };
-    if (!n) return;
-    if (op === 'stage') { const pk = leadPipe(L[0]), P = PIPELINES[pk];
-      form({ title: `Move ${n} ${w}`, saveLabel: 'Move', fields: [{ k: 'stage', label: `Stage (${P.name})`, type: 'select', options: P.stages.map(([k, v]) => [k, v]) }, ...(L.some(l => leadPipe(l) !== pk) ? [{ type: 'html', html: '<p class="small warn-box full">Only deals in this pipeline are moved.</p>' }] : [])],
-        onSave(v) { let r = ''; if (v.stage === 'lost') { r = (prompt('Why were these deals lost? (required)') || '').trim(); if (!r) return false; }
-          let moved = 0; L.filter(l => leadPipe(l) === pk && l.stage !== v.stage).forEach(l => { const from = leadStageName(l); l.stage = v.stage; l.stageAt = now; if (r) l.lostReason = r; l.history = [{ ts: now, by: me(), text: `Stage ${from} → ${leadStageName(l)} (bulk)` }, ...(l.history || [])].slice(0, 120); emit('lead.stage', 'lead', l, { to: l.stage }); if (l.stage === mktWonKey()) mktWonDeal(l); moved++; });
-          log(`${moved} deals moved to ${(P.stages.find(s => s[0] === v.stage) || [, v.stage])[1]} (bulk)`); setTimeout(() => fin(`${moved} ${moved === 1 ? 'deal' : 'deals'} moved`), 0); } });
-    } else if (op === 'owner') form({ title: `Assign ${n} ${w}`, saveLabel: 'Assign', fields: [{ k: 'owner', label: 'Owner', type: 'select', options: [['', '— Unassigned'], ...db.techs.map(t => [t.id, t.name])] }],
-      onSave(v) { L.forEach(l => { l.owner = v.owner; l.history = [{ ts: now, by: me(), text: `Owner → ${v.owner ? (tech(v.owner) || {}).name : 'unassigned'} (bulk)` }, ...(l.history || [])].slice(0, 120); }); setTimeout(() => fin(`${n} ${w} assigned`), 0); } });
-    else if (op === 'csv') csvOut('deals', [['Customer', 'Deal', 'Pipeline', 'Stage', 'Value', 'Owner', 'Source', 'Created'], ...L.map(l => [cust(l.customerId).name, l.title, (PIPELINES[leadPipe(l)] || {}).name || '', leadStageName(l), num(l.value).toFixed(2), leadOwnerName(l), srcEN(l.source), l.createdAt ? ymd(new Date(l.createdAt)) : ''])]);
-    else if (op === 'delete' && canAdmin()) confirmDlg(`Delete ${n} ${w}? They go to the trash (admins can restore them).`, () => { const ids = new Set(L.map(l => l.id)); L.forEach(l => toTrash('leads', l, `${cust(l.customerId).name} — ${l.title || 'deal'}`)); db.leads = db.leads.filter(l => !ids.has(l.id)); dealSel.clear(); log(`${n} deals deleted (bulk)`); toast(`${n} ${w} deleted`); });
-  },
-  jobBulk: el => {
-    const op = el.dataset.op, J = db.jobs.filter(j => jobSel.has(j.id)), n = J.length, w = n === 1 ? 'project' : 'projects';
-    const fin = msg => { jobSel.clear(); save(); render(); toast(msg); };
-    if (!n) return;
-    if (op === 'status') form({ title: `Change status of ${n} ${w}`, saveLabel: 'Change', fields: [{ k: 'status', label: 'Status', type: 'select', options: Object.entries(JOB_ST).map(([k, v]) => [k, v[0]]) }],
-      onSave(v) { J.forEach(j => { if (j.status !== v.status) { j.status = v.status; emit('job.status', 'job', j, { to: v.status }); } }); log(`${n} projects → ${JOB_ST[v.status][0]} (bulk)`); setTimeout(() => fin(`${n} ${w} updated`), 0); } });
-    else if (op === 'crew') form({ title: `Add crew to ${n} ${w}`, saveLabel: 'Add', fields: [{ k: 'tech', label: 'Team member', type: 'select', options: db.techs.map(t => [t.id, t.name]) }],
-      onSave(v) { if (!v.tech) return false; J.forEach(j => { j.techIds = [...new Set([...(j.techIds || []), v.tech])]; }); setTimeout(() => fin(`${(tech(v.tech) || {}).name || 'Crew'} added to ${n} ${w}`), 0); } });
-    else if (op === 'csv') csvOut('projects', [['#', 'Project', 'Service', 'Customer', 'Scheduled', 'Crew', 'Status', 'Amount'], ...J.map(j => [j.number, j.title, (DIV[j.division] || {}).name || '', cust(j.customerId).name, j.start ? ymd(j.start) : '', (j.techIds || []).map(t => (tech(t) || {}).name).filter(Boolean).join(' / '), (JOB_ST[j.status] || [j.status])[0], totalOf(j.items || []).toFixed(2)])]);
-    else if (op === 'delete' && canAdmin()) confirmDlg(`Delete ${n} ${w}? They go to the trash (admins can restore them).`, () => { const ids = new Set(J.map(j => j.id)); J.forEach(j => toTrash('jobs', j, `${j.number} ${j.title || ''}`)); db.jobs = db.jobs.filter(j => !ids.has(j.id)); jobSel.clear(); log(`${n} projects deleted (bulk)`); toast(`${n} ${w} deleted`); });
-  },
-});
-// Contactos: la casilla del encabezado selecciona todos los de la lista (no solo la página).
-INPUT.cuSelAll = el => { const f = CU(); f.sel = el.checked ? cuList().map(c => c.id) : []; render(); };
-// Tareas: marcar hecha con un botón redondo y editar desde el título.
-Object.assign(ACT, {
-  taskToggle: el => { const t = byId('tasks', el.dataset.id); if (!t) return; t.done = !t.done; t.doneAt = t.done ? iso(new Date()) : null; save(); render(); if (t.done) toast('Task completed'); },
-  taskEdit: el => { const t = byId('tasks', el.dataset.id); if (!t) return;
-    form({ title: 'Task', fields: [{ k: 'title', label: 'Task', value: t.title, required: true, full: true }, { k: 'due', label: 'Due date', type: 'date', value: t.due }, { k: 'assignee', label: 'Assign to', type: 'select', options: techOptions(), value: t.assignee || '' },
-      ...(t.type === 'message' ? [{ k: 'body', label: t.channel === 'email' ? 'Email' : 'Text message', type: 'textarea', value: t.body || '', full: true }] : []), { k: 'notes', label: 'Notes', type: 'textarea', value: t.notes || '', full: true },
-      { type: 'html', html: `<p class="small muted full" style="margin:0">${[taskLink(t) && 'Linked to ' + taskLink(t), t.wf && `Created by the automation “${esc(t.wf)}”`, t.createdAt && 'Created ' + fDate(new Date(t.createdAt))].filter(Boolean).join(' · ')}</p>` }],
-      onSave(v) { Object.assign(t, { title: v.title, due: v.due || t.due, assignee: v.assignee, notes: v.notes }, t.type === 'message' ? { body: v.body } : {}); } }); },
-});
+ACT.hsReview=()=>{
+  if(!hsReviewAllowed())return;
+  const rows=hsReviewRows(),pipes=[...new Set(rows.map(r=>r.pipe))].sort();
+  const options=keys=>keys.map(k=>'<option value="'+esc(k)+'">'+esc(k)+'</option>').join('');
+  modal({title:'HubSpot review',wide:true,body:`
+    <p class="small muted">All services · ${new Set(rows.map(r=>hsDealKey(r.l))).size} HubSpot deals · ${rows.filter(r=>!r.l.id.startsWith("hs-d-")).length} linked from other sources · ${rows.filter(r=>r.j).length} linked to a project · ${rows.filter(r=>!r.l.owner).length} without a Tasquill owner</p>
+    ${hsIntegrity(rows)}<details class="card card-b mb"><summary style="cursor:pointer"><b>Compare a HubSpot export</b></summary>
+    <p class="small">Choose the matching export type. Checks Record IDs locally without uploading files or changing records. Merged contacts may have a different ID.</p>
+    <select class="inp" id="hsKind" aria-label="Export type"><option value="deal">Deals</option><option value="contact">Contacts</option></select>
+    <input class="inp" id="hsInput" aria-label="HubSpot CSV" type="file" accept=".csv,text/csv"><div class="small mt" id="hsDiff" aria-live="polite"></div></details>
+    <div class="row mb" style="flex-wrap:wrap"><input class="inp" id="hsSearch" aria-label="Find imported deal" placeholder="Customer, deal, ID or original owner">
+    <select class="inp" id="hsFilter" aria-label="Review status">${options(['Review for scheduling','Check contact','Check links','Linked','Sales','Closed / inactive','All deals','Unassigned'])}</select>
+    <select class="inp" id="hsPipe" aria-label="Imported pipeline"><option value="">All pipelines</option>${options(pipes)}</select></div>
+    <p class="small muted">Check contract and installation status before scheduling. Scheduling creates a project and may trigger workflows.</p>
+    <div id="hsResults"></div>`,onMount(bg,close){
+      const get=id=>bg.querySelector('#hs'+id);
+      let page=0;
+      function draw(){
+        const k=get('Filter').value,p=get('Pipe').value,q=get('Search').value.trim().toLowerCase();
+        const shown=rows.filter(r=>(k==='All deals'||r.status===k||k==='Unassigned'&&!r.l.owner)&&(!p||r.pipe===p)&&r.search.includes(q));
+        get('Results').innerHTML=`<div class="pjLine"><b>${shown.length} matches</b><div><button class="btn sm" id="hsPrev" ${page?'':'disabled'}>Previous</button> <button class="btn sm" id="hsNext" ${(page+1)*20>=shown.length?'disabled':''}>Next</button></div></div>`+
+        shown.slice(page*20,page*20+20).map(({l,j,c,stage,pipe,status})=>`<div class="list-item" style="flex-wrap:wrap"><div style="flex:1;min-width:165px;overflow-wrap:anywhere"><b>${esc(c?.name||l.title||l.id)}</b>
+        <div class="small">${esc(pipe)} · ${esc(stage)}</div><div class="small muted">${esc(status)}${l.hsReviewReason?" · "+esc(l.hsReviewReason):""} · HubSpot #${esc(hsDealKey(l))} · Original owner: ${esc(l.hubspotOwnerName||l.ownerName||'Unknown')}</div></div>
+        <a class="btn sm" href="#/deal/${esc(l.id)}">Deal</a>
+        ${j?'<a class="btn sm" href="#/job/'+esc(j.id)+'">Project</a>':status==='Review for scheduling'&&canScheduleDeal()?'<button class="btn primary sm" data-schedule="'+esc(l.id)+'">Schedule</button>':''}</div>`).join('');
+        get('Prev').onclick=()=>{page--;draw()};get('Next').onclick=()=>{page++;draw()};
+      }
+      for(const id of ['Search','Filter','Pipe'])get(id).oninput=()=>{page=0;draw()};
+      get('Results').addEventListener('click',e=>{
+        if(e.target.closest('a')){close();return}
+        const btn=e.target.closest('[data-schedule]');if(!btn||!hsReviewAllowed())return;
+        const row=hsReviewRows().find(r=>r.l.id===btn.dataset.schedule);
+        if(row?.status!=='Review for scheduling'){close();toast('Reopen review to see current project links.');return}
+        close();ACT.scheduleDeal({dataset:{id:row.l.id}});
+      });
+      get('Kind').onchange=()=>{get('Input').value='';get('Diff').textContent=''};
+      get('Input').onchange=async()=>{
+        const file=get('Input').files[0],kind=get('Kind').value,out=get('Diff');out.textContent='';if(!file)return;
+        try{
+          const data=await file.text();if(get('Input').files[0]!==file||!hsReviewAllowed())return;
+          const r=hsCompare(data,kind);
+          if(kind==='contact'&&r.missing.length&&marketingAccess()){
+            const scope=audienceScope(),left=new Set(r.missing);let after='';
+            do{
+              if(scope!==audienceScope()||!out.isConnected||get('Input').files[0]!==file)return;
+              out.textContent='Checking Marketing Contacts · '+left.size+' IDs remaining';
+              const page=await hubspotCall('marketing_page',{after});
+              for(const row of page.records)left.delete(String(row.hs_id));
+              if(page.next&&page.next===after)throw Error('Marketing pagination stalled. Try again.');
+              after=page.next;
+            }while(after&&left.size);
+            if(scope!==audienceScope()||!out.isConnected||get('Input').files[0]!==file)return;
+            r.matched+=r.missing.length-left.size;r.missing=[...left];
+          }
+          out.textContent=`${r.matched} matched · ${r.missing.length} unmatched · ${r.duplicates} repeated IDs · ${r.invalid} invalid rows`;
+          if(r.missing.length){
+            const b=document.createElement('button');b.className='btn sm';b.textContent='Download unmatched IDs';
+            b.onclick=()=>download('unmatched-'+kind+'.csv','Record ID\n'+r.missing.join('\n'),'text/csv');out.appendChild(b);
+          }
+        }catch(e){out.textContent=e.message}
+      };
+      draw();
+    }});
+};
+
+
+// Nexis intake and explicit service handoff
+function nxIntake(){return cloud.on&&(cloud.acting?.id||cloud.company?.id)==='c71d109b-15ef-4618-b6d2-6bfdab77a976'&&!!PIPELINES.marketing}
+function nxMarketing(l){return nxIntake()&&l&&['marketing','hs_13362984'].includes(leadPipe(l))}
+function nxRoute(l,approved=false){
+ if(!nxIntake())return;
+ if(!approved){l.pipeline='marketing';if(!PIPELINES.marketing.stages.some(a=>a[0]===l.stage))l.stage='warm';return}
+ const k=l.division;
+ if(!PIPELINES[k])return;
+ l.pipeline=k;l.marketingWonAt ||= iso(new Date());
+ l.stage=k==='solar'?'hs_appointmentscheduled':'won';
+}
+function nxClose(l){
+ if(!nxMarketing(l)||isSales()&&!myWorkRows().includes(l))return;
+ form({title:'Close won · '+esc(l.title),fields:[{k:'service',label:'Service pipeline',type:'select',options:Object.keys(DIV).filter(k=>PIPELINES[k]).map(k=>[k,PIPELINES[k].name]),value:l.division,required:true}],
+ onSave(v){if(!db.leads.includes(l)||!nxMarketing(l)||!DIV[v.service]||!PIPELINES[v.service])return false;
+ l.division=v.service;nxRoute(l,true);l.stageAt=l.marketingWonAt;
+ (l.history ||= []).unshift({ts:l.stageAt,by:me(),text:'Marketing · Closed won → '+PIPELINES[l.pipeline].name});
+ state.filters.pipe=l.pipeline;save();render();toast('Closed won · '+PIPELINES[l.pipeline].name)}});
+}
+ACT.nxClose=el=>nxClose(dealOf(el.dataset.id));
+const bulkPool=new Map();
+function bulkBtn(kind,list){
+ if(!canAdmin()&&cloud.role!=='ops')return '';
+ bulkPool.set(kind,list.slice());
+ return '<button class="btn sm mb" data-act="deskBulk" data-k="'+kind+'" '+(list.length?'':'disabled')+'>Bulk actions · '+list.length+'</button>';
+}
+ACT.deskBulk=el=>{
+ const kind=el.dataset.k,rows=bulkPool.get(kind),jobs=kind==='jobs';
+ if(!rows?.length||!canAdmin()&&cloud.role!=='ops')return;
+ const label=r=>[r.number||r.title,cust(r.customerId)?.name,jobs?r.status:leadStageName(r)].filter(Boolean).join(' · ');
+ modal({title:'Bulk actions · '+(jobs?'Projects':'Deals'),body:'<label class="bulkLine"><input type="checkbox" id="baAll"> Select all '+rows.length+' across pages</label><div class="bulkList">'+rows.map((r,i)=>'<label class="bulkLine"><input type="checkbox" data-ba="'+i+'">'+esc(label(r))+'</label>').join('')+'</div><label>Append note<textarea class="inp" id="baNote" maxlength="1500"></textarea></label>',
+ foot:'<span id="baCount" aria-live="polite"></span><button class="btn" id="baExport">Export CSV</button><button class="btn primary" id="baApply">Add note</button>',
+ onMount(bg,close){
+ const all=$('#baAll',bg),checks=Array.from(bg.querySelectorAll('[data-ba]')),apply=$('#baApply',bg),exp=$('#baExport',bg),note=$('#baNote',bg);
+ const selected=()=>checks.filter(b=>b.checked).map(b=>rows[+b.dataset.ba]);
+ function refresh(){const n=selected().length;all.indeterminate=n>0&&n<rows.length;all.checked=n===rows.length;$('#baCount',bg).textContent=n+' selected';exp.disabled=!n;apply.disabled=!n||!note.value.trim()}
+ all.onchange=()=>{checks.forEach(b=>b.checked=all.checked);refresh()};checks.forEach(b=>b.onchange=refresh);note.oninput=refresh;refresh();
+ function valid(){const set=new Set(db[kind]),sel=selected();if((!canAdmin()&&cloud.role!=='ops')||!sel.every(r=>set.has(r))){close();toast('Records changed. Please reselect.');return []}return sel}
+ exp.onclick=()=>{const sel=valid();if(!sel.length)return;
+ const cell=x=>'"'+String(x??'').replace(/^\s*[=+@-]/,"'$&").replaceAll('"','""')+'"';
+ const csv=[['ID','Record','Customer','Status'],...sel.map(r=>[r.id,r.number||r.title,cust(r.customerId)?.name,jobs?r.status:leadStageName(r)])].map(row=>row.map(cell).join(',')).join('\r\n');
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download=(jobs?'projects':'deals')+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)};
+ apply.onclick=()=>{const sel=valid(),msg=note.value.trim();if(!msg||!sel.length||!confirm('Append this note to '+sel.length+' records?'))return;
+ sel.forEach(r=>r.notes=[r.notes,msg].filter(Boolean).join('\n'));save();close();render();toast('Note added · '+sel.length)};
+ }});
+};
+
+
+// Field requests use the existing shared project history, never a purchase order.
+function fieldChecks(j){
+ const k=serviceBucket(j);
+ const items={solar:'Record installed equipment and serial numbers',roofing:'Document decking, flashing and final cleanup',hvac:'Record equipment models and startup results',electrical:'Document equipment labels and completed electrical scope'};
+ const scope=j.jobTypes?.length===1&&j.jobTypes[0]==='Site survey'?['Record site measurements and access limitations']:
+ serviceVisit(j)||j.workflowTemplate==='service-repair'?['Document findings and service performed']:
+ (k==='combined'?['roofing','solar']:[k]).map(x=>items[x]).filter(Boolean);
+ return ['Confirm assigned scope and office instructions',...scope,'Document exceptions and leave the site clean'];
+}
+function crewTickets(j){
+ const rows=j.history||[],done=new Set(rows.filter(h=>h.resolves&&!h.crewId).map(h=>h.resolves));
+ return rows.filter(h=>h.crewId&&h.requestId&&['issue','supplies'].includes(h.requestType)&&!done.has(h.requestId));
+}
+function requestBox(j,office){
+ const open=crewTickets(j);
+ return open.length?'<div class="crewNotice"><b>Open field requests · '+open.length+'</b>'+open.map(h=>'<p>'+esc(h.text)+'<br><small>'+esc(fDT(h.ts))+'</small> '+(office&&canPlanStage(j)?'<button class="btn sm" data-act="resolveField" data-id="'+esc(j.id)+'" data-ticket="'+esc(h.requestId)+'">Resolve</button>':'')+'</p>').join('')+'</div>':'';
+}
+ACT.resolveField=el=>{
+ const j=crewManager(el.dataset.id),id=el.dataset.ticket;if(!j)return;
+ form({title:'Resolve field request',fields:[{k:'reply',label:'Resolution visible to crew',required:true,full:true}],onSave(v){
+ if(crewManager(j.id)!==j||!crewTickets(j).some(h=>h.requestId===id))return false;
+ j.history.unshift({ts:iso(new Date()),by:me(),text:'Resolved · '+v.reply,resolves:id})}});
+};
+ACT.askOffice=el=>{
+ const j=crewJob(el.dataset.id),tech=cloud.techId,material=el.dataset.type==='supplies';
+ if(!j||!crewActive(j))return;
+ const title=material?'Request materials':'Report an issue';
+ form({title,saveLabel:'Post to project',fields:[
+ {k:'message',type:'textarea',label:material?'Item, quantity and delivery location':'What happened and what is blocked?',full:true,required:true},
+ {k:'need',label:material?'Needed by':'Follow up by',type:'date'},
+ {type:'html',html:'<p class="small muted f full">Visible to the office and assigned crew. No order is placed. For urgent issues call the office directly.</p>'}
+ ],onSave(v){
+ if(tech!==cloud.techId||crewJob(j.id)!==j||!crewActive(j))return false;
+ const text=title+' · '+v.message+(v.need?' · By '+v.need:'');
+ if(crewTickets(j).some(h=>h.text===text&&h.crewId===tech)){toast('Request already open');return false}
+ crewUpdate(j,text);Object.assign(j.history[0],{requestId:uid(),requestType:material?'supplies':'issue',need:v.need});
+ }});
+};
+function fieldKit(j){
+ const rows=(j.items||[]).filter(i=>i&&['materials','equipment'].includes(itemGroup(i))&&i.name);
+ const id=esc(j.id);
+ return '<section class="fieldKit"><details><summary>Planned materials · '+rows.length+'</summary>'+
+ (rows.map(i=>'<p>'+esc(i.name)+' · '+esc([i.qty,i.unit].filter(x=>x!=null).join(' '))+'</p>').join('')||'<p>Materials not listed. Confirm with the office.</p>')+
+ '</details><details><summary>Completion checklist</summary><ol>'+fieldChecks(j).map(x=>'<li>'+esc(x)+'</li>').join('')+'</ol></details>'+
+ requestBox(j,false)+(j.history||[]).filter(h=>h.resolves).slice(0,3).map(h=>'<p class="small">'+esc(h.text)+'</p>').join('')+
+ (crewActive(j)?'<div class="crewActions"><button class="btn" data-act="askOffice" data-id="'+id+'" data-type="supplies">Request materials</button><button class="btn" data-act="askOffice" data-id="'+id+'" data-type="issue">Report issue</button></div>':'')+'</section>';
+}
+
+function fieldLedger(j){
+ if(!canRates())return '';
+ const f=finOf(j),p=dealPayments(j),margin=priceRules(),known=f.revenue>0;
+ const risk=known&&f.pct*100<margin.min;
+ const row=(key,value)=>'<div class="workLine"><span>'+esc(key)+'</span><b>'+money2(value)+'</b></div>';
+ const gross=f.revenue-f.actual;
+ return '<details class="card card-b mb fieldLedger"><summary>Project finances · '+(known?money2(f.gross)+' projected gross · '+pct2(f.pct):'Set contract amount')+(risk?' · Below '+num(margin.min)+'% minimum':'')+'</summary>'+
+ '<div class="grid g2 mt"><section><h4>Contract & collection</h4>'+row('Contract + approved changes',f.revenue)+row('Collected incl. tax',f.collected)+row('Outstanding invoices',f.ar)+row('Unbilled before tax',f.unbilled)+
+ '<h4>Gross profit</h4>'+row('Recorded costs',f.actual)+row('Contract less recorded costs',gross)+row('Committed & estimated remaining',f.committed+f.remaining)+row('Projected gross',f.gross)+'</section>'+
+ '<section><h4>Recorded payments</h4>'+row('Materials',p.material)+row('Contractors',p.contractor)+row('Permits & inspections',p.permits+p.inspections)+row('Commissions',p.commission)+row('Other costs',p.other)+row('Total paid',p.total)+row('Unpaid bills & direct costs',sumBy(billLines(j).filter(x=>!x.bill.paidAt),x=>x.amount)+sumBy(j.fin.costs.filter(x=>!x.paid),x=>x.amount))+row('Open commissions',f.commOpen)+'</section></div>'+
+ '<p class="small muted">Gross figures exclude overhead. Recorded costs include labor. Open orders and unrecorded work may change the result.</p></details>';
+}
+function opsStageQueue(who){
+ if(!routeAllowed('job')||compactRole()||!crewPlanning())return '';
+ const jobs=db.jobs.filter(j=>!j.archived&&crewActive(j)&&divOK(j)).map(projInit);
+ const rows=[];
+ for(const j of jobs){
+ const k=j.ops.stage;if(!k||stageIdx(j)<0)continue;
+ const s=stageStatus(j,k);
+ for(const t of s.left){
+ const owner=t.owner||s.owner;
+ if(who==='all'||who===owner||who==='none'&&!owner)rows.push({j,k,t,owner,due:s.due});
+ }}
+ if(!rows.length)return '';
+ return '<details class="card card-b mb fieldLedger"><summary>Current project tasks · '+rows.length+'</summary><p class="small muted">Live project checklists · update the original item here. Separate from general tasks.</p><div class="fieldRoll">'+
+ rows.sort((a,b)=>(a.due||'z').localeCompare(b.due||'z')).map(({j,k,t,owner,due})=>'<div class="fieldRow">'+(canPlanStage(j)?'<input aria-label="Mark complete" type="checkbox" data-act-input="opsTask" data-id="'+esc(j.id)+'" data-s="'+esc(k)+'" data-t="'+esc(t.id)+'">':'')+
+ '<div><a href="#/job/'+encodeURIComponent(j.id)+'">'+esc(j.number+' · '+stageLabel(j,k))+'</a><br>'+esc(t.t)+'<br><small>'+esc(techName(owner)||'Assign owner')+' · '+esc(due||'Set deadline')+'</small></div>'+(canPlanStage(j)?'<button class="btn sm" data-act="stagePlan" data-id="'+esc(j.id)+'" data-s="'+esc(k)+'">Plan</button>':'')+'</div>').join('')+'</div></details>';
+}
+function operationsDesk(){
+ const jobs=ccJobs().filter(j=>!j.archived&&crewActive(j)).map(projectSnapshot);
+ const today=ymd(new Date()),until=ymd(addDays(new Date(),7)),groups=[];
+ function add(name,rows,open=false){
+ groups.push('<details class="card card-b mb fieldLedger" '+(open&&rows.length?'open':'')+'><summary>'+name+' · '+rows.length+'</summary><div class="fieldRoll">'+(rows.map(([href,title,info])=>'<a class="fieldRow" href="'+esc(href)+'"><div><b>'+esc(title)+'</b><br><small>'+esc(info)+'</small></div>→</a>').join('')||'<p class="muted">All clear</p>')+'</div></details>');
+ }
+ const line=({j,s},msg)=>['#/job/'+encodeURIComponent(j.id),[j.number,cust(j.customerId).name].filter(Boolean).join(' · '),[msg,techName(s.owner)||'Unassigned',s.due].filter(Boolean).join(' · ')];
+ add('Imported projects to review',db.jobs.filter(j=>divOK(j)&&crewActive(j)&&hsPending(j)).map(j=>['#/job/'+encodeURIComponent(j.id),j.number+' · '+cust(j.customerId).name,j.hsProject.stageLabel]));
+ add('Field issues & materials',jobs.flatMap(r=>crewTickets(r.j).map(h=>line(r,h.text))),true);
+ add('Awaiting office review',jobs.filter(r=>r.review).map(r=>line(r,r.j.crewReview.message)),true);
+ add('Blocked or overdue',jobs.filter(r=>r.blocked||r.late).map(r=>line(r,r.next)),true);
+ add('Schedule or assign crew',jobs.filter(r=>r.unplanned||r.noCrew).map(r=>line(r,r.next)));
+ add('Upcoming visits · 7 days',jobs.filter(r=>r.j.start&&ymd(new Date(r.j.start))>=today&&ymd(new Date(r.j.start))<=until).sort((a,b)=>String(a.j.start).localeCompare(String(b.j.start))).map(r=>line(r,fDT(r.j.start)+' · '+r.crew.join(', '))));
+ const ids=new Set(jobs.map(r=>r.j.id));
+ if(routeAllowed('permits'))add('Open permits & inspections',db.permits.filter(p=>ids.has(p.jobId)&&!p.archived&&p.status!=='passed').map(p=>['#/permits',p.type+' · '+(p.jurisdiction||p.number||''),[PERMIT_ST[p.status]?.[0]||p.status,byId('jobs',p.jobId)?.number].join(' · ')]));
+ if(canRates())add('Projected margin below minimum',jobs.filter(r=>{const f=finOf(r.j);return f.revenue>0&&f.pct*100<priceRules().min}).map(r=>line(r,pct2(finOf(r.j).pct)+' projected gross')));
+ if(routeAllowed('tasks'))add('Overdue general tasks · company',db.tasks.filter(t=>!t.done&&!t.archived&&t.due&&t.due<today&&t.link?.kind!=='lead').sort((a,b)=>a.due.localeCompare(b.due)).map(t=>['#/tasks',t.title,t.due+' · '+(techName(t.assignee)||'Unassigned')]));
+ if(canRates()){
+ const due=x=>x.due&&x.due<=until;
+ add('Receivables · overdue or due in 7 days · company',db.invoices.filter(i=>due(i)&&!i.archived&&!['draft','void'].includes(i.status)&&invBal(i)>.009).map(i=>['#/invoice/'+encodeURIComponent(i.id),i.number+' · '+money2(invBal(i)),i.due+(i.disputed?' · Disputed':'')]));
+ add('Payables · overdue or due in 7 days · company',apRows().filter(x=>due(x)&&x.bal>.009).map(x=>['#/accounting',x.vendor+' · '+money2(x.bal),x.due]));
+ }
+ return '<h3>Operations · '+jobs.length+' active projects</h3><p class="small muted">Projects follow the service filter. Company queues cover all services.</p><div class="grid g2">'+groups.join('')+'</div>';
+}
+
+function addStageEvidence(j,k){
+ const code=k.replace(/^roof_/,'');
+ const names={visit:'Survey photos and site notes',assessment:'Assessment report',design:'Approved design and equipment specifications',program:'Program eligibility record if applicable',permits:'Required permits or exemption record',procurement:'Delivery receipt and equipment list',install:'Installation photos and scope sign-off',inspection:'Inspection report or site evidence',commissioning:'Commissioning report',pto:'Utility authorization',docs:'Handoff package',handoff:'Customer handoff record',decking:'Decking condition photos',cleanup:'Completion photos',measure:'Measurement report',tearoff:'Tear-off photos',schedule:'Schedule and material list',repair:'Service report',maintenance:'Service report',diagnosis:'Diagnostic findings',authorization:'Work authorization'};
+ const task='Verify document · '+(names[code]||'Stage completion record');
+ const tasks=j.ops.tasks[k];
+ if(!tasks.some(t=>t.t===task))tasks.push({id:uid(),t:task,done:false,pack:'evidence'});
+}
+function planTransition(j,k,next,commit){
+ if(!next||!canPlanStage(j)||!nxIntake())return commit();
+ const plan=stageStatus(j,next),previous=stageStatus(j,k);
+ function finish(owner,due){
+ if(byId('jobs',j.id)!==j||j.ops.stage!==k||!canPlanStage(j)||!followOwner(owner)||!due){toast('Check current stage, owner and deadline');return false}
+ if(!setStagePlan(j,next,{owner,due}))return false;
+ addStageEvidence(j,next);commit();
+ }
+ if(plan.owner&&followOwner(plan.owner)&&plan.due)return finish(plan.owner,plan.due);
+ form({title:'Next stage · '+esc(stageLabel(j,next)),saveLabel:'Assign & advance',fields:[
+ {k:'owner',label:'Responsible team member',required:true,type:'select',options:techOptions().filter(([id])=>!id||followOwner(id)),value:plan.owner||previous.owner||''},
+ {k:'due',label:'Stage deadline',required:true,type:'date',value:plan.due||''},
+ {type:'html',html:'<p class="f full muted">The stage checklist and document check will appear in Operations → Tasks. These are internal assignments.</p>'}],
+ onSave:v=>finish(v.owner,v.due)});
+}
+function hsIntegrity(rows){
+ const tally=fn=>rows.filter(fn).length;
+ const links=new Map();
+ for(const r of rows)if(r.j)links.set(r.j.id,(links.get(r.j.id)||0)+1);
+ const cards=[['Check customer',tally(r=>r.missing)],['Broken project reference',tally(r=>r.l.jobId&&!db.jobs.some(j=>j.id===r.l.jobId))],['Customer mismatch',tally(r=>r.j&&r.j.customerId!==r.l.customerId)],['Projects with multiple deals',[...links.values()].filter(n=>n>1).length],['No notes visible',tally(r=>!r.l.notes&&!r.l.history?.some(h=>h.by!=='HubSpot import'&&h.text))],['No stage match',tally(r=>!PIPELINES[leadPipe(r.l)]?.stages.some(s=>s[0]===r.l.stage))]];
+ return '<details class="card card-b mb fieldLedger"><summary>Association & history checks</summary>'+cards.map(([label,n])=>'<div class="workLine">'+label+'<b>'+n+'</b></div>').join('')+'<p class="muted small">Local checks only. An empty history does not prove a missing note. Attachments and original associations require comparison with HubSpot.</p></details>';
+}
+
+
+function hsPending(j){return !!j.hsProject&&!j.hsProject.activatedAt}
+function hsProjectCard(j){
+ const h=j.hsProject;if(!h)return '';
+ const l=db.leads.find(x=>x.id===j.leadId&&x.customerId===j.customerId);
+ const linked=l&&routeAllowed('deal');
+ return '<section class="card card-b mb"><div class="pjLine"><b>HubSpot · '+esc(h.stageLabel)+'</b><span class="pill">'+esc(h.pipelineName)+'</span></div>'+
+ '<p class="small">'+(canMoney()?'Original deal value · '+money2(h.value)+' · ':'')+'#'+esc(h.dealId)+'</p>'+
+ (hsPending(j)?'<p class="small muted">Historical import. No invoice, balance or installation date inferred. Review the scope before starting operations.</p>':'')+
+ '<div class="row" style="flex-wrap:wrap">'+(linked?'<a class="btn sm" href="#/deal/'+encodeURIComponent(l.id)+'">Original deal & history</a>':'')+
+ (hsPending(j)&&canPlanStage(j)?'<button class="btn primary sm" data-act="hsBegin" data-id="'+esc(j.id)+'">Review & activate workflow</button>':'')+'</div>'+
+ (linked&&l.history?.length?'<details class="mt"><summary>Deal history · '+l.history.length+'</summary><div class="fieldRoll">'+l.history.map(x=>'<p class="small">'+esc(String(x.ts||'').slice(0,10))+' · '+esc(x.text||'')+'</p>').join('')+'</div></details>':'')+'</section>';
+}
+ACT.hsBegin=el=>{
+ const j=byId('jobs',el.dataset.id);
+ if(!j||!hsPending(j)||!canPlanStage(j)||!routeAllowed('job'))return;
+ const stages=flowOf({...j,hsProject:null});
+ form({title:'Activate project workflow',saveLabel:'Activate workflow',fields:[
+ {type:'html',html:'<p class="f full">HubSpot · '+esc(j.hsProject.stageLabel)+'. Confirm the current stage. No invoice or payment will be recorded.</p>'},
+ {k:'stage',type:'select',label:'Current stage',options:[['','Choose a stage'],...stages.map(([k,l])=>[k,l])],required:true,value:j.ops.stage},
+ {k:'owner',type:'select',label:'Responsible team member',options:techOptions(),required:true},
+ {k:'due',type:'date',label:'Deadline',required:true}
+ ],onSave(v){
+ if(byId('jobs',j.id)!==j||!hsPending(j)||!canPlanStage(j)||!stages.some(([k])=>k===v.stage)||!tech(v.owner))return false;
+ j.hsProject.activatedAt=iso(new Date());j.ops.stage=v.stage;j.ops.stageAt=j.hsProject.activatedAt;
+ projInit(j);setStagePlan(j,v.stage,v);addStageEvidence(j,v.stage);hist(j,'Workflow activated · '+stageLabel(j));
+ }});
+};
+
 boot();
 })();

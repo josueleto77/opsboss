@@ -79,7 +79,7 @@ async function sign(s: string) {
 }
 async function tokenCall(p: string, body: Record<string, string>) {
   const ms = PROVIDERS[p].kind === 'microsoft';
-  const r = await fetch(ms ? MS_TOKEN : GOOGLE_TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: ms ? M_ID : G_ID, client_secret: ms ? M_SECRET : G_SECRET, ...(ms ? { scope: PROVIDERS[p].scopes.join(' ') } : {}), ...body }) });
+  const r = await fetch(ms ? MS_TOKEN : GOOGLE_TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: ms ? M_ID : G_ID, client_secret: ms ? M_SECRET : G_SECRET, ...(ms ? { scope: PROVIDERS[p].scopes.join(' ')+(p==='gmail'&&body.replies===true?' https://www.googleapis.com/auth/gmail.readonly':'') } : {}), ...body }) });
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`${ms ? 'Microsoft' : 'Google'} token: ${d.error_description || d.error || r.status}`);
   return d;
@@ -117,7 +117,7 @@ Deno.serve(async (req) => {
       const [mem] = mr.ok ? await mr.json() : [];
       if (!mem) return back('invalid_state');
       const prev = (await cfgGet(mem.company_id, p, uid)) || {};
-      await cfgSet(mem.company_id, p, uid, { ...prev, broken: undefined, refresh: t.refresh_token || prev.refresh, access: t.access_token, accessExp: Date.now() + t.expires_in * 1000, email: String(info.email || info.preferred_username || '').toLowerCase(), connectedAt: new Date().toISOString() });
+      await cfgSet(mem.company_id, p, uid, { ...prev, readReplies:p==='gmail'&&String(t.scope||'').split(' ').includes('https://www.googleapis.com/auth/gmail.readonly'), broken: undefined, refresh: t.refresh_token || prev.refresh, access: t.access_token, accessExp: Date.now() + t.expires_in * 1000, email: String(info.email || info.preferred_username || '').toLowerCase(), connectedAt: new Date().toISOString() });
       return back('connected');
     }
 
@@ -130,12 +130,52 @@ Deno.serve(async (req) => {
       const out: Rec = {};
       for (const p of Object.keys(PROVIDERS)) {
         const c = await cfgGet(co, p, who.id);
-        out[p] = { configured: configured(p), connected: !!(c?.refresh && !c.broken), email: c?.email || '', connectedAt: c?.connectedAt || '', ...(p === 'gdrive' && c?.folderId ? { folderUrl: `https://drive.google.com/drive/folders/${c.folderId}` } : {}), ...(c?.lastError ? { lastError: c.lastError } : {}) };
+        out[p] = { readReplies:!!c?.readReplies, configured: configured(p), connected: !!(c?.refresh && !c.broken), email: c?.email || '', connectedAt: c?.connectedAt || '', ...(p === 'gdrive' && c?.folderId ? { folderUrl: `https://drive.google.com/drive/folders/${c.folderId}` } : {}), ...(c?.lastError ? { lastError: c.lastError } : {}) };
       }
       return json({ providers: out, redirectUri: REDIRECT });
     }
 
     const p = String(body.provider || (action === 'drive_upload' ? 'gdrive' : ''));
+    const proof = (x: Rec,mail: string)=>sign(JSON.stringify(['gmail-reply-v1',co,who.id,mail,x.customer,x.deal,x.to,x.thread,x.sent]));
+    if (action==='gmail_replies') {
+      const c=await cfgGet(co,'gmail',who.id);
+      if (!c?.readReplies || !c.refresh || c.broken) return json({enabled:false});
+      const refs=body.refs;
+      if (!Array.isArray(refs)||refs.length>8) return json({error:'invalid_batch'},400);
+      const tok=await access(co,'gmail',who.id,c);
+      const messages: Rec[]=[];
+      let failed=0;
+      for(const x of refs){
+        if(!x||!x.customer||!/^[a-zA-Z0-9_-]+$/.test(x.thread)||await proof(x,c.email)!==x.proof)continue;
+        const record=async(k:string,id:string)=>{
+          const r=await fetch(SB_URL+'/rest/v1/opsboss_records?company_id=eq.'+co+'&coll=eq.'+k+'&id=eq.'+encodeURIComponent(id)+'&select=data',{headers:{apikey:SB_ANON,Authorization:who.auth}});
+          return r.ok?(await r.json())[0]?.data:null;
+        };
+        const person=await record('customers',x.customer);
+        if(!person||String(person.email||'').trim().toLowerCase()!==x.to)continue;
+        if(x.deal){
+          const d=await record('leads',x.deal);
+          if(!d||d.customerId!==x.customer||d.archived)continue;
+        }else if(who.role==='sales')continue;
+        const r=await fetch('https://gmail.googleapis.com/gmail/v1/users/me/threads/'+x.thread+'?format=full&fields=messages(id,internalDate,labelIds,snippet,payload)',{headers:{Authorization:'Bearer '+tok}});
+        if(!r.ok){failed++;continue}
+        const list=(await r.json()).messages||[];
+        const i=list.findIndex((m:Rec)=>m.id===x.sent);
+        if(i<0)continue;
+        const plain=(p:Rec):string=>!p||p.filename?'':p.mimeType==='text/plain'?p.body?.data||'':(p.parts||[]).map(plain).find(Boolean)||'';
+        for(const m of list.slice(i+1)){
+          if(m.labelIds?.some((l:string)=>['SENT','DRAFT','TRASH','SPAM'].includes(l)))continue;
+          const header=(key:string)=>String(m.payload?.headers?.find((h:Rec)=>h.name.toLowerCase()===key)?.value||'');
+          const from=header('from').trim().toLowerCase();
+          if((from.match(/<([^<>]+)>$/)?.[1]||from)!==x.to)continue;
+          const raw=plain(m.payload);
+          let text=m.snippet||'';
+          if(raw)try{text=new TextDecoder().decode(Uint8Array.from(atob(raw.replaceAll('-','+').replaceAll('_','/')),v=>v.charCodeAt(0)))}catch{}
+          messages.push({id:m.id,thread:x.thread,subject:header('subject').slice(0,240),at:Number(m.internalDate),text:text.slice(0,4000)});
+        }
+      }
+      return json({enabled:true,messages,failed});
+    }
     if (action === 'send_email') {
       // Elige el buzón conectado: el que pidieron, o Gmail, o Outlook.
       const order = [String(body.via || ''), 'gmail', 'outlook'].filter((x) => x === 'gmail' || x === 'outlook');
@@ -160,7 +200,15 @@ Deno.serve(async (req) => {
       const run: Rec = { id: 'em-' + crypto.randomUUID().slice(0, 12), kind: 'email.send', system: via === 'gmail' ? 'Gmail' : 'Outlook', ts: new Date().toISOString(), by: who.email, status: r.ok ? 'ok' : 'error', attempts: 1, detail: `To ${to.replace(/^(.).*@/, '$1…@')} · ${subject.slice(0, 60)}` };
       if (!r.ok) { const e = await r.json().catch(() => ({})); run.detail += ` · ${r.status} ${e?.error?.message || ''}`.slice(0, 200); await logRun(co, run); return json({ error: 'send_failed', message: `${run.system} didn’t send it (${r.status}). Try reconnecting in Integrations.` }, 502); }
       await logRun(co, run);
-      return json({ ok: true, via, from: c.email || '' });
+      let ref;
+      if(via==='gmail'&&body.customerId&&c.email){
+        const msg=await r.json().catch(()=>({}));
+        if(msg.threadId&&msg.id){
+          const x={customer:String(body.customerId),deal:String(body.dealId||''),to:to.toLowerCase(),thread:msg.threadId,sent:msg.id};
+          ref={...x,proof:await proof(x,c.email)};
+        }
+      }
+      return json({ ok:true,via,from:c.email||'',ref });
     }
 
     if (!PROVIDERS[p]) return json({ error: 'unknown_provider' }, 400);
@@ -180,7 +228,7 @@ Deno.serve(async (req) => {
       return json({ url: (ms ? MS_AUTH : GOOGLE_AUTH) + '?' + q });
     }
 
-    if (action === 'drive_upload') {
+    if (action === 'drive_upload' || action === 'drive_folders' || action === 'drive_archive') {
       const c = await cfgGet(co, 'gdrive', who.id);
       if (!c?.refresh || c.broken) return json({ error: 'not_connected', message: 'Connect Google Drive in Integrations first.' }, 400);
       // El proyecto se lee con la sesión de la persona: solo puede copiar lo que ya puede ver.
@@ -191,19 +239,74 @@ Deno.serve(async (req) => {
       const [cust] = await fetch(`${SB_URL}/rest/v1/opsboss_records?company_id=eq.${co}&coll=eq.customers&id=eq.${encodeURIComponent(job.customerId || '')}&select=data`, { headers: { apikey: SB_ANON, Authorization: who.auth } }).then((r) => r.ok ? r.json() : []);
       const tok = await access(co, 'gdrive', who.id, c);
       const g = async (method: string, path: string, b?: BodyInit, ct = 'application/json') => { const r = await fetch('https://www.googleapis.com' + path, { method, headers: { Authorization: `Bearer ${tok}`, ...(b ? { 'Content-Type': ct } : {}) }, body: b }); const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(`Google Drive ${r.status}: ${d?.error?.message || ''}`); return d; };
-      const folder = async (name: string, parent?: string) => (await g('POST', '/drive/v3/files?fields=id', JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', ...(parent ? { parents: [parent] } : {}) }))).id as string;
-      const exists = async (id?: string) => { if (!id) return false; try { const f = await g('GET', `/drive/v3/files/${id}?fields=id,trashed`); return !f.trashed; } catch { return false; } };
-      if (!(await exists(c.folderId))) { c.folderId = await folder('Tasquill'); c.jobs = {}; }
-      c.jobs = c.jobs || {};
-      let jf = c.jobs[job.id] as Rec | undefined;
-      if (!jf || !(await exists(jf.id))) { jf = { id: await folder(`${job.number || 'Project'} · ${cust?.data?.name || ''}`.trim(), c.folderId), files: [] }; c.jobs[job.id] = jf; }
+      const ensure = async (name: string, key: string, parent?: string, prior?: string): Promise<string> => {
+        if (prior && /^[a-zA-Z0-9_-]+$/.test(prior)) {
+          try {
+            const old = await g('GET','/drive/v3/files/'+prior+'?fields=id,trashed,mimeType');
+            if (!old.trashed && old.mimeType==='application/vnd.google-apps.folder') return prior;
+          } catch(e) { if (!String(e).includes('Google Drive 404:')) throw e; }
+        }
+        const tag = encodeURIComponent(String(co)+':'+key).replaceAll("'","%27");
+        if (tag.length>115) throw Error('Folder reference too long');
+        const q = "trashed=false and mimeType='application/vnd.google-apps.folder' and appProperties has { key='tasquill' and value='"+tag+"' }"+(parent?" and '"+parent+"' in parents":"");
+        const found = await g('GET','/drive/v3/files?fields=files(id)&q='+encodeURIComponent(q));
+        if (found.files?.length) return found.files[0].id;
+        return (await g('POST','/drive/v3/files?fields=id',JSON.stringify({name,mimeType:'application/vnd.google-apps.folder',appProperties:{tasquill:tag},...(parent?{parents:[parent]}:{})}))).id;
+      };
+      if (!job.id || !job.customerId || !cust) return json({error:'Customer unavailable'},404);
+      c.folderId = await ensure('Tasquill','root',undefined,c.folderId);
+      c.jobs ||= {};
+      const prior = c.jobs[job.id];
+      const client = prior?.id ? undefined : await ensure(cust.data.name || 'Customer','c:'+job.customerId,c.folderId);
+      const id = await ensure([job.number || 'Project',job.title || cust.data.name].filter(Boolean).join(' · '),'j:'+job.id,client || c.folderId,prior?.id);
+      const jf: Rec = {id,files:prior?.id===id ? prior.files || [] : []};
+      c.jobs[job.id] = jf;
+      const sections = ['Contracts & proposals','Before photos','After photos','Permits & inspections','Plans & designs','Invoices & warranties','Project photos'];
+      const dirs = await Promise.all(sections.map((n,i)=>ensure(n,'s:'+i,id)));
+      if (action==='drive_archive') {
+        if (who.role!=='owner') return json({error:'forbidden'},403);
+        const rows = body.files;
+        if (!Array.isArray(rows) || rows.length>12) return json({error:'Invalid batch'},400);
+        let uploaded=0;
+        for (const x of rows) {
+          if (![0,3,4,5,6].includes(x.dir) || !x.name || !x.key) return json({error:'Invalid document'},400);
+          let bytes: Uint8Array, mime='text/html';
+          if (x.path) {
+            const path=String(x.path);
+            if (!/^[\w./-]+$/.test(path)||path.split('/').some(v=>!v||v==='.'||v==='..')) throw Error('Invalid path');
+            const file=await fetch(SB_URL+'/storage/v1/object/authenticated/opsboss-photos/'+path,{headers:{apikey:SB_ANON,Authorization:who.auth}});
+            if (!file.ok) throw Error('Storage '+file.status);
+            bytes=new Uint8Array(await file.arrayBuffer());
+            mime=file.headers.get('content-type')||'application/octet-stream';
+          } else {
+            if (typeof x.html!=='string'||!x.html.startsWith('<!doctype html>')) throw Error('Invalid snapshot');
+            bytes=new TextEncoder().encode(x.html);
+          }
+          const digest=async (data: Uint8Array)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data))).map(n=>n.toString(16).padStart(2,'0')).join('');
+          const version=await digest(new TextEncoder().encode(x.key+':'+await digest(bytes)));
+          const parent=dirs[x.dir];
+          const q="trashed=false and '"+parent+"' in parents and appProperties has { key='revision' and value='"+version+"' }";
+          if ((await g('GET','/drive/v3/files?fields=files(id)&q='+encodeURIComponent(q))).files?.length) continue;
+          const meta=JSON.stringify({name:String(x.name).slice(0,220),parents:[parent],appProperties:{revision:version}});
+          const b='tq'+crypto.randomUUID();
+          const data=new Blob(['--'+b+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n',meta,'\r\n--'+b+'\r\nContent-Type: '+mime+'\r\n\r\n',bytes,'\r\n--'+b+'--']);
+          await g('POST','/upload/drive/v3/files?uploadType=multipart&fields=id',data,'multipart/related; boundary='+b);
+          uploaded++;
+        }
+        if (prior?.id!==id) await cfgSet(co,'gdrive',who.id,c);
+        return json({ok:true,uploaded,folderUrl:'https://drive.google.com/drive/folders/'+id});
+      }
+      if (action==='drive_folders') {
+        if (prior?.id!==id) await cfgSet(co,'gdrive',who.id,c);
+        return json({ok:true,folderUrl:'https://drive.google.com/drive/folders/'+id});
+      }
       const [coRow] = await fetch(`${SB_URL}/rest/v1/opsboss_companies?id=eq.${co}&select=is_home`, { headers: H }).then((r) => r.ok ? r.json() : []);
       const prefix = coRow?.is_home ? 'jobs/' : `${co}/`, shots = (job.reqPhotos || []).filter((s: Rec) => s.path && !s.pending && String(s.path).startsWith(prefix) && !jf!.files.includes(s.id + ':' + s.path)).slice(0, 40);
       let n = 0;
       for (const s of shots) {
         const f = await fetch(`${SB_URL}/storage/v1/object/opsboss-photos/${s.path.split('/').map(encodeURIComponent).join('/')}`, { headers: { apikey: SB_SERVICE, Authorization: `Bearer ${SB_SERVICE}` } });
         if (!f.ok) continue;
-        const bnd = 'tq' + crypto.randomUUID().replace(/-/g, ''), meta = JSON.stringify({ name: `${String(s.label || 'Photo').slice(0, 80)} — ${String(s.takenAt || '').slice(0, 10)}.jpg`, parents: [jf.id] });
+        const bnd = 'tq' + crypto.randomUUID().replace(/-/g, ''), meta = JSON.stringify({ name: `${String(s.label || 'Photo').slice(0, 80)} — ${String(s.takenAt || '').slice(0, 10)}.jpg`, parents: [dirs[/\bbefore\b/i.test(s.label)?1:/\bafter\b/i.test(s.label)?2:6]] });
         const img = new Uint8Array(await f.arrayBuffer()), enc = new TextEncoder();
         const head = enc.encode(`--${bnd}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${bnd}\r\nContent-Type: image/jpeg\r\n\r\n`), tail = enc.encode(`\r\n--${bnd}--`);
         const all = new Uint8Array(head.length + img.length + tail.length); all.set(head); all.set(img, head.length); all.set(tail, head.length + img.length);

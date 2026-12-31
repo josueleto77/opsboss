@@ -16,10 +16,32 @@
 <meta name="apple-mobile-web-app-title" content="Tasquill">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=20261231a">
-</head>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<link rel="stylesheet" href="styles.css?v=20261231-projects">
+<style>.co-brand .co-logo:has(img),.co-head .co-logo:has(img){border-radius:7px;width:64px;padding:3px;background:white;overflow:hidden}.co-logo:has(img) img{min-height:0;min-width:0}.sidebar .co-brand{border-bottom:3px solid var(--company-accent,var(--border))}</style></head>
 <body>
+<div id="launch" role="status" style="position:fixed;inset:0;z-index:2147483646;background:#f5f7fc;color:#172339;display:grid;place-content:center;text-align:center;padding:24px;font:16px system-ui">
+<strong style="font-size:25px">Tasquill</strong>
+<p id="launchText">Opening workspace…</p>
+<button id="launchRetry" hidden style="padding:14px;border:0;border-radius:12px;background:#3048cc;color:white;font:inherit;cursor:pointer">Try again</button>
+</div>
+<script>
+(function(){
+ const el=document.getElementById('launch'),retry=document.getElementById('launchRetry');
+ retry.onclick=function(){location.reload()};
+ function check(){
+  const auth=document.getElementById('auth'),view=document.getElementById('view');
+  if(auth&&!auth.hidden ? auth.children.length&&!auth.textContent.includes('Loading your data') : view&&view.children.length){
+   clearInterval(timer);clearTimeout(wait);el.remove();
+  }
+ }
+ const timer=setInterval(check,150);
+ const wait=setTimeout(function(){
+  document.getElementById('launchText').textContent=navigator.onLine?'Taking longer than usual. You can wait or retry.':'Check your internet connection and try again.';
+  retry.hidden=false;
+ },12000);
+})();
+</script>
 <div id="app">
   <aside class="sidebar" id="sidebar" aria-label="Main menu">
     <div class="brand">
@@ -30,15 +52,17 @@
       <button class="create-btn" id="newBtn" aria-haspopup="menu" aria-expanded="false"><span data-ico="plus"></span> Create</button>
       <div class="dropdown" id="newMenu" role="menu">
         <button data-new="customer" role="menuitem"><span data-ico="users"></span>Customer</button>
-        <button data-new="lead" role="menuitem"><span data-ico="userPlus"></span>Deal</button>
-        <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Estimate</button>
+        <button data-new="lead" role="menuitem"><span data-ico="userPlus"></span>Create New Opportunity</button>
+        <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Proposal</button>
         <button data-new="job" role="menuitem"><span data-ico="briefcase"></span>Job</button>
         <button data-new="invoice" role="menuitem"><span data-ico="receipt"></span>Invoice</button>
       </div>
     </div>
+    <input id="navSearch" type="search" placeholder="Find a page" aria-label="Find a page" aria-controls="navMatches" autocomplete="off">
+    <nav id="navMatches" aria-label="Matching pages" hidden></nav>
     <nav id="nav"></nav>
     <div class="sidebar-foot">
-      <button class="btn primary sm full" id="installBtn" hidden style="margin-bottom:8px">Install app</button>
+      <a class="btn primary sm full" id="footSettings" href="#/settings" style="margin-bottom:8px">⚙ Settings</a>
       <div id="userBox"></div>
     </div>
   </aside>
@@ -51,7 +75,7 @@
       <div class="top-right">
         <span class="sync" id="syncStatus" title="Sync status"></span>
         <a class="icon-btn" id="tasksBtn" href="#/tasks" aria-label="Tasks" title="Tasks"><span data-ico="checkSquare"></span><span class="cnt" id="tasksN" hidden></span></a>
-        <a class="icon-btn bell" id="bellBtn" href="#/alerts" aria-label="Notifications" title="Notifications"><span data-ico="bell"></span><span class="bell-n" id="bellN" hidden></span></a>
+        <a class="icon-btn bell" id="bellBtn" href="#/reminders" aria-label="Notifications" title="Notifications"><span data-ico="bell"></span><span class="bell-n" id="bellN" hidden></span></a>
         <button class="icon-btn" id="chatsBtn" aria-label="Open chats" title="Chats" aria-controls="chats"><span data-ico="chat"></span><span class="cnt" id="chatsN" hidden></span></button>
       </div>
     </header>
@@ -63,18 +87,18 @@
 <button class="fab" id="fab" aria-label="Create" aria-haspopup="menu"><span data-ico="plus"></span></button>
 <div class="dropdown fab-menu" id="fabMenu" role="menu">
   <button data-new="customer" role="menuitem"><span data-ico="users"></span>Customer</button>
-  <button data-new="lead" role="menuitem"><span data-ico="userPlus"></span>Deal</button>
-  <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Estimate</button>
+  <button data-new="lead" role="menuitem"><span data-ico="userPlus"></span>Create New Opportunity</button>
+  <button data-new="estimate" role="menuitem"><span data-ico="file"></span>Proposal</button>
   <button data-new="job" role="menuitem"><span data-ico="briefcase"></span>Job</button>
   <button data-new="invoice" role="menuitem"><span data-ico="receipt"></span>Invoice</button>
 </div>
 <div id="auth" hidden></div>
 <div id="modalRoot"></div>
 <div id="toastRoot"></div>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
-<script src="config.js?v=20261231a"></script>
-<script src="proposal-view.js?v=20261231a"></script>
-<script src="cwo-view.js?v=20261231a"></script>
-<script src="app.js?v=20261231a"></script>
+<script defer crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script defer src="config.js?v=20261223-leads"></script>
+<script defer src="proposal-view.js?v=20261223-leads"></script>
+<script defer src="cwo-view.js?v=20261223-leads"></script>
+<script defer src="app.js?v=20261231-projects"></script>
 </body>
 </html>

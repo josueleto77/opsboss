@@ -138,12 +138,12 @@
   // p: propuesta pública · o: { company, customer, number, date, validUntil, preparedBy, signed }
   function htmlV1(p, o) {
     css(); p = p || {}; o = o || {};
-    const co = o.company || {}, cu = o.customer || {}, b = p.brand || {};
+    const co = o.company || {}, cu = o.customer || {}, b = {...p.brand,logo:(!o.signed && companyLogo(co)) || p.brand?.logo || p.theme?.logo};
     const svcs = p.services || [];
     const style = `${b.color ? `--nx:${esc(b.color)};` : ''}${b.accent ? `--nx2:${esc(b.accent)};` : ''}`;
     const logo = b.logo ? `<img src="${esc(b.logo)}" alt="${esc(co.name || 'Nexis Power')}">` : `<span class="nxp-mark">${ICON.solar}</span><span>${esc((co.name || 'Nexis Power').toUpperCase())}</span>`;
     const names = svcs.map(s => s.short || s.title);
-    const net = n(p.net || p.total);
+    const net = n(p.priceLayout === 2 ? (p.net ?? p.total) : (p.net || p.total));
     const glance = `<div class="nxp-glance">
       <div class="nxp-big"><div class="l">${n(p.rebate) ? 'Your estimated cost after incentives' : 'Your total investment'}</div><div class="v">${m0(net)}</div>
         <div class="s">${n(p.rebate) ? `Project price ${m0(p.total)} minus an estimated ${m0(p.rebate)} in rebates.` : 'One clear price — design, permits, equipment and installation included.'}${p.payFrom ? `<br>Or from <b>${m0(p.payFrom.amount)}/mo</b> with ${esc(p.payFrom.label)}.` : ''}</div></div>
@@ -186,7 +186,7 @@
   // Contrato (Home Improvement Agreement) generado desde la propuesta. o.signed = { name, at, image? }
   function agreement(p, o) {
     css(); p = p || {}; o = o || {};
-    const co = o.company || {}, cu = o.customer || {}, b = p.brand || {}, a = p.agreement || {}, sg = o.signed, csg = o.contractorSigned;
+    const co = o.company || {}, cu = o.customer || {}, b = {...p.brand,logo:(!o.signed && companyLogo(co)) || p.brand?.logo || p.theme?.logo}, a = p.agreement || {}, sg = o.signed, csg = o.contractorSigned;
     const style = `${b.color ? `--nx:${esc(b.color)};` : ''}`;
     const addr = [cu.address, [cu.city, cu.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
     const svc = p.services || [], bal = Math.max(0, n(p.total) - n(p.deposit));
@@ -288,7 +288,7 @@
 .nxd-prod h4{margin:0 0 6px;font-size:18px;font-weight:800;color:var(--dk);letter-spacing:-.01em}
 .nxd-prod p{font-size:14px;color:#475467;margin:0}
 .nxd-prodph{margin-top:14px}
-.nxd-prodph img{width:100%;height:220px;object-fit:cover;border-radius:18px;display:block}
+.nxd-prodph img{width:100%;height:220px;object-fit:contain;border-radius:18px;display:block}
 .nxd-layers{position:relative;padding-left:4px}
 .nxd-layers>div{display:grid;grid-template-columns:34px 160px minmax(0,1fr);gap:12px;align-items:center;padding:9px 0;font-size:14px;position:relative}
 .nxd-layers>div:not(:last-child):after{content:"";position:absolute;left:15px;top:36px;bottom:-12px;width:2px;background:var(--tint2)}
@@ -316,7 +316,7 @@
 .nxd-price>div.k{background:linear-gradient(135deg,var(--dk),color-mix(in srgb,var(--ac) 60%,var(--dk)));color:#fff}
 .nxd-price .nxd-mono{font-size:10px;color:var(--mut)}
 .nxd-price .k .nxd-mono{color:color-mix(in srgb,var(--hl) 85%,#fff)}
-.nxd-price b{display:block;font-size:36px;letter-spacing:-.03em;margin:4px 0 2px;line-height:1.1;font-weight:800}
+.nxd-price b{display:block;font-size:clamp(22px,3.4vw,32px);overflow-wrap:anywhere;font-variant-numeric:tabular-nums;letter-spacing:-.03em;margin:4px 0 2px;line-height:1.1;font-weight:800}
 .nxd-price small{font-size:13px;color:var(--mut)}
 .nxd-price .k small{color:rgba(255,255,255,.75)}
 .nxd-lines{width:100%;border-collapse:separate;border-spacing:0;font-size:14px;table-layout:fixed}
@@ -367,7 +367,7 @@
 .nxd-cta b{display:block;font-size:17px;font-weight:800}
 .nxd-eq{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;margin-top:12px}
 .nxd-eq>div{border-radius:16px;overflow:hidden;font-size:13px;background:var(--soft)}
-.nxd-eq .im{aspect-ratio:4/3;background:#e9ecf3 center/cover no-repeat;position:relative}
+.nxd-eq .im{aspect-ratio:4/3;background:white center/contain no-repeat;position:relative}
 .nxd-eq .im .lg{position:absolute;left:8px;bottom:8px;background:#fff;border-radius:8px;padding:5px 8px;box-shadow:0 2px 8px rgba(16,24,40,.18);display:flex}
 .nxd-eq .im .lg img{height:18px;max-width:90px;object-fit:contain;display:block}
 .nxd-eq .b{padding:10px 12px 12px}
@@ -388,14 +388,50 @@
   function html(p, o) {
     css(); p = p || {}; o = o || {};
     if (!document.getElementById('nxd-font')) { const l = document.createElement('link'); l.id = 'nxd-font'; l.rel = 'stylesheet'; l.href = 'https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&family=Source+Sans+3:wght@400;600;700&display=swap'; document.head.appendChild(l); }
-    if (!document.getElementById('nxd-css')) { const s = document.createElement('style'); s.id = 'nxd-css'; s.textContent = CSS3; document.head.appendChild(s); }
+    if (!document.getElementById('nxd-css')) { const s = document.createElement('style'); s.id = 'nxd-css'; s.textContent = CSS3 + `
+.nxd-scene{background:linear-gradient(155deg,#eff7ff,#f7fafb);border-radius:22px;margin:16px 0;overflow:hidden}
+.nxd-scene svg{display:block;width:100%;max-height:245px;color:var(--dk)}
+.nxd-guide{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px}
+.nxd-guide>div{padding:12px 0;border-top:3px solid var(--ac);font-size:14px;line-height:1.45}
+.nxd-guide b{display:block;font-size:16px;margin-bottom:6px;color:var(--dk)}
+.nxd-example button[data-photo] img{height:220px;object-fit:cover}
+.nxd-split{display:flex;overflow:hidden;height:16px;border-radius:20px;margin:18px 0 10px;background:#edf1f5}
+.nxd-split i{background:var(--dk)}.nxd-split i:nth-child(2){background:var(--ac)}.nxd-split i:nth-child(3){background:#91a8ba}
+.nxd-funding{background:#f4f7fa;padding:22px;border-radius:18px;margin:16px 0}
+.nxd-funding strong{display:block;font-size:32px;color:var(--dk)}
+.nxd-key{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px}
+.nxd-key b{display:block;font-size:18px}
+@media screen and (max-width:560px){.nxd-guide{grid-template-columns:1fr;gap:0}.nxd-guide>div{padding:9px 0}.nxd-key{display:grid}}
+@media print{.nxd-scene svg{height:190px}.nxd-example button[data-photo] img{height:160px}.nxd-split,.nxd-scene{print-color-adjust:exact}}
+.nxd-brands{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin:16px 0 0;padding:12px 0;border-block:1px solid #e6ebef}
+.nxd-brands img,.nxd-model header img{width:auto;height:32px;max-width:108px;object-fit:contain}
+.nxd-model{display:grid;grid-template-columns:42% 1fr;gap:22px;align-items:center;border:1px solid #dfe6eb;padding:16px;margin:12px 0;border-radius:18px;break-inside:avoid;overflow-wrap:anywhere}
+.nxd-model header{display:flex;align-items:center;flex-wrap:wrap;gap:12px;color:var(--mut)}
+.nxd-model strong{display:block;font-size:20px;line-height:1.25;color:var(--dk);margin:10px 0}
+.nxd button[data-photo]{display:block;background:white;border:0;padding:0;cursor:zoom-in;width:100%;border-radius:10px;overflow:hidden}
+.nxd [data-photo] img{display:block;object-fit:contain;width:100%;height:170px}
+.nxd-extra{display:flex;gap:8px;margin-top:10px}
+.nxd-extra button[data-photo]{width:80px;border:1px solid #dee5ea}
+.nxd-extra [data-photo] img{height:54px}
+.nxd-nav{position:sticky;top:6px;align-self:center;background:var(--dk);color:white;display:flex;align-items:center;gap:8px;padding:6px;border-radius:15px;z-index:8;box-shadow:0 5px 18px #10233928;font:600 13px system-ui}
+.nxd-nav button{cursor:pointer;color:white;border:0;padding:10px;background:#ffffff20;border-radius:10px;font:inherit}
+.nxd-nav button:disabled{opacity:.4}
+.nxd-nav [hidden]{display:none}
+.nxd-light{border:none;border-radius:20px;padding:16px;max-width:90vw;background:white;color:#102339}
+.nxd-light::backdrop{background:#061529db}
+.nxd-light img{display:block;width:min(82vw,900px);height:70vh;object-fit:contain}
+.nxd-light button{float:right;padding:10px 16px;cursor:pointer}
+@media screen{.nxd.tour>.nxd-pg:not(.current){display:none}.nxd:fullscreen{display:block;overflow:auto;background:#edf1f6;padding:12px;max-width:none}.nxd:fullscreen>*{margin:0 auto 12px;max-width:860px}.nxd:fullscreen nav{width:fit-content}}
+@media(max-width:560px){.nxd-model{grid-template-columns:1fr;gap:10px}.nxd-nav{gap:4px}.nxd-nav button{padding:10px 7px}.nxd-brands{gap:10px}}
+@media print{.nxd-nav,.nxd-light{display:none!important}.nxd-model{grid-template-columns:36% 1fr;padding:10px}.nxd-model [data-photo] img{height:130px}.nxd-extra [data-photo] img{height:42px}.nxd-brands{margin:6px 0;padding:6px 0}.nxd-brands img{height:24px}}
+`; document.head.appendChild(s); }
     const co = o.company || {}, cu = o.customer || {}, th = p.theme || {}, b = p.brand || {}, C = p.co || {};
     const svcs = p.services || [], one = svcs.length === 1 ? svcs[0] : null;
     const ac = th.accent || b.color, dk = th.dark;
     const style = `${ac ? `--ac:${esc(ac)};` : ''}${dk ? `--dk:${esc(dk)};` : ''}${th.highlight ? `--hl:${esc(th.highlight)};` : ''}`;
     const coName = co.name || th.name || 'Tasquill';
-    const tlogo = safeUrl(th.logo);
-    const logo = tlogo ? `<span class="nxd-logo"><img src="${tlogo}" alt="${esc(th.name || coName)}"></span>` : `<span class="nxd-logo"><span class="mk">${LOGO_MK}</span>${esc(th.name || 'Tasquill')}</span>`;
+    const tlogo = safeUrl((!o.signed && companyLogo(co)) || th.logo || b.logo);
+    const logo = tlogo ? `<span class="nxd-logo"><img src="${tlogo}" alt="${esc(th.name || coName)}"></span>` : `<span class="nxd-logo"><span class="mk">${LOGO_MK}</span>${esc(th.name || coName)}</span>`;
     const kind = one ? `${(DIVL[one.div] || 'Project').toUpperCase()} PROPOSAL` : 'HOME PROJECT PROPOSAL';
     const ref = o.number || '';
     const addr = [cu.address, [cu.city, cu.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
@@ -404,14 +440,20 @@
     const H1 = (kick, title, sub) => { sec++; return `<div class="nxd-sh"><span class="num">${String(sec).padStart(2, '0')}</span><div><div class="nxd-mono nxd-kick">${esc(kick)}</div><h2>${esc(title)}</h2></div>${sub ? `<div class="sub">${esc(sub)}</div>` : '<div></div>'}</div>`; };
     const tile = ([l, v, s]) => `<div class="nxd-tile"><div class="nxd-mono">${esc(l)}</div><b>${esc(v)}</b>${s ? `<small>${esc(s)}</small>` : ''}</div>`;
     const chk = (xs, cls = '') => (xs || []).length ? `<ul class="nxd-chk ${cls}">${xs.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
-    const net = n(p.net || p.total);
+    const net = n(p.priceLayout === 2 ? (p.net ?? p.total) : (p.net || p.total));
     // Portada
     const glance = one && (one.glance || []).length ? one.glance : [['Your project', svcs.map(s => s.short || s.title).join(' + ') || '—', `${svcs.length} service${svcs.length === 1 ? '' : 's'}`], ...(n(p.rebate) ? [['After incentives', m0(net), `est. ${m0(p.rebate)} in rebates`]] : [['Deposit', m0(p.deposit), 'to get started']]), ['Your price', m0(p.total), 'installed']];
     const tagline = one ? `Your custom ${(DIVL[one.div] || '').toLowerCase()} proposal${one.product && one.product.brand ? ' · ' + [one.product.brand, one.product.name].filter(Boolean).join(' ') : ''}` : `Your custom proposal · ${svcs.map(s => s.short || s.title).join(' · ')}`;
     const inside = ['why ' + coName, ...svcs.map(s => 'your ' + (s.noun || (s.short || '').toLowerCase())), ...svcs.filter(s => s.why).map(s => 'why ' + (s.product && s.product.brand || 'the brand')), 'your investment', 'your warranties', 'everything included', 'what happens next and the fine print'];
+    const brands = new Map();
+    for (const x of [...svcs.map(s=>s.product),...(p.equipment||[])]) {
+      if (x && safeUrl(x.logo) && !brands.has(x.logo)) brands.set(x.logo,x.brand || x.name);
+    }
+    const photo = (url,name) => safeUrl(url) ? `<button type="button" data-photo aria-label="Enlarge ${esc(name)}"><img alt="${esc(name)}" referrerpolicy="no-referrer" src="${esc(safeUrl(url))}"></button>` : '';
     pages.push(`<div class="nxd-pg nxd-cover"><div class="ph" style="${bg(p.hero)}"><div class="nxd-hd">${logo}<span class="nxd-mono">${esc(kind)}</span></div></div><div class="bd">
       <div class="nxd-bar"></div><div class="nxd-mono nxd-kick">${esc(one ? (one.coverKick || one.title) : 'Home upgrade')} · Proposal ${esc(ref)}</div>
       <h1>${esc(cu.name || 'Your proposal')}</h1><div class="addr">${esc(addr)}</div><div class="tag">${esc(tagline)}</div>
+      ${brands.size ? `<div class="nxd-brands"><span class="nxd-mono">Selected brands</span>${[...brands].map(([url,name])=>`<img alt="${esc(name)}" referrerpolicy="no-referrer" src="${esc(safeUrl(url))}">`).join('')}</div>` : ''}
       <div class="nxd-sum">${glance.slice(0, 3).map(([l, v, s]) => `<div><div class="nxd-mono">${esc(l)}</div><b>${esc(v)}</b><small>${esc(s || '')}</small></div>`).join('')}</div>
       <div class="nxd-meta"><div><div class="nxd-mono">Prepared by</div><b>${esc(repName)}</b><br>${esc(coName)}${rep.email || co.email ? `<br>${esc(rep.email || co.email)}` : ''}${rep.phone || co.phone ? `<br>${esc(rep.phone || co.phone)}` : ''}</div><div><div class="nxd-mono">Date</div><b>${fD(o.date) || '—'}</b></div><div><div class="nxd-mono">Valid until</div><b>${fD(o.validUntil) || '—'}</b></div></div>
       <div class="nxd-inside">Inside: ${esc(inside.join(', '))}. Questions? Reply to your proposal email or contact ${esc(repName)} directly.</div></div></div>`);
@@ -429,11 +471,42 @@
       const pr = s.product || {}, eq = eqAll.filter(x => x.div === s.div && x.name);
       pages.push(`<div class="nxd-pg">${H1('Your ' + (s.noun || (s.short || '').toLowerCase()), s.pageTitle || s.title, addr)}
         ${pr.name ? `<div class="nxd-prod"><div class="lg">${safeUrl(pr.logo) ? `<img src="${safeUrl(pr.logo)}" alt="${esc(pr.brand || '')}">` : ''}<div><div class="nxd-mono">${esc(pr.kind || '')}</div>${safeUrl(pr.logo) ? '' : `<div>${esc(pr.brand || '')}</div>`}</div></div><div><h4>${esc([pr.brand, pr.name].filter(Boolean).join(' '))}</h4>${pr.desc ? `<p>${esc(pr.desc)}</p>` : ''}</div></div>` : `<p>${esc(s.headline || '')}</p>`}
-        ${safeUrl(pr.photo) && safeUrl(pr.photo) !== safeUrl(p.hero) ? `<div class="nxd-prodph"><img src="${safeUrl(pr.photo)}" alt="${esc(pr.name || '')}"></div>` : ''}
+        ${safeUrl(pr.photo) && safeUrl(pr.photo) !== safeUrl(p.hero) ? `<div class="nxd-prodph">${photo(pr.photo,pr.name)}</div>` : ''}
+        ${pr.gallery?.length ? `<div class="nxd-extra">${pr.gallery.map(u=>photo(u,pr.name)).join('')}</div>` : ''}
         ${(s.stats || []).length ? `<div class="nxd-tiles ${s.stats.length === 4 ? 'nxd-4' : 'nxd-3'}">${s.stats.slice(0, 6).map(tile).join('')}</div>` : (s.specs || []).length ? `<div class="nxd-tiles nxd-3">${s.specs.map(([l, v]) => tile([l, v])).join('')}</div>` : ''}
-        ${eq.length ? `<h3>Your equipment</h3><div class="nxd-eq">${eq.map(x => `<div><div class="im" style="${bg(x.img)}">${safeUrl(x.logo) ? `<span class="lg"><img src="${safeUrl(x.logo)}" alt=""></span>` : ''}</div><div class="b"><div class="nxd-mono">${esc(x.label || '')}</div><strong>${esc(x.name)}</strong>${x.spec ? `<span style="color:var(--mut)">${esc(x.spec)}</span>` : ''}</div></div>`).join('')}</div>` : ''}
         ${(s.layers || []).length ? `<h3>${esc(s.layersTitle || 'How it’s built')}</h3><div class="nxd-layers">${s.layers.map(([t, d], i) => `<div><span class="nxd-mono n">${String(i + 1).padStart(2, '0')}</span><b>${esc(t)}</b><span>${esc(d)}</span></div>`).join('')}</div>${s.layersNote ? `<div class="nxd-note">${esc(s.layersNote)}</div>` : ''}` : ''}
         ${s.savings ? `<div class="nxd-save">${s.savings.map(([l, v]) => `<div><div class="nxd-mono">${esc(l)}</div><b>${esc(v)}</b></div>`).join('')}</div>` : ''}</div>`);
+      const story=systemStory(s.div);
+      if(story)pages.push(`<div class="nxd-pg">${H1('System guide',s.pageTitle || s.title,'Illustration only · final layout depends on the site survey')}
+        ${story}
+        ${safeUrl(s.completed)?`<div class="nxd-example">${photo(s.completed,'Completed installation example')}<small>Completed project · example from ${esc(coName)}</small></div>`:''}
+        </div>`);
+      if(s.div==='solar' && n(s.solarValue?.first)>0){
+        const v=s.solarValue, values=[];
+        let sum=0;
+        for(let year=1;year<=25;year++){
+          sum+=n(v.first)*Math.pow(1+n(v.escalation)/100,year-1);
+          if(year===1 || year%5===0)values.push([year,sum]);
+        }
+        if(values.every(([,x])=>Number.isFinite(x)&&x>0)){
+          const peak=Math.max(...values.map(([,x])=>x));
+          pages.push(`<div class="nxd-pg">${H1('Solar outlook','Estimated energy value','Cumulative value of projected production')}
+            ${values.map(([year,x])=>`<div class="nxd-key"><span>Through year ${year}</span><b>${m0(x)}</b></div><div class="nxd-split" style="margin:4px 0 18px"><i style="width:${100*x/peak}%;background:var(--ac)"></i></div>`).join('')}
+            <div class="nxd-note">Starting rate $${n(v.rate).toFixed(4)}/kWh · annual rate change ${n(v.escalation)}% · constant annual production assumed.</div>
+            <p>This estimate values all production at the assumed rate. Actual bill savings depend on energy use, export credits and future utility rates. Project costs are excluded.</p></div>`);
+        }
+      }
+      for (let offset=0;offset<eq.length;offset+=3) {
+        const group=eq.slice(offset,offset+3);
+        pages.push(`<div class="nxd-pg">${H1(s.short || s.title,'Your equipment',addr)}
+          ${group.map(x=>`<article class="nxd-model">
+            <div>${photo(x.img,x.name) || `<span class="nxd-mono">${esc(x.label)}</span>`}</div>
+            <div><header>${safeUrl(x.logo)?`<img src="${esc(safeUrl(x.logo))}" referrerpolicy="no-referrer" alt="">`:''}<span class="nxd-mono">${esc(x.label)}</span></header>
+            <strong>${esc(x.name)}</strong>${esc(x.spec||'')}
+            ${x.gallery?.length?`<div class="nxd-extra">${x.gallery.map(u=>photo(u,x.name)).join('')}</div>`:''}</div>
+          </article>`).join('')}
+          ${group.some(x=>x.img||x.gallery?.length)?'<small>Series photos for reference. Actual configuration may vary.</small>':''}</div>`);
+      }
       const w = s.why;
       if (w && (w.head || (w.tiles || []).length)) pages.push(`<div class="nxd-pg">${H1('Why ' + (pr.brand || w.brand || ''), w.title || ('Why ' + (pr.name || pr.brand || '')), w.sub)}
         ${w.head ? `<div class="nxd-dark"><div>${w.kicker ? `<div class="nxd-mono">${esc(w.kicker)}</div>` : ''}<h4>${esc(w.head)}</h4>${w.body ? `<p>${esc(w.body)}</p>` : ''}${(w.bullets || []).length ? `<ul>${w.bullets.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>${safeUrl(pr.logo) ? `<img src="${safeUrl(pr.logo)}" alt="">` : ''}</div>` : ''}
@@ -444,20 +517,40 @@
     const sched = (p.schedule || []).length ? p.schedule : [['Deposit, due at signing', n(p.deposit)], ['Balance, due on completion', Math.max(0, n(p.total) - n(p.deposit))]].filter(x => x[1] > 0);
     const lines = svcs.flatMap(s => (s.lines || []).map(([l, v, d], i) => `<tr class="${n(v) < 0 ? 'neg' : ''}"><td>${esc(l)}${d || (!i && s.lineSub) ? `<small>${esc(d || s.lineSub)}</small>` : ''}</td><td>${n(v) < 0 ? '−' + m2(-n(v)) : m2(v)}</td></tr>`));
     pages.push(`<div class="nxd-pg">${H1('Your investment', 'Your investment', 'One price · no hidden fees')}
-      <div class="nxd-price"><div><div class="nxd-mono">${n(p.rebate) ? 'Project price' : 'Total price'}</div><b>${m0(p.total)}</b><small>installed</small></div><div class="k"><div class="nxd-mono">${n(p.rebate) ? 'Your cost after incentives' : 'Your price'}</div><b>${m0(net)}</b><small>${n(p.deposit) ? `${m0(p.deposit)} down · balance on completion` : 'due on completion'}${p.payFrom ? ` · or from ${m0(p.payFrom.amount)}/mo` : ''}</small></div></div>
+      ${p.priceLayout === 2 ? `<div class="nxd-price">
+        <div><div class="nxd-mono">Contract price</div><b>${m2(p.total)}</b><small>${n(p.discount) ? 'Includes your discount' : 'Installed price'}</small></div>
+        <div class="k"><div class="nxd-mono">${n(p.rebate) ? 'Estimated net cost' : 'First payment'}</div>
+        <b>${m2(n(p.rebate) ? net : (sched[0] || [null,p.total])[1])}</b>
+        <small>${n(p.rebate) ? 'After estimated rebates, subject to approval' : esc((sched[0] || ['See payment schedule'])[0])}</small></div>
+      </div>` : `<div class="nxd-price"><div><div class="nxd-mono">${n(p.rebate) ? 'Project price' : 'Total price'}</div><b>${m0(p.total)}</b><small>installed</small></div><div class="k"><div class="nxd-mono">${n(p.rebate) ? 'Your cost after incentives' : 'Your price'}</div><b>${m0(net)}</b><small>${n(p.deposit) ? `${m0(p.deposit)} down · balance on completion` : 'due on completion'}${p.payFrom ? ` · or from ${m0(p.payFrom.amount)}/mo` : ''}</small></div></div>`}
       <h3>What your price covers</h3><table class="nxd-lines">${lines.join('')}
         ${n(p.discount) ? `<tr class="neg"><td>${esc(p.discountLabel || 'Bundle savings')}</td><td>−${m2(p.discount)}</td></tr>` : ''}
+        ${n(p.credit) ? `<tr><td>Price before rebate</td><td>${m2(n(p.total)+n(p.credit))}</td></tr><tr class="neg"><td>${esc(p.rebateName)} · applied once</td><td>−${m2(p.credit)}</td></tr>` : ''}
         <tr class="tot"><td>Total contract price</td><td>${m2(p.total)}</td></tr>
         ${n(p.rebate) ? `<tr class="sub"><td>Estimated rebates & incentives (paid to you after install)</td><td>−${m2(p.rebate)}</td></tr><tr class="sub"><td><b>Estimated net cost</b></td><td><b>${m2(net)}</b></td></tr>` : ''}</table>
       ${sched.length ? `<h3>Payment schedule</h3><table class="nxd-lines">${sched.map(([l, v]) => `<tr><td>${esc(l)}</td><td>${m2(v)}</td></tr>`).join('')}</table>` : ''}
-      ${(p.payments || []).length > 1 ? `<h3>Ways to pay</h3><div class="nxd-pays">${p.payments.map(x => `<div class="${x.rec ? 'rec' : ''}"><div class="t">${esc(x.title)}</div><b>${esc(x.big)}</b><div class="s">${esc(x.sub || '')}</div></div>`).join('')}</div>` : ''}
+      ${(p.payments || []).length > 1 ? `<h3>${p.heatLoan ? "Ways to pay" : "Payment and project value"}</h3><div class="nxd-pays">${p.payments.map(x => `<div class="${x.rec ? 'rec' : ''}"><div class="t">${esc(x.title)}</div><b>${esc(x.big)}</b><div class="s">${esc(x.sub || '')}</div></div>`).join('')}</div>` : ''}
       ${p.payNote ? `<div class="nxd-note">${esc(p.payNote)}</div>` : ''}</div>`);
+    const loan=p.heatLoan;
+    if(loan && n(loan.principal)>0 && n(p.total)>0){
+      const parts=[['Deposit',n(p.deposit)],['HEAT Loan',n(loan.principal)],['Outside loan after deposit',n(loan.outside)]];
+      if(parts.every(([,amount])=>amount>=0) && Math.abs(parts.reduce((v,x)=>v+x[1],0)-n(p.total))<0.02){
+        pages.push(`<div class="nxd-pg">${H1('Payment example','How the project is funded','Mass Save HEAT Loan · eligible HVAC only · subject to approval')}
+          <div class="nxd-funding"><div class="nxd-mono">Estimated monthly loan payment</div><strong>${m2(loan.amount)} / month</strong>${n(loan.months)} months · 0% APR</div>
+          <h3>Contract price · ${m2(p.total)}</h3><div class="nxd-split" aria-hidden="true">${parts.map(([,v])=>`<i style="width:${100*v/n(p.total)}%"></i>`).join('')}</div>
+          <div class="nxd-key">${parts.map(([label,v])=>`<div>${label}<b>${m2(v)}</b></div>`).join('')}</div>
+          ${n(p.credit)?`<div class="nxd-note">${m2(p.credit)} already deducted from the contract price. No second deduction.</div>`:''}
+          ${n(p.rebate)?`<div class="nxd-note">${m2(p.rebate)} estimated rebate paid separately if approved. It does not reduce the contract balance. Estimated net cost · ${m2(net)}.</div>`:''}
+          <p>The monthly estimate covers the loan only. Your payment schedule shows when the contract payments are due.</p></div>`);
+      }
+    }
     // Garantías
     const wsv = svcs.filter(s => s.mfg || s.work || s.warranty);
-    if (wsv.length) pages.push(`<div class="nxd-pg">${H1('Your warranties', 'Covered twice over', svcs.map(s => s.product && s.product.brand).filter(Boolean).concat(coName).join(' + '))}
-      ${wsv.map(s => `${s.mfg ? `<div class="nxd-war"><div class="nxd-mono">Manufacturer warranty${s.mfg.brand ? ' · ' + esc(s.mfg.brand) : ''}</div><h4>${esc(s.mfg.title || '')}</h4>${s.mfg.body ? `<p>${esc(s.mfg.body)}</p>` : ''}${chk(s.mfg.bullets, 'one')}</div>` : s.warranty ? `<div class="nxd-war"><div class="nxd-mono">${esc(s.short || '')} warranty</div><p>${esc(s.warranty)}</p></div>` : ''}
+    for (const covered of wsv) { const group=[covered]; pages.push(`<div class="nxd-pg">${H1('Your warranties', 'Your warranty coverage', group.map(s => s.product && s.product.brand).filter(Boolean).concat(coName).join(' + '))}
+      ${group.map(s => `${s.warr?.length ? `<h3>${esc(s.short||s.title)}</h3><div class="nxd-pays">${s.warr.map(([title,term])=>`<div>${esc(title)}<b>${esc(term)}</b></div>`).join('')}</div>`:''}${s.mfg ? `<div class="nxd-war"><div class="nxd-mono">Manufacturer warranty${s.mfg.brand ? ' · ' + esc(s.mfg.brand) : ''}</div><h4>${esc(s.mfg.title || '')}</h4>${s.mfg.body ? `<p>${esc(s.mfg.body)}</p>` : ''}${chk(s.mfg.bullets, 'one')}</div>` : s.warranty ? `<div class="nxd-war"><div class="nxd-mono">${esc(s.short || '')} warranty</div><p>${esc(s.warranty)}</p></div>` : ''}
         ${s.work ? `<div class="nxd-war ${s.work.years ? 'hasyr' : ''}"><div><div class="nxd-mono">${esc(coName)} workmanship warranty${svcs.length > 1 ? ' · ' + esc(s.short || '') : ''}</div><h4>${esc(s.work.title || 'If our installation fails, we fix it')}</h4>${s.work.body ? `<p>${esc(s.work.body)}</p>` : ''}${chk(s.work.bullets)}</div>${s.work.years ? `<div class="nxd-yr"><b>${esc(s.work.years)}</b><span class="nxd-mono">Years</span></div>` : ''}</div>` : ''}`).join('')}
-      ${wsv.some(s => s.work && s.work.fine) ? `<div class="nxd-fine">${esc(wsv.find(s => s.work && s.work.fine).work.fine)}</div>` : ''}</div>`);
+      ${group.some(s => s.work && s.work.fine) ? `<div class="nxd-fine">${esc(group.find(s => s.work && s.work.fine).work.fine)}</div>` : ''}</div>`);
+    }
     // Todo incluido
     const isv = svcs.filter(s => (s.incl || []).length || (s.included || []).length);
     if (isv.length) pages.push(`<div class="nxd-pg">${H1('Everything included', svcs.length === 1 ? `Everything in your new ${s1noun(one)}` : 'Everything in your project', 'Included in the price')}
@@ -473,9 +566,123 @@
       <div class="nxd-cta"><div><h4>Ready to move forward?</h4><p>Review and e-sign your agreement online${n(p.deposit) ? '; your deposit holds your install date and pricing' : ''}. Questions? Contact ${esc(repName)}.</p></div>${o.validUntil ? `<div><div class="nxd-mono">Price held until</div><b>${fD(o.validUntil)}</b></div>` : ''}</div>
       <div class="nxd-fine">${(p.fine || []).map(esc).join(' ')}${co.terms ? ' ' + esc(co.terms) : ''}</div></div>`);
     const N = pages.length;
-    return `<div class="nxd" style="${style}">${pages.map((pg, i) => i ? pg.replace('<div class="nxd-pg">', `<div class="nxd-pg"><div class="nxd-hd">${logo}<span class="nxd-mono">${esc(kind)}${ref ? ' · ' + esc(ref) : ''}</span></div>`).replace(/<\/div>$/, `<div class="nxd-ft nxd-mono"><span>Ref ${esc(ref)} · ${esc(coName)}</span><span>${String(i + 1).padStart(2, '0')} / ${String(N).padStart(2, '0')}</span></div></div>`) : pg.replace(/<\/div><\/div>$/, `<div class="nxd-ft nxd-mono"><span>Ref ${esc(ref)} · ${esc(coName)}</span><span>01 / ${String(N).padStart(2, '0')}</span></div></div></div>`)).join('')}</div>`;
+    return `<div class="nxd" style="${style}"><nav class="nxd-nav" aria-label="Presentation"><button type="button" data-step="tour">Present</button><button type="button" hidden data-step="-1" aria-label="Previous page">←</button><span hidden aria-live="polite"></span><button type="button" hidden data-step="1" aria-label="Next page">→</button><button type="button" data-step="full">Full screen</button></nav>${pages.map((pg, i) => i ? pg.replace('<div class="nxd-pg">', `<div class="nxd-pg"><div class="nxd-hd">${logo}<span class="nxd-mono">${esc(kind)}${ref ? ' · ' + esc(ref) : ''}</span></div>`).replace(/<\/div>$/, `<div class="nxd-ft nxd-mono"><span>Ref ${esc(ref)} · ${esc(coName)}</span><span>${String(i + 1).padStart(2, '0')} / ${String(N).padStart(2, '0')}</span></div></div>`) : pg.replace(/<\/div><\/div>$/, `<div class="nxd-ft nxd-mono"><span>Ref ${esc(ref)} · ${esc(coName)}</span><span>01 / ${String(N).padStart(2, '0')}</span></div></div></div>`)).join('')}</div>`;
   }
   const s1noun = s => s ? (s.noun || (s.short || '').toLowerCase()) : 'project';
 
-  window.NexisProposal = { html, htmlV1, agreement, money: m0, money2: m2 };
+  // Schematic only. The numbered callouts describe functions, not site-specific placement.
+  function systemStory(div) {
+    const stories = {
+      solar: ['From sunlight to electricity',[
+        ['Solar panels','The panels turn sunlight into direct current.'],
+        ['Inverter','The inverter converts that power into alternating current for your home.'],
+        ['Home','Appliances use solar power as it is generated. Output changes with sunlight.']
+      ],`<circle cx="98" cy="60" r="29" fill="#ffbf47" stroke="none"/>
+      <path d="M133 60l92 32m-110-5 87 31" stroke="#e6a330" stroke-dasharray="6 8"/>
+      <g transform="translate(183 122) skewY(-26)"><rect width="164" height="44" fill="#31547e"/><path d="M0 22h164M41 0v44M82 0v44M123 0v44" stroke="white" stroke-width="2"/></g>
+      <path d="M270 127v50h68v38h105" stroke="var(--ac)" stroke-width="6"/><rect x="250" y="154" width="40" height="52" rx="6" fill="white"/>
+      <path d="M429 185h40l12 30h-64zM449 215v31m-15 0h30" fill="#ffce72"/>`,[[203,90],[232,177],[491,186]]],
+      hvac: ['How your heat pump works',[
+        ['Outdoor unit','In heating mode the system collects heat from outdoor air.'],
+        ['Refrigerant lines','Refrigerant carries heat between the indoor and outdoor equipment.'],
+        ['Indoor comfort','The indoor unit distributes conditioned air. In cooling mode heat moves outdoors.']
+      ],`<path d="M138 222h90v-60h136" stroke="var(--ac)" stroke-width="9"/>
+      <rect x="54" y="178" width="108" height="76" rx="7" fill="white"/><circle cx="97" cy="216" r="28" fill="#d7eaf3"/>
+      <path d="M97 192v48m-24-24h48m-41-17 34 34m0-34-34 34M137 196v41"/>
+      <rect x="350" y="129" width="128" height="48" rx="9" fill="white"/><path d="M362 164h104"/>
+      <path d="M378 192q-8 27-42 32m78-32v42m36-42q8 27 42 32" stroke="var(--ac)" stroke-dasharray="8 7"/>`,[[101,150],[260,163],[506,147]]],
+      roofing: ['The layers of your roof',[
+        ['Roof deck','The deck provides a solid base for the roof assembly.'],
+        ['Underlayment','A protective layer sits between the deck and the outer roofing material.'],
+        ['Outer surface','The exposed surface sheds rain. See your scope for the specified materials.']
+      ],`<path d="M156 143L360 42l204 101" stroke="#ba8357" stroke-width="14"/>
+      <path d="M156 122L360 21l204 101" stroke="#5196ab" stroke-width="10"/>
+      <path d="M207 75L360 0l153 75" stroke="var(--dk)" stroke-width="12" stroke-dasharray="26 4"/>`,[[194,157],[536,82],[259,24]]]
+    };
+    const story=stories[div];
+    if(!story)return '';
+    const [title,steps,art,spots]=story;
+    return `<h3>${title}</h3><div class="nxd-scene"><svg viewBox="0 0 680 290" role="img" aria-label="${title} — conceptual diagram">
+      <g stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M30 255h620" stroke="#9eb9c6"/><path d="M182 255V134l178-88 178 88v121z" fill="white"/>
+      <path d="M152 145L360 42l208 103" stroke-width="9"/>${art}</g>
+      ${spots.map(([x,y],i)=>`<circle cx="${x}" cy="${y}" r="19" fill="#142a41" stroke="white" stroke-width="3"/><text x="${x}" y="${y+7}" fill="white" font-size="20" text-anchor="middle" font-weight="700">${i+1}</text>`).join('')}</svg></div>
+      <div class="nxd-guide">${steps.map(([t,d],i)=>`<div><b>${i+1}. ${t}</b>${d}</div>`).join('')}</div>`;
+  }
+  function advance(root,delta) {
+    const pages=[...root.querySelectorAll(':scope > .nxd-pg')];
+    const i=Math.max(0,Math.min(pages.length-1,pages.findIndex(p=>p.classList.contains('current'))+delta));
+    pages.forEach((p,j)=>p.classList.toggle('current',j===i));
+    const nav=root.querySelector('.nxd-nav');
+    nav.querySelector('span').textContent=`${i+1} / ${pages.length}`;
+    nav.querySelector('[data-step="-1"]').disabled=i===0;
+    nav.querySelector('[data-step="1"]').disabled=i===pages.length-1;
+    root.scrollTop=0;
+    root.scrollIntoView({block:'start'});
+  }
+  document.addEventListener?.('click',event=>{
+    const button=event.target.closest('.nxd [data-step],.nxd [data-photo]');
+    if(!button)return;
+    const root=button.closest('.nxd'), action=button.dataset.step;
+    if(!action){
+      const modal=document.createElement('dialog');
+      modal.className='nxd-light';
+      modal.innerHTML='<form method="dialog"><button>Close ×</button></form>';
+      modal.append(button.querySelector('img').cloneNode());
+      root.append(modal);
+      modal.onclose=()=>modal.remove();
+      modal.showModal();
+    } else if(action==='tour'){
+      const on=root.classList.toggle('tour');
+      button.textContent=on?'All pages':'Present';
+      button.parentElement.querySelectorAll('span,[data-step="-1"],[data-step="1"]').forEach(el=>el.hidden=!on);
+      if(on)advance(root,0);
+    } else if(action==='full'){
+      if(document.fullscreenElement)document.exitFullscreen();
+      else if(root.requestFullscreen)root.requestFullscreen().catch(()=>button.hidden=true);
+      else button.hidden=true;
+    } else advance(root,Number(action));
+  });
+  document.addEventListener?.('keydown',e=>{
+    const root=e.target.closest?.('.nxd.tour');
+    if(root && !root.querySelector('dialog[open]') && ['ArrowLeft','ArrowRight'].includes(e.key)){
+      e.preventDefault();advance(root,e.key==='ArrowLeft'?-1:1);
+    }
+  });
+  let start;
+  document.addEventListener?.('touchstart',e=>{
+    start=e.touches.length===1 && e.target.closest('.nxd.tour .nxd-pg')?e.touches[0]:null;
+  },{passive:true});
+  document.addEventListener?.('touchend',e=>{
+    if(!start)return;
+    const dx=e.changedTouches[0].clientX-start.clientX,dy=e.changedTouches[0].clientY-start.clientY;
+    start=null;
+    const root=e.target.closest('.nxd.tour');
+    if(root && Math.abs(dx)>Math.max(70,2*Math.abs(dy)))advance(root,dx<0?1:-1);
+  },{passive:true});
+  document.addEventListener?.('error',e=>{
+    if(e.target.matches?.('.nxd [data-photo] img'))e.target.parentElement.replaceWith(e.target.alt);
+    if(e.target.matches?.('.nxd-model header img'))e.target.remove();
+  },true);
+  // Generate a readable action color while retaining the original company accent.
+  function applyBrand(value) {
+    const style=document.documentElement?.style;
+    if(!style)return;
+    const valid=/^#[0-9a-f]{6}$/i.test(value||'');
+    const keys=['--company-accent','--brand','--brand-2','--brand-ink','--brand-soft','--brand-line'];
+    if(!valid){keys.forEach(k=>style.removeProperty(k));return;}
+    const rgb=value.slice(1).match(/../g).map(x=>parseInt(x,16));
+    const luminance=a=>a.reduce((sum,v,i)=>{
+      const c=v/255;
+      return sum+[.2126,.7152,.0722][i]*(c<=.04045?c/12.92:((c+.055)/1.055)**2.4);
+    },0);
+    const hex=a=>'#'+a.map(x=>x.toString(16).padStart(2,'0')).join('');
+    const mix=(a,t,b)=>hex(a.map(x=>Math.round(x*(1-t)+b*t)));
+    let action=rgb;
+    while(luminance(action)>.18)action=action.map(x=>Math.floor(x*.94));
+    const colors=[value,hex(action),mix(action,.16,0),'color-mix(in srgb, '+hex(action)+' 64%, var(--text))','color-mix(in srgb, '+value+' 11%, var(--panel))','color-mix(in srgb, '+value+' 36%, var(--panel))'];
+    keys.forEach((k,i)=>style.setProperty(k,colors[i]));
+  }
+  const companyLogo=co=>/^https:\/\/[^\s"'<>]+$/i.test(co.logo||'')?co.logo:'';
+  window.NexisProposal = { applyBrand, html, htmlV1, agreement, money: m0, money2: m2 };
 })();

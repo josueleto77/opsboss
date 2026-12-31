@@ -27,7 +27,7 @@ function itemsTable(items) {
 }
 function header() {
   const c = data.company, cu = data.customer;
-  return `<div class="ptop"><div style="display:flex;gap:12px;align-items:center">${/^https:\/\/[^\s"'<>]+$/.test(c.logo || '') ? `<img src="${esc(c.logo)}" alt="${esc(c.name)}" style="max-height:48px;max-width:180px;display:block">` : `<div class="logo" style="width:44px;height:44px;font-size:22px${/^#[0-9a-f]{6}$/i.test(c.color || '') ? ';background:' + c.color : ''}">${esc(String(c.name || '').trim().charAt(0).toUpperCase())}</div>`}<div><div class="b" style="font-size:18px">${esc(c.name)}</div><div class="muted small">${esc(c.phone)} · ${esc(c.email)}</div></div></div><button class="btn sm noprint" onclick="window.print()">⎙ Print / PDF</button></div>
+  return `<div class="ptop"><div style="display:flex;gap:12px;align-items:center">${/^https:\/\/[^\s"'<>]+$/.test(c.logo || '') ? `<img src="${esc(c.logo)}" alt="${esc(c.name)}" style="max-height:48px;max-width:180px;display:block">` : `<div class="logo" style="width:44px;height:44px;font-size:22px${/^#[0-9a-f]{6}$/i.test(c.color || '') ? ';background:var(--brand)' : ''}">${esc(String(c.name || '').trim().charAt(0).toUpperCase())}</div>`}<div><div class="b" style="font-size:18px">${esc(c.name)}</div><div class="muted small">${esc(c.phone)} · ${esc(c.email)}</div></div></div><button class="btn sm noprint" onclick="window.print()">⎙ Print / PDF</button></div>
   <div class="pcard" style="padding:16px 24px"><div class="small muted">Prepared for</div><div class="b">${esc(cu.name)}</div><div class="small muted">${esc([cu.address, cu.city, cu.zip].filter(Boolean).join(', '))}</div></div>`;
 }
 function footer() { const c = data.company; return `<p class="small muted" style="text-align:center;margin-top:24px">${esc(c.name)} · ${esc(c.address || '')} · ${esc(c.license || '')}<br>${esc(c.terms || '')}</p>`; }
@@ -48,11 +48,11 @@ function renderEstimate() {
     <h2>${esc(r.title)}</h2>
     ${r.validUntil ? `<div class="small ${expired ? '' : 'muted'}" style="${expired ? 'color:#dc2626;font-weight:600' : ''}">${expired ? 'This estimate expired on ' : 'Valid until '}${fDate(r.validUntil)}</div>` : ''}
     ${opts.length > 1 ? `<p class="muted" style="margin-bottom:0">Choose the option you prefer:</p>` : ''}
-    <div class="opts">${opts.map((o, i) => { const ot = total(o.items); return `<button class="opt ${i === sel ? 'on' : ''}" data-opt="${i}">${i === best ? '<span class="badge">Recommended</span>' : ''}<div class="b">${esc(o.name)}</div><div class="pr">${money(ot)}</div>${num(c.apr) && num(c.term) ? `<div class="small muted">or ${money(monthly(ot, num(c.apr), num(c.term)))}/mo financed*</div>` : ''}<div class="small muted">${o.items.length} items</div></button>`; }).join('')}</div>
+    <div class="opts">${opts.map((o, i) => { const ot = total(o.items); return `<button class="opt ${i === sel ? 'on' : ''}" data-opt="${i}">${i === best ? '<span class="badge">Recommended</span>' : ''}<div class="b">${esc(o.name)}</div><div class="pr">${money(ot)}</div><div class="small muted">${o.items.length} items</div></button>`; }).join('')}</div>
     ${prop ? '' : `<h3 style="margin:8px 0">Details — ${esc(opt.name)}</h3>
     ${itemsTable(opt.items)}`}
     ${r.notes ? `<p style="white-space:pre-wrap;background:#f8fafc;border-radius:10px;padding:12px">${esc(r.notes)}</p>` : ''}
-    ${num(c.apr) && num(c.term) ? `<p class="small muted">*Estimated monthly payment over ${c.term} months at ${c.apr}% APR, subject to credit approval.</p>` : ''}
+    
   </div>`}
   ${prop && !expired ? `<div class="pcard noprint" style="text-align:center"><h2 style="margin-top:0">Ready to move forward?</h2><p class="muted">Review your agreement and sign it online — it takes about a minute.</p><button class="btn ok bigbtn" id="toAgree" style="max-width:380px;margin:0 auto">✍ Sign Agreement</button><div style="margin-top:14px"><button class="btn ghost sm" id="declineBtn">Not interested / decline</button></div></div>` : expired ? `<div class="pcard"><p>This estimate has expired. Call us at <b>${esc(c.phone)}</b> and we’ll be glad to update it.</p></div>` : `
   <div class="pcard noprint" id="approveCard">
@@ -90,7 +90,16 @@ function wireSignature() {
     // firma a PNG reducido
     const out = document.createElement('canvas'); out.width = 600; out.height = 200; const o = out.getContext('2d'); o.fillStyle = '#fff'; o.fillRect(0, 0, 600, 200); o.drawImage(cv, 0, 0, 600, 200);
     const btn = $('#approveBtn'); btn.disabled = true; btn.textContent = 'Processing…';
-    const { data: res, error } = await sb.rpc('opsboss_portal_approve', { p_token: token, p_option: sel, p_name: name, p_signature: out.toDataURL('image/png') });
+    if ($('#backProp')) $('#backProp').disabled=true;
+    const { data: res, error } = await Promise.resolve().then(()=>sb.rpc('opsboss_portal_approve', { p_token: token, p_option: sel, p_name: name, p_signature: out.toDataURL('image/png') })).catch(error=>({error}));
+    if ($('#backProp')) $('#backProp').disabled=false;
+    if (error) {
+      btn.textContent='Check approval status';
+      btn.onclick=()=>load();
+      btn.disabled=false;
+      err.textContent='We could not confirm receipt. Check the status before signing again.';
+      return;
+    }
     if (error || res?.error) {
       btn.disabled = false; btn.textContent = btn.dataset.label || '✓ Approve and sign';
       const m = { expired: 'This estimate has expired.', already: 'This estimate was already approved.', closed: 'This estimate is no longer available.', invalid: 'This link is no longer valid.' }[res?.error] || 'Something went wrong. Please try again or call us.';
@@ -119,6 +128,9 @@ function renderAgreement() {
   <div class="pcard" style="padding:0;overflow:hidden">${window.NexisProposal.agreement(r.proposal, agrCtx(null))}</div>
   <div class="pcard noprint" id="approveCard">
     <h2>Sign your agreement — ${money2(total)}</h2>
+    <p>${(r.proposal.services||[]).map(s=>esc(s.title)+' · '+esc(s.headline)).join('<br>')}</p>
+    ${r.proposal.credit || r.proposal.rebate ? `<p>${esc(r.proposal.rebateName||'Rebate')} · ${money2(r.proposal.credit||r.proposal.rebate)} ${r.proposal.credit?'already deducted from the contract price.':'claimed separately, subject to approval.'}</p>` : ''}
+    <p>Balance after deposit <b>${money2(Math.max(0,num(total)-num(dep)))}</b></p>
     ${num(dep) ? `<p class="muted">After you sign, you’ll be able to pay the <b>${money2(dep)}</b> deposit to reserve your project.</p>` : ''}
     <label class="f" style="margin-bottom:12px">Full legal name<input class="inp" id="sname" autocomplete="name" value="${esc(data.customer.name || '')}"></label>
     <div class="small muted" style="margin-bottom:6px">Sign with your finger or mouse:</div>
@@ -186,6 +198,7 @@ async function load() {
   if (error) { fail('We couldn’t load your document', 'Check your connection and try again.'); return; }
   if (d?.error) { fail('Invalid link', 'This link expired or was replaced. Ask the company that sent it for a new one.'); return; }
   data = d;
+  window.NexisProposal?.applyBrand?.(d.company.color || d.company.brandColor);
   document.title = `${d.kind === 'estimate' ? 'Estimate' : d.record.kind === 'deposit' ? 'Deposit' : 'Invoice'} ${d.record.number} — ${d.company.name || ''}`;
   if (d.kind === 'estimate') { if (d.record.selected != null) sel = d.record.selected; renderEstimate(); } else renderInvoice();
 }
@@ -199,50 +212,214 @@ const STEPS = {
 const fDT = d => new Date(d).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 const PERMIT_TXT = { todo: 'Preparing', submitted: 'Submitted', approved: 'Approved', inspection: 'Inspection scheduled', passed: 'Inspection passed', rejected: 'Corrections requested' };
 const TK_TXT = { new: 'Received', scheduled: 'Visit scheduled', inprogress: 'In progress', resolved: 'Resolved', closed: 'Closed' };
+const projectStepsES = {
+  "solar": [
+    [
+      "visit",
+      "Visita técnica",
+      "Revisamos el techo y tu consumo eléctrico."
+    ],
+    [
+      "design",
+      "Diseño",
+      "Diseñamos el sistema y lo revisamos contigo."
+    ],
+    [
+      "permits",
+      "Permisos y conexión",
+      "Tramitamos los permisos y la solicitud de interconexión."
+    ],
+    [
+      "procurement",
+      "Equipos",
+      "Pedimos y recibimos los equipos."
+    ],
+    [
+      "install",
+      "Instalación",
+      "Instalamos el sistema solar."
+    ],
+    [
+      "inspection",
+      "Inspección",
+      "El municipio inspecciona la instalación."
+    ],
+    [
+      "pto",
+      "Permiso de operación",
+      "La compañía eléctrica autoriza la puesta en marcha."
+    ],
+    [
+      "handoff",
+      "Sistema activo",
+      "Activamos el monitoreo y entregamos los documentos."
+    ]
+  ],
+  "hvac": [
+    [
+      "assessment",
+      "Evaluación",
+      "Evaluamos tu vivienda y el sistema actual."
+    ],
+    [
+      "design",
+      "Diseño",
+      "Seleccionamos los equipos adecuados para tu hogar."
+    ],
+    [
+      "program",
+      "Incentivos y financiación",
+      "Verificamos los incentivos o la elegibilidad para HEAT Loan."
+    ],
+    [
+      "permits",
+      "Permisos y equipos",
+      "Tramitamos el permiso y pedimos los equipos."
+    ],
+    [
+      "install",
+      "Instalación",
+      "Instalamos el nuevo sistema."
+    ],
+    [
+      "commissioning",
+      "Puesta en marcha",
+      "Probamos el sistema y lo ponemos en funcionamiento."
+    ],
+    [
+      "docs",
+      "Documentación y entrega",
+      "Tramitamos los incentivos y te explicamos el funcionamiento."
+    ]
+  ],
+  "roofing": [
+    [
+      "inspection",
+      "Inspección",
+      "Inspeccionamos el techo."
+    ],
+    [
+      "measure",
+      "Medidas y alcance",
+      "Medimos y confirmamos contigo los trabajos."
+    ],
+    [
+      "schedule",
+      "Programación y materiales",
+      "Pedimos los materiales y programamos la instalación."
+    ],
+    [
+      "tearoff",
+      "Retirada",
+      "Retiramos la cubierta anterior."
+    ],
+    [
+      "decking",
+      "Revisión de la base",
+      "Inspeccionamos y reparamos la base del techo."
+    ],
+    [
+      "install",
+      "Instalación",
+      "Instalamos la cubierta nueva."
+    ],
+    [
+      "cleanup",
+      "Limpieza e inspección",
+      "Limpiamos e inspeccionamos el trabajo."
+    ],
+    [
+      "handoff",
+      "Entrega",
+      "Registramos la garantía y entregamos los documentos."
+    ]
+  ]
+};
+let spanish=params.get('lang')==='es' || (!params.has('lang') && globalThis.navigator?.language?.startsWith('es'));
+const tr=(en,es)=>spanish?es:en;
 function renderProject() {
-  const d = data, p = d.project, c = d.company, steps = STEPS[p.division] || [];
-  const done = p.status === 'completed' || p.closed, cur = done ? steps.length : Math.max(0, steps.findIndex(s => s[0] === p.stage));
-  const curStep = steps[cur];
-  const invs = d.invoices || [], due = invs.reduce((a, i) => a + Math.max(0, num(i.total) - num(i.paid)), 0);
-  const visits = [...(d.visits || []).map(v => ({ t: v.title, at: v.start, dur: v.duration })), ...(d.appointments || []).map(a => ({ t: a.title, at: a.start }))].sort((a, b) => new Date(a.at) - new Date(b.at));
-  const sec = (t, b) => `<div class="pcard"><h2 style="font-size:17px;margin-bottom:12px">${t}</h2>${b}</div>`;
-  root.innerHTML = header() + `
-  <div class="pcard"><div class="small muted">Your project</div><h2>${esc(p.title)}</h2><div class="muted small">${esc(DIV[p.division] || '')} · ${esc(p.number)}</div>
-    ${p.portalNote ? `<div style="background:#eef2ff;border-radius:12px;padding:12px 14px;margin-top:14px"><b>Message from ${esc(c.name)}:</b> ${esc(p.portalNote)}</div>` : ''}
-    <div style="margin-top:18px">${steps.map((s, i) => `<div style="display:flex;gap:12px;align-items:flex-start;padding:7px 0"><div style="width:26px;height:26px;border-radius:50%;flex:none;display:grid;place-items:center;font-size:13px;font-weight:700;${i < cur ? 'background:#059669;color:#fff' : i === cur ? 'background:#4f46e5;color:#fff' : 'background:#e5e8ef;color:#64748b'}">${i < cur ? '✓' : i + 1}</div><div><div class="${i === cur ? 'b' : ''}" style="${i > cur ? 'color:#64748b' : ''}">${esc(s[1])}${i === cur ? ' <span style="background:#eef2ff;color:#4f46e5;border-radius:99px;padding:1px 8px;font-size:12px;font-weight:700">Now</span>' : ''}</div>${i === cur ? `<div class="small muted">${esc(s[2])}</div>` : ''}</div></div>`).join('')}</div>
-    ${done ? '<div class="small" style="margin-top:8px;color:#059669;font-weight:700">✓ Your project is complete. Thank you!</div>' : curStep ? `<div class="small muted" style="margin-top:8px">Next step: <b>${esc(curStep[1])}</b> — ${esc(curStep[2])}</div>` : ''}
+  const locale=tr('en-US','es-US');
+  if(document.documentElement) document.documentElement.lang=tr('en','es');
+  const fDate=d=>d?new Date(String(d).length===10?d+'T12:00':d).toLocaleDateString(locale,{dateStyle:'medium'}):'—';
+  const fDT=d=>new Date(d).toLocaleString(locale,{dateStyle:'medium',timeStyle:'short'});
+  const permitNames=spanish?{todo:'En preparación',submitted:'Presentado',approved:'Aprobado',inspection:'Inspección programada',passed:'Inspección aprobada',rejected:'Correcciones solicitadas'}:PERMIT_TXT;
+  const ticketNames=spanish?{new:'Recibida',scheduled:'Visita programada',inprogress:'En curso',resolved:'Resuelta',closed:'Cerrada'}:TK_TXT;
+
+  const d = data, p = d.project, c = d.company, steps = (spanish?projectStepsES:STEPS)[p.division] || [];
+  const cancelled = ['cancelled','canceled'].includes(p.status);
+  const done = !cancelled && (p.status === 'completed' || p.closed);
+  const cur = cancelled ? -1 : done ? steps.length : steps.findIndex(s => s[0] === p.stage);
+  const curStep = steps[cur], next = curStep && steps[cur+1];
+  const invs = (d.invoices || []).filter(i=>!['draft','void','cancelled','canceled'].includes(i.status));
+  const balance = i => Math.max(0,Math.round((num(i.total)-num(i.paid))*100)/100);
+  const due = invs.reduce((a,i)=>a+balance(i),0);
+  const visits = cancelled ? [] : [...(d.visits||[]),...(d.appointments||[])]
+    .filter(a=>!['cancelled','canceled','completed','no_show','noshow','no-show'].includes(a.status) && Date.parse(a.start)>=Date.now())
+    .map(a=>({t:a.title,at:a.start})).sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));
+  const sec = (t,b,id='') => `<section class="pcard"${id?' id="'+id+'"':''}><h2 style="font-size:17px;margin-bottom:12px">${t}</h2>${b}</section>`;
+  const status=cancelled?tr("Cancelled","Cancelado"):done?tr("Complete","Completado"):curStep?curStep[1]:tr("Awaiting update","Pendiente de actualización");
+  const brand=/^#[a-f0-9]{6}$/i.test(c.color||'')?c.color:'var(--brand)';
+  const phone=String(c.phone||'').replace(/[^+0-9]/g,'');
+  const email=String(c.email||'').trim();
+  const top=spanish?header().replace('⎙ Print / PDF','⎙ Imprimir / PDF').replace('>Prepared for<','>Preparado para<'):header();
+  root.innerHTML = `<div class="project-nav noprint" style="justify-content:flex-end;margin-bottom:12px">
+    <button class="btn" id="projectLang" lang="${tr('es','en')}">${tr('Español','English')}</button></div>` + top + `
+    <div style="border-top:5px solid ${brand};margin-bottom:14px"></div>
+  <div class="pcard"><div class="small muted">${tr("Your project","Tu proyecto")}</div><h2>${esc(p.title)}</h2><div class="muted small">${esc(spanish && p.division==='roofing'?'Techos':DIV[p.division] || '')} · ${esc(p.number)}</div>
+    ${p.portalNote ? `<div style="background:var(--brand-soft);border-radius:12px;padding:12px 14px;margin-top:14px"><b>${tr("Message from","Mensaje de")} ${esc(c.name)}:</b> ${esc(p.portalNote)}</div>` : ''}
+    <div class="project-glance">
+      <a href="#progress"><span>${tr("Current stage","Etapa actual")}</span><strong>${esc(status)}</strong>${curStep?tr('Step ','Paso ')+(cur+1)+tr(' of ',' de ')+steps.length:''}</a>
+      <a href="#visits"><span>${tr("Next visit","Próxima visita")}</span><strong>${visits.length?fDT(visits[0].at):tr("None scheduled","Sin programar")}</strong>${visits.length?esc(visits[0].t || tr("Visit","Visita")):''}</a>
+      <a href="#invoices"><span>${tr("Open balance","Saldo pendiente")}</span><strong>${money2(due)}</strong>${due?tr("Review invoices →","Revisar facturas →"):tr("View billing →","Ver facturación →")}</a>
+    </div>
+    <nav class="project-nav" aria-label="${tr("Project shortcuts","Accesos del proyecto")}"><a href="#documents">${tr("Documents","Documentos")}</a><a href="#service">${tr("Request service","Solicitar asistencia")}</a> ${phone?`<a href="tel:${phone}">${tr('Call team','Llamar al equipo')}</a>`:''}
+    ${/^[^\s@?&#]+@[^\s@?&#]+$/.test(email)?`<a href="mailto:${esc(email)}?subject=${encodeURIComponent(p.number||'')}">${tr('Email team','Escribir al equipo')}</a>`:''}</nav>
   </div>
-  ${sec('📅 Upcoming visits', visits.length ? visits.map(v => `<div style="display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid #eef0f4"><span>${esc(v.t || 'Visit')}</span><b class="small">${fDT(v.at)}</b></div>`).join('') : `<p class="muted small">No visits scheduled right now. We’ll contact you before any visit.</p>`)}
-  ${sec('💳 Invoices & payments', invs.length ? `<div class="table-wrap"><table><thead><tr><th>Invoice</th><th class="hm">Due</th><th class="right">Total</th><th class="right">Balance</th><th></th></tr></thead><tbody>${invs.map(i => { const bal = Math.max(0, num(i.total) - num(i.paid)); return `<tr><td><b>${esc(i.number)}</b><div class="small muted">${i.kind === 'deposit' ? 'Deposit' : 'Invoice'}</div></td><td class="hm">${fDate(i.due)}</td><td class="right">${money2(i.total)}</td><td class="right b">${money2(bal)}</td><td class="right"><a class="btn sm ${bal > 0.009 ? 'primary' : ''}" href="portal.html?t=${esc(i.token)}">${bal > 0.009 ? 'Pay' : 'View'}</a></td></tr>`; }).join('')}</tbody></table></div><p class="b" style="text-align:right;margin-top:8px">Balance due: ${money2(due)}</p>` : '<p class="muted small">No invoices yet.</p>')}
-  ${sec('📄 Documents', `${d.estimate ? `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #eef0f4"><span>Proposal ${esc(d.estimate.number)}${d.estimate.status === 'approved' ? ' · signed' : ''}</span><a class="small" href="portal.html?t=${esc(d.estimate.token)}">Open</a></div>` : ''}${(d.permits || []).map(x => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #eef0f4"><span>${esc(x.type)} permit${x.number ? ' #' + esc(x.number) : ''}</span><span class="small b">${esc(PERMIT_TXT[x.status] || x.status)}</span></div>`).join('')}${p.signoff ? `<div style="padding:8px 0" class="small">✍ Completion signed by ${esc(p.signoff.name)} on ${fDate(p.signoff.at)}</div>` : ''}${!d.estimate && !(d.permits || []).length && !p.signoff ? '<p class="muted small">Documents will appear here as your project moves forward.</p>' : ''}`)}
-  ${(d.warranties || []).length || (p.equipment || []).length ? sec('🛡 Equipment & warranties', `${(p.equipment || []).map(e => `<div style="padding:6px 0;border-bottom:1px solid #eef0f4"><b>${esc(e.type)}</b> <span class="small muted">${esc([e.brand, e.model].filter(Boolean).join(' '))}${e.serial ? ' · S/N ' + esc(e.serial) : ''}</span></div>`).join('')}${(d.warranties || []).map(w => `<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #eef0f4"><span>${esc(w.type)} <span class="small muted">· ${esc(w.provider)}</span></span><span class="small">until <b>${fDate(w.end)}</b></span></div>`).join('')}`) : ''}
-  ${sec('🛠 Need service?', `${(d.tickets || []).length ? `<div style="margin-bottom:12px">${d.tickets.map(t => `<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #eef0f4"><span>${esc(t.number)} · ${esc(t.title)}</span><span class="small b">${esc(TK_TXT[t.status] || t.status)}</span></div>`).join('')}</div>` : ''}
-    <label class="small b">What’s the problem?<input class="inp" id="srTitle" maxlength="120" placeholder="e.g. The inverter shows a red light" style="width:100%;margin-top:4px"></label>
-    <label class="small b" style="display:block;margin-top:10px">Details (optional)<textarea class="inp" id="srText" maxlength="2000" style="width:100%;min-height:80px;margin-top:4px"></textarea></label>
-    <label class="small b" style="display:block;margin-top:10px">Best way and time to reach you (optional)<input class="inp" id="srContact" maxlength="200" style="width:100%;margin-top:4px"></label>
-    <button class="btn primary bigbtn" id="srSend" style="margin-top:12px">Send request</button><div id="srOut"></div>`)}
+  <section class="pcard" id="progress"><h2>${tr("Project progress","Avance del proyecto")}</h2>
+    ${curStep ? `<p>${esc(curStep[2])}</p>${next?`<p class="small muted">${tr("Up next","A continuación")} · <b>${esc(next[1])}</b></p>`:''}` : `<p>${cancelled?tr("This project was cancelled.","Este proyecto fue cancelado."):done?tr("Your project is complete. Thank you!","Tu proyecto está completo. ¡Gracias!"):tr("Your team has not posted a matching stage yet.","El equipo aún no ha actualizado la etapa.")}</p>`}
+    ${cur>=0 && steps.length?`<ol class="project-path">${steps.map(([key,label],i)=>`<li class="${i<cur?'past':''}" ${i===cur?'aria-current="step"':''}><span>${i<cur?'✓':i+1}</span>${esc(label)}${i===cur?tr(" · Now"," · Actual"):''}</li>`).join('')}</ol>`:''}
+  </section>
+  ${sec(tr("📅 Upcoming visits","📅 Próximas visitas"), visits.length ? visits.map(v => `<div style="display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid #eef0f4"><span>${esc(v.t || tr("Visit","Visita"))}</span><b class="small">${fDT(v.at)}</b></div>`).join('') : `<p class="muted small">${tr("No upcoming visits scheduled.","No hay visitas programadas.")}</p>`,'visits')}
+  ${sec(tr("💳 Invoices & payments","💳 Facturas y pagos"), invs.length ? `<div class="table-wrap"><table><thead><tr><th>${tr("Invoice","Factura")}</th><th class="portal-due">${tr("Due","Vence")}</th><th class="right">Total</th><th class="right">${tr("Balance","Saldo")}</th><th></th></tr></thead><tbody>${invs.map(i => { const bal = balance(i); return `<tr><td><b>${esc(i.number)}</b><div class="small muted">${i.kind === 'deposit' ? tr("Deposit","Anticipo") : tr("Invoice","Factura")}</div></td><td class="portal-due">${fDate(i.due)}</td><td class="right">${money2(i.total)}</td><td class="right b">${money2(bal)}</td><td class="right">${i.token ? `<a class="btn sm ${bal > 0.009 ? 'primary' : ''}" href="portal.html?t=${esc(i.token)}">${bal > 0.009 ? tr("Pay","Pagar") : tr("View","Ver")}</a>` : '—'}</td></tr>`; }).join('')}</tbody></table></div><p class="b" style="text-align:right;margin-top:8px">${tr("Balance due","Saldo pendiente")}: ${money2(due)}</p>` : `<p class="muted small">${tr("No invoices yet.","Aún no hay facturas.")}</p>`,'invoices')}
+  ${sec(tr("📄 Documents","📄 Documentos"), `${d.estimate ? `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #eef0f4"><span>${tr("Proposal","Propuesta")} ${esc(d.estimate.number)}${d.estimate.status === 'approved' ? tr(" · signed"," · firmada") : ''}</span>${d.estimate.token ? `<a class="small" href="portal.html?t=${esc(d.estimate.token)}">${tr("Open","Abrir")}</a>` : ''}</div>` : ''}${(d.permits || []).map(x => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #eef0f4"><span>${spanish?"Permiso · "+esc(x.type):esc(x.type)+" permit"}${x.number ? ' #' + esc(x.number) : ''}</span><span class="small b">${esc(permitNames[x.status] || x.status)}</span></div>`).join('')}${p.signoff ? `<div style="padding:8px 0" class="small">✍ ${tr("Completion signed by","Finalización firmada por")} ${esc(p.signoff.name)}${tr(' on ',' el ')}${fDate(p.signoff.at)}</div>` : ''}${!d.estimate && !(d.permits || []).length && !p.signoff ? `<p class="muted small">${tr("Documents will appear here as your project moves forward.","Los documentos aparecerán aquí a medida que avance el proyecto.")}</p>` : ''}`,'documents')}
+  ${(d.warranties || []).length || (p.equipment || []).length ? sec(tr("🛡 Equipment & warranties","🛡 Equipos y garantías"), `${(p.equipment || []).map(e => `<div style="padding:6px 0;border-bottom:1px solid #eef0f4"><b>${esc(e.type)}</b> <span class="small muted">${esc([e.brand, e.model].filter(Boolean).join(' '))}${e.serial ? ' · S/N ' + esc(e.serial) : ''}</span></div>`).join('')}${(d.warranties || []).map(w => `<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #eef0f4"><span>${esc(w.type)} <span class="small muted">· ${esc(w.provider)}</span></span><span class="small">${tr("until ","hasta ")}<b>${fDate(w.end)}</b></span></div>`).join('')}`) : ''}
+  ${sec(tr("🛠 Need service?","🛠 ¿Necesitas asistencia?"), `${(d.tickets || []).length ? `<div style="margin-bottom:12px">${d.tickets.map(t => `<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #eef0f4"><span>${esc(t.number)} · ${esc(t.title)}</span><span class="small b">${esc(ticketNames[t.status] || t.status)}</span></div>`).join('')}</div>` : ''}
+    <label class="small b">${tr("What’s the problem?","¿Qué problema tienes?")}<input class="inp" id="srTitle" maxlength="120" placeholder="${tr("e.g. The inverter shows a red light","Ej. El inversor muestra una luz roja")}" style="width:100%;margin-top:4px"></label>
+    <label class="small b" style="display:block;margin-top:10px">${tr("Details (optional)","Detalles (opcional)")}<textarea class="inp" id="srText" maxlength="2000" style="width:100%;min-height:80px;margin-top:4px"></textarea></label>
+    <label class="small b" style="display:block;margin-top:10px">${tr("Best way and time to reach you (optional)","Medio y horario de contacto preferidos (opcional)")}<input class="inp" id="srContact" maxlength="200" style="width:100%;margin-top:4px"></label>
+    <button class="btn primary bigbtn" id="srSend" style="margin-top:12px">${tr("Send request","Enviar solicitud")}</button><div id="srOut"></div>`,'service')}
   <p class="small muted" style="text-align:center;margin-top:24px">${esc(c.name)} · ${esc(c.phone || '')} · ${esc(c.email || '')}<br>${esc(c.address || '')} ${c.license ? '· ' + esc(c.license) : ''}</p>`;
+  $('#projectLang').onclick=()=>{
+    if ($('#srSend').disabled) return;
+    const fields=['#srTitle','#srText','#srContact'].map(id=>[id,$(id).value]);
+    spanish=!spanish;
+    renderProject();
+    fields.forEach(([id,value])=>$(id).value=value);
+    $('#projectLang').focus();
+  };
   $('#srSend').onclick = async () => {
     const title = $('#srTitle').value.trim(), out = $('#srOut'); out.innerHTML = '';
-    if (title.length < 3) { out.innerHTML = '<div class="err">Tell us briefly what the problem is.</div>'; return; }
-    const b = $('#srSend'); b.disabled = true; b.textContent = 'Sending…';
+    if (title.length < 3) { out.innerHTML = `<div class="err">${tr("Tell us briefly what the problem is.","Describe brevemente el problema.")}</div>`; return; }
+    const b = $('#srSend'); b.disabled = true; b.textContent = tr("Sending…","Enviando…");
     const { data: res, error } = await sb.rpc('opsboss_portal_service_request', { p_token: ptoken, p_title: title, p_text: $('#srText').value.trim(), p_contact: $('#srContact').value.trim() });
-    if (error || res?.error) { b.disabled = false; b.textContent = 'Send request'; out.innerHTML = `<div class="err">${res?.error === 'limit' ? 'You already sent several requests today — we’ll be in touch soon.' : 'Could not send your request. Please call us.'}</div>`; return; }
-    await loadProject(); setTimeout(() => { const o = $('#srOut'); if (o) o.innerHTML = `<div style="background:#ecfdf5;color:#059669;border-radius:10px;padding:10px 12px;margin-top:10px">✓ Request ${esc(res.number)} received. We’ll contact you shortly.</div>`; }, 50);
+    if (error || res?.error) { b.disabled = false; b.textContent = tr("Send request","Enviar solicitud"); out.innerHTML = `<div class="err">${res?.error === 'limit' ? tr("You already sent several requests today — we’ll be in touch soon.","Ya recibimos varias solicitudes hoy. Te contactaremos pronto.") : tr("Could not send your request. Please call us.","No se pudo enviar la solicitud. Llámanos.")}</div>`; return; }
+    await loadProject(); setTimeout(() => { const o = $('#srOut'); if (o) o.innerHTML = `<div style="background:#ecfdf5;color:#059669;border-radius:10px;padding:10px 12px;margin-top:10px">${tr("✓ Request ","✓ Solicitud ")}${esc(res.number)}${tr(" received. We’ll contact you shortly."," recibida. Nos comunicaremos contigo pronto.")}</div>`; }, 50);
   };
 }
 async function loadProject() {
   const { data: d, error } = await sb.rpc('opsboss_portal_project', { p_token: ptoken });
-  if (error) { fail('We couldn’t load your project', 'Check your connection and try again.'); return; }
-  if (d?.error) { fail('Invalid link', 'This link expired or was replaced. Ask the company that sent it for a new one.'); return; }
-  data = d; document.title = `${d.project.title} — ${d.company.name || ''}`;
+  if (error) { fail(tr("We couldn’t load your project","No pudimos cargar tu proyecto"), tr("Check your connection and try again.","Verifica tu conexión e inténtalo de nuevo.")); return; }
+  if (d?.error) { fail(tr("Invalid link","Enlace no válido"), tr("This link expired or was replaced. Ask the company that sent it for a new one.","Este enlace caducó o fue reemplazado. Solicita otro a la empresa.")); return; }
+  data = d;
+  window.NexisProposal?.applyBrand?.(d.company.color || d.company.brandColor); document.title = `${d.project.title} — ${d.company.name || ''}`;
   renderProject();
 }
 
 const ptoken = params.get('p') || '';
 if (ptoken && /^[a-f0-9]{64}$/.test(ptoken) && window.supabase && CFG.url) { sb = window.supabase.createClient(CFG.url, CFG.key, { auth: { persistSession: false, autoRefreshToken: false } }); loadProject(); return; }
-if (!/^[a-f0-9]{64}$/.test(token)) { fail('Invalid link', 'Open the full link we sent you by text or email.'); return; }
+if (!/^[a-f0-9]{64}$/.test(token)) { fail(tr("Invalid link","Enlace no válido"), 'Open the full link we sent you by text or email.'); return; }
 if (!window.supabase || !CFG.url) { fail('Couldn’t load', 'Check your internet connection and reload the page.'); return; }
 sb = window.supabase.createClient(CFG.url, CFG.key, { auth: { persistSession: false, autoRefreshToken: false } });
 load();
 })();
+
