@@ -2104,3 +2104,20 @@ ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .setupGoogle li{margin:10px 0;line-height:1.55}
 .setupGoogle code{display:block;padding:8px;background:var(--panel-2)}
 .setupGoogle a{text-decoration:underline;color:var(--brand-ink)}
+
+/* Selected controls follow the active company */
+body :is(input[type=checkbox],input[type=radio],input[type=range],progress){accent-color:var(--brand)!important}
+body :is([aria-selected=true],[aria-current=page],[aria-pressed=true],.selected,.active,.on,.has-active>summary):not(.primary) :is(.ico,.ic,[data-ico]){color:var(--brand)!important}
+body :is(.btn.primary,.create-btn,.btn.on,.tk-tab.on,.btn.active) :is(.ico,.ic,[data-ico]){color:inherit!important}
+.create-wrap{padding-top:8px}
+.tk-row{padding:14px 12px;gap:12px;flex-wrap:wrap;overflow-wrap:anywhere}
+.tk-row .tk-done{width:19px;height:19px;margin:1px 0}
+.tk-row .tk-sel{margin:4px 0}
+.tkMore{font-size:13px;margin:5px 0}
+.tkMore summary{cursor:pointer;color:var(--brand)}
+.tk-row .small.muted{margin-top:4px;line-height:1.55}
+.bulkList{max-height:42vh;overflow:auto;margin-bottom:14px}
+.bulkLine{display:flex;align-items:center;gap:12px;padding:12px;border-bottom:1px solid var(--border);cursor:pointer;overflow-wrap:anywhere}
+.bulkLine input{width:18px;height:18px;flex:none}
+.bulkLine:has(:checked){background:var(--brand-soft)}
+#baCount{margin-right:auto;font-weight:600}
