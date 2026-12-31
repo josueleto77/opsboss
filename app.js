@@ -13247,6 +13247,70 @@ const CU_FKEYS = ['src', 'tag', 'notag', 'city', 'bal', 'owner', 'org', 'from', 
 }; }
 
 // ── Smart Lists: guardadas en settings (compartidas por la compañía) ──
+let audienceRun=null;
+function audienceScope(){return marketingAccess()?JSON.stringify([cloud.company.id,cloud.user.id]):''}
+function audienceKeys(){
+  const ids=new Set(),email=new Set(),tel=new Set();
+  for(const c of db.customers){
+    for(const key of [String(c.id).match(/^hs-c-(\d+)$/)?.[1],String(c.hubspotId).match(/^c(\d+)$/)?.[1]])if(key)ids.add(key);
+    if(c.email)email.add(String(c.email).trim().toLowerCase());
+    for(const v of [c.phone,c.mobile])if(normPhone(v).length===10)tel.add(normPhone(v));
+  }
+  return r=>!ids.has(r.hs_id)&&!email.has(String(r.data.email||'').trim().toLowerCase())&&![r.data.phone,r.data.mobile].some(v=>tel.has(normPhone(v)));
+}
+function audiencePanel(){
+  if(!marketingAccess())return '';
+  setTimeout(()=>audienceMount(),0);
+  return '<section class="card card-b mb" id="marketHub"><b>HubSpot contacts</b> · Checking list…</section>';
+}
+async function audienceMount(){
+  const box=$('#marketHub'),scope=audienceScope();
+  if(!box||!scope||box.dataset.ready)return;
+  box.dataset.ready='1';
+  const valid=()=>scope===audienceScope()&&box.isConnected;
+  const button=(title,fn)=>{
+    const b=document.createElement('button');b.className='btn sm';b.textContent=title;b.onclick=fn;box.appendChild(b);
+  };
+  const fail=e=>{if(valid()){box.textContent='Marketing Contacts · '+e.message+' ';button('Retry',()=>{delete box.dataset.ready;audienceMount()})}};
+  const current=()=>audienceRun?.scope===scope?audienceRun:null;
+  function display(s){
+    if(!valid())return;
+    box.textContent='HubSpot · '+s.seen.toLocaleString()+' checked · '+s.eligible.toLocaleString()+' before Tasquill matching ';
+    if(s.done){button('View contacts',()=>browse('').catch(fail));return}
+    if(current()?.busy){box.append(' · Importing contacts only…');return}
+    button(s.seen?'Resume contact import':'Import contacts only',async()=>{
+      if(current()?.busy||!valid())return;
+      const run=audienceRun={scope,busy:true,s};display(s);
+      try{
+        while(!run.s.done&&scope===audienceScope()){
+          run.s=await hubspotCall('marketing_sync');
+          run.busy=!run.s.done;
+          if(valid())display(run.s);
+          else if($('#marketHub')){delete $('#marketHub').dataset.ready;audienceMount()}
+        }
+      }catch(e){run.busy=false;fail(e)}
+    });
+  }
+  async function browse(after){
+    if(!valid())return;
+    box.textContent='Loading HubSpot contacts…';
+    const res=await hubspotCall('marketing_page',{after});
+    if(!valid())return;
+    const items=res.records.filter(audienceKeys());
+    let n=0;
+    function draw(){
+      if(!valid())return;
+      box.innerHTML='<div class="pjLine"><b>Marketing Contacts · HubSpot</b><span class="small muted">Existing Tasquill matches excluded · Local contacts below</span></div>'+
+        items.slice(n,n+25).map(({data:c,hs_id:id})=>`<div class="list-item" style="flex-wrap:wrap"><div style="flex:1;overflow-wrap:anywhere"><b>${esc(c.name||'Contact #'+id)}</b><div class="small muted">${esc([c.city,c.state].filter(Boolean).join(', '))} · #${esc(id)}</div></div><div class="small" style="overflow-wrap:anywhere">${esc(c.email)}${c.optout?' · Email opt-out':''}<br>${esc(c.phone||c.mobile)}</div></div>`).join('');
+      if(after||n)button('First',()=>browse('').catch(fail));
+      if(n)button('Previous',()=>{n-=25;draw()});
+      if(n+25<items.length)button('Next',()=>{n+=25;draw()});
+      else if(res.next)button('Next',()=>browse(res.next).catch(fail));
+    }
+    draw();
+  }
+  try{display(current()?.busy?current().s:await hubspotCall('marketing_status'))}catch(e){fail(e)}
+}
 function marketingAccess(){
   return cloud.on && canAdmin() && cloud.company?.home===true && (!cloud.acting?.id||cloud.acting.id===cloud.company.id) && routeAllowed('jobs') && routeAllowed('deal');
 }
@@ -13302,8 +13366,8 @@ ROUTES.customers = () => {
   ${showImport ? `<details class="card mb cu-import" open><summary class="card-h"><h3>Import your contact list</h3>${ico('chev')}</summary><div class="card-b"><p class="small muted">Bring your contacts from another system so you can schedule and invoice them here.</p>
     <div class="cu-src">${[['QuickBooks', 'In QuickBooks: Sales → Customers → Export to Excel, then save as CSV.', 'receipt'], ['Google Contacts', 'In contacts.google.com: Export → Google CSV.', 'google'], ['CSV file', 'Any spreadsheet. You choose which column goes to which field.', 'file']].map(([nm, t, i]) => `<div class="cu-src-i">${ico(i)}<div><div class="b">${nm}</div><div class="small muted">${t}</div></div></div>`).join('')}</div>
     <div class="row mt"><button class="btn primary" data-act="cuImport">${ico('upload')} Import contacts</button><button class="btn ghost" data-act="cuNoImport">I don’t have a contact list to import</button></div></div></details>` : ''}
-  ${f.tab==='marketing'?'<div class="card card-b mb small">Marketing Contacts · No linked Tasquill deal or project. Shared contact details with linked records are excluded. List membership does not imply marketing consent.</div>':''}
-  <div class="tabs sl-tabs" role="tablist">${[['all', 'All', total], ['area', 'Service area', areaN], ['dns', 'Do not service', dnsN],...(marketingAccess()?[['marketing','Marketing Contacts',marketingContacts().size]]:[])].map(([k, v, c]) => `<button role="tab" aria-selected="${!f.sl && f.tab === k}" data-act="cuTab" data-v="${k}" class="${!f.sl && f.tab === k ? 'on' : ''}">${v} <span class="muted">${c}</span></button>`).join('')}${smartLists().map(l => `<button role="tab" aria-selected="${f.sl === l.id}" data-act="cuSL" data-id="${l.id}" class="${f.sl === l.id ? 'on' : ''}">${ico('filter')} ${esc(l.name)}</button>`).join('')}</div>
+  ${f.tab==='marketing'?audiencePanel()+'<div class="card card-b mb small">Marketing Contacts · No linked Tasquill deal or project. Shared contact details with linked records are excluded. List membership does not imply marketing consent.</div>':''}
+  <div class="tabs sl-tabs" role="tablist">${[['all', 'All', total], ['area', 'Service area', areaN], ['dns', 'Do not service', dnsN],...(marketingAccess()?[['marketing','Marketing Contacts','']]:[])].map(([k, v, c]) => `<button role="tab" aria-selected="${!f.sl && f.tab === k}" data-act="cuTab" data-v="${k}" class="${!f.sl && f.tab === k ? 'on' : ''}">${v} <span class="muted">${c}</span></button>`).join('')}${smartLists().map(l => `<button role="tab" aria-selected="${f.sl === l.id}" data-act="cuSL" data-id="${l.id}" class="${f.sl === l.id ? 'on' : ''}">${ico('filter')} ${esc(l.name)}</button>`).join('')}</div>
   <div class="card"><div class="toolbar ld-tools">
     <label class="ld-search">${ico('search')}<input id="cuQ" type="search" placeholder="Search contacts" value="${esc(f.q)}" aria-label="Search contacts"></label>
     <button class="btn sm ${f.filters || nFil ? 'on' : ''}" data-act="cuFilters" aria-expanded="${!!f.filters}">${ico('filter')} Filters${nFil ? ` (${nFil})` : ''}</button>
@@ -13453,7 +13517,7 @@ ROUTES.smartlists = () => {
   const L = smartLists(), desc = l => { const f = l.f || {}, p = [];
     if (f.tab && f.tab !== 'all') p.push(f.tab === 'marketing'?'Marketing Contacts':f.tab === 'dns' ? 'Do not service' : 'Service area'); if (f.q) p.push(`“${f.q}”`); if (f.src) p.push('source ' + f.src); if (f.tag) p.push('tag ' + f.tag); if (f.notag) p.push('no tag ' + f.notag); if (f.city) p.push(f.city); if (f.owner) p.push('owner ' + (f.owner === '__none' ? 'none' : f.owner)); if (f.org) p.push('company ' + (f.org === '__none' ? 'none' : (orgById(f.org) || {}).name || '?')); if (f.life) p.push(f.life); if (f.stage) p.push('stage ' + f.stage); if (f.dnd) p.push('DND ' + f.dnd); if (f.bal) p.push('owes money'); if (f.from || f.to) p.push(`created ${f.from || '…'} – ${f.to || '…'}`); if (f.cfk) p.push(`${((ctFields().find(x => x.key === f.cfk)) || {}).label || f.cfk}${f.cfv ? ' ~ ' + f.cfv : ' set'}`);
     return p.join(' · ') || 'All contacts'; };
-  return ctNav('smartlists') + (marketingAccess()?'<div class="card card-b mb"><button class="btn" data-act="openMarketingContacts">Marketing Contacts · '+marketingContacts().size+'</button> <span class="small muted">Automatic · no linked deal or project</span></div>':'') + head('Manage Smart Lists', 'Saved views of your contacts. Build one in Smart Lists with search, filters, columns and sort, then “Save as smart list”.', `<a class="btn primary" href="#/customers">${ico('plus')} New smart list</a>`) + `<div class="card"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Filters</th><th class="right">Contacts</th><th>Created by</th><th></th></tr></thead><tbody>${L.map((l, i) => { const saved = state.cu; state.cu = null; slApply(l.id); const nn = cuList().length; state.cu = saved; return `<tr><td><a href="#/customers" data-act="cuSL" data-id="${l.id}"><b>${esc(l.name)}</b></a></td><td class="small">${esc(desc(l))}</td><td class="right">${nn}</td><td class="small muted">${esc(l.by || '')}</td><td class="right" style="white-space:nowrap">${ctCanEdit() ? `<button class="icon-btn" data-act="slMove" data-i="${i}" data-d="-1" ${i ? '' : 'disabled'} aria-label="Move up">↑</button><button class="icon-btn" data-act="slMove" data-i="${i}" data-d="1" ${i < L.length - 1 ? '' : 'disabled'} aria-label="Move down">↓</button><button class="btn sm" data-act="slRename" data-id="${l.id}">Rename</button> <button class="btn sm" data-act="slDup" data-id="${l.id}">Duplicate</button> <button class="btn sm ghost danger" data-act="slDel" data-id="${l.id}">Delete</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="5"><div class="empty">No smart lists yet.</div></td></tr>'}</tbody></table></div></div>`;
+  return ctNav('smartlists') + (marketingAccess()?'<div class="card card-b mb"><button class="btn" data-act="openMarketingContacts">Marketing Contacts</button> <span class="small muted">Automatic · no linked deal or project</span></div>':'') + head('Manage Smart Lists', 'Saved views of your contacts. Build one in Smart Lists with search, filters, columns and sort, then “Save as smart list”.', `<a class="btn primary" href="#/customers">${ico('plus')} New smart list</a>`) + `<div class="card"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Filters</th><th class="right">Contacts</th><th>Created by</th><th></th></tr></thead><tbody>${L.map((l, i) => { const saved = state.cu; state.cu = null; slApply(l.id); const nn = cuList().length; state.cu = saved; return `<tr><td><a href="#/customers" data-act="cuSL" data-id="${l.id}"><b>${esc(l.name)}</b></a></td><td class="small">${esc(desc(l))}</td><td class="right">${nn}</td><td class="small muted">${esc(l.by || '')}</td><td class="right" style="white-space:nowrap">${ctCanEdit() ? `<button class="icon-btn" data-act="slMove" data-i="${i}" data-d="-1" ${i ? '' : 'disabled'} aria-label="Move up">↑</button><button class="icon-btn" data-act="slMove" data-i="${i}" data-d="1" ${i < L.length - 1 ? '' : 'disabled'} aria-label="Move down">↓</button><button class="btn sm" data-act="slRename" data-id="${l.id}">Rename</button> <button class="btn sm" data-act="slDup" data-id="${l.id}">Duplicate</button> <button class="btn sm ghost danger" data-act="slDel" data-id="${l.id}">Delete</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="5"><div class="empty">No smart lists yet.</div></td></tr>'}</tbody></table></div></div>`;
 };
 Object.assign(ACT, {
   slRename: el => { const l = smartLists().find(x => x.id === el.dataset.id); if (!l) return; form({ title: 'Rename smart list', fields: [{ k: 'name', label: 'Name', value: l.name, required: true, full: true }], onSave(v) { l.name = v.name; } }); },
