@@ -1,7 +1,7 @@
-const CACHE='opsboss-shell-v35';
+const CACHE='opsboss-shell-v36';
 const BASE=new URL('./',self.location).pathname;
 const SDK='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js';
-const assets=['styles.css?v=20261230-start','app.js?v=20261231-audience','config.js?v=20261223-leads','proposal-view.js?v=20261223-leads','cwo-view.js?v=20261223-leads','manifest.webmanifest','icons/icon-192.png'];
+const assets=['styles.css?v=20261231-routing','app.js?v=20261231-routing','config.js?v=20261223-leads','proposal-view.js?v=20261223-leads','cwo-view.js?v=20261223-leads','manifest.webmanifest','icons/icon-192.png'];
 const keys=new Set(assets.map(x=>new URL(x,self.location).href));
 self.addEventListener('install',e=>e.waitUntil((async()=>{
  const c=await caches.open(CACHE);
