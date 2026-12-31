@@ -109,6 +109,42 @@ Deno.serve(async (req) => {
     const { rows, upsert, hs, batchRead, assoc, owners } = mk(me.cid, HS_TOKEN);
     // Los IDs de pipelines de HubSpot de abajo son de la empresa principal.
     const skipPipes = me.home ? SKIP_PIPES : new Set<string>(), pipeDiv: Record<string, string> = me.home ? PIPE_DIV : {};
+    if (['marketing_sync','marketing_page','marketing_status'].includes(body.action)) {
+      if(!me.home)return json({error:'forbidden'},403);
+      const url=SB_URL+'/rest/v1/opsboss_marketing_contacts';
+      const base=url+'?company_id=eq.'+encodeURIComponent(me.cid);
+      const read=async(filter:string)=>{
+        const r=await fetch(base+filter,{headers:H});if(!r.ok)throw Error('List unavailable '+r.status);return await r.json();
+      };
+      if(body.action==='marketing_page'){
+        const cursor=String(body.after||'');
+        if(cursor&&!/^\d+$/.test(cursor))return json({error:'invalid_cursor'},400);
+        const records=await read('&select=hs_id,data&hs_id=neq.state&order=hs_id.asc&limit=500'+(cursor?'&hs_id=gt.'+cursor:''));
+        return json({records:records.filter((x:Rec)=>x.data.eligible),next:records.length===500?records[499].hs_id:''});
+      }
+      const state=(await read('&hs_id=eq.state&select=data'))[0]?.data||{after:'',seen:0,eligible:0,done:false};
+      if(body.action==='marketing_status'||state.done)return json(state);
+      if(!HS_TOKEN)return json({error:'not_configured'},400);
+      const batch:Rec[]=[];
+      const start=Date.now();
+      for(let n=0;n<10&&Date.now()-start<10000;n++){
+        const page=await hs('/crm/v3/objects/contacts?limit=100&associations=deals,0-970&properties=firstname,lastname,email,phone,mobilephone,city,state,num_associated_deals,hs_email_optout'+(state.after?'&after='+encodeURIComponent(state.after):''));
+        if(!Array.isArray(page.results))throw Error('Invalid contact page');
+        for(const c of page.results){
+          const p=c.properties||{};
+          state.seen++;
+          if(c.archived||Object.values(c.associations||{}).some((a:any)=>a.results?.length)||Number(p.num_associated_deals||0)!==0)continue;
+          if(!/^\d+$/.test(c.id))throw Error('Invalid contact id');
+          batch.push({company_id:me.cid,hs_id:String(c.id),data:{eligible:true,name:[p.firstname,p.lastname].filter(Boolean).join(' '),email:p.email||'',phone:p.phone||'',mobile:p.mobilephone||'',city:p.city||'',state:p.state||'',optout:p.hs_email_optout==='true'}});state.eligible++;
+        }
+        const next=String(page.paging?.next?.after||'');if(next&&next===state.after)throw Error('Cursor repeated');state.after=next;
+        if(!next){state.done=true;break}
+      }
+      batch.push({company_id:me.cid,hs_id:'state',data:state});
+      const save=await fetch(url+'?on_conflict=company_id,hs_id',{method:'POST',headers:{...H,Prefer:'resolution=merge-duplicates'},body:JSON.stringify(batch)});
+      if(!save.ok)throw Error('List save failed '+save.status);
+      return json(state);
+    }
     const done = (await rows('leads', '&id=like.hs-d-*', 'id')).length;
     if (body.action === 'status') return json({ configured: !!HS_TOKEN, imported: done });
     if (body.action !== 'import') return json({ error: 'bad_action' }, 400);
