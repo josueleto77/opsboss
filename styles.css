@@ -2121,3 +2121,17 @@ body :is(.btn.primary,.create-btn,.btn.on,.tk-tab.on,.btn.active) :is(.ico,.ic,[
 .bulkLine input{width:18px;height:18px;flex:none}
 .bulkLine:has(:checked){background:var(--brand-soft)}
 #baCount{margin-right:auto;font-weight:600}
+
+.fieldKit{padding:12px 0;margin:12px 0;border-block:1px solid var(--border)}
+.fieldKit summary,.fieldLedger summary{font-weight:650;cursor:pointer;padding:10px 0;line-height:1.5}
+.fieldKit li,.fieldKit p{line-height:1.55;overflow-wrap:anywhere}
+.fieldKit .crewActions{margin-top:12px}
+.fieldLedger{min-width:0;align-self:start}
+.fieldLedger .workLine,.fieldRow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 0;border-top:1px solid var(--border);overflow-wrap:anywhere}
+.fieldLedger .workLine b{flex:none}
+.fieldRow>div{flex:1;min-width:0}
+.fieldRow small{color:var(--muted)}
+.fieldRow input{width:19px;height:19px;flex:none}
+.fieldRoll{max-height:45vh;overflow:auto}
+.fieldLedger[open] summary{color:var(--brand)}
+@media(max-width:680px){.fieldLedger .grid,#cc-panel-operations .grid{grid-template-columns:minmax(0,1fr)}.fieldLedger .workLine{flex-wrap:wrap}.fieldKit .btn{min-height:44px}}
