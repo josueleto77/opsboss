@@ -781,11 +781,11 @@ function ensureApprovedDeal(e,j) {
   if (e.status!=='approved') return;
   const existing=proposalDeal(e), draft=e.proposal?.pub ? proposalDealDraft(e,existing) : null;
   if (!draft && !existing) return;
-  if (!draft && existing) { existing.jobId=j.id; j.leadId=existing.id; if (existing.stage!=='won') { existing.stage='won'; existing.stageAt=iso(new Date()); emit('lead.stage','lead',existing,{to:'won'}); } return existing; }
+  if (!draft && existing) { existing.jobId=j.id; j.leadId=existing.id; if (existing.stage!=='won') { existing.stage='won';nxRoute(existing,true); existing.stageAt=iso(new Date()); emit('lead.stage','lead',existing,{to:'won'}); } return existing; }
   const l=existing||draft, before=existing?.stage;
   if (!existing && db.leads.some(x=>x.id===l.id)) return;
   Object.assign(l,{pipeline:draft.pipeline,division:e.division,value:draft.value,owner:draft.owner});
-  l.estimateId=e.id; l.jobId=j.id; j.leadId=l.id; l.stage=draft?.stage||'won';
+  l.estimateId=e.id; l.jobId=j.id; j.leadId=l.id; l.stage=draft?.stage||'won';nxRoute(l,true);
   if (e.proposal?.input) e.proposal.input.leadId=l.id;
   if (before===l.stage) return l;
   l.stageAt=e.approvedAt||iso(new Date());
@@ -802,9 +802,11 @@ function proposalAction(e) {
   return e.status==='declined'?'':`<button class="btn sm primary" data-act="proposalDeal" data-id="${esc(e.id)}">Create Deal</button>`;
 }
 function leadModal(l, pipe, origin) {
+  if(nxIntake()&&!l&&!origin)pipe='marketing';
   const isNew = !l;
   l = l || { owner: isSales() ? cloud.techId : '', id: uid(), pipeline: PIPELINES[pipe] && !PIPELINES[pipe].marketing ? pipe : '', stage: (PIPELINES[pipe] || PIPELINES.solar).entry, createdAt: iso(new Date()), division: PIPELINES[pipe] && PIPELINES[pipe].division ? PIPELINES[pipe].division : (state.div !== 'all' ? state.div : 'solar'), value: 0, source: 'Google', next: ymd(addDays(new Date(), 1)) };
   if (origin) Object.assign(l,proposalDealDraft(origin));
+  if(isNew)nxRoute(l,origin?.status==='approved');
   const originStatus=origin?.status;
   let dealGet = null;
   const m = form({
@@ -817,17 +819,17 @@ function leadModal(l, pipe, origin) {
       { k: 'title', label: 'Opportunity', value: l.title, required: true, ph: 'Filled in from the type — change it if you like' },
       { k: 'division', label: 'Division', type: 'select', options: divOptions(), value: l.division },
       { k: 'value', label: 'Estimated value ($)', type: 'number', value: l.value },
-      { k: 'pipeKey', label: 'Pipeline', type: 'select', options: Object.entries(PIPELINES).map(([k, v]) => [k, v.name]), value: leadPipe(l) },
+      { k: 'pipeKey', label: 'Pipeline', type: 'select', options: Object.entries(PIPELINES).filter(([k])=>!nxMarketing(l)||k==='marketing').map(([k, v]) => [k, v.name]), value: leadPipe(l) },
       { k: 'stage', label: 'Stage', type: 'select', options: stageOptionsForPipe(leadPipe(l)), value: l.stage },
       { k: 'source', label: 'Lead source', type: 'select', options: [...new Set([...SOURCES,srcEN(l.source)].filter(Boolean))], value: srcEN(l.source) },
       { k: 'next', label: 'Next follow-up', type: 'date', value: l.next },
       { k: 'notes', label: 'Notes', type: 'textarea', full: true, value: l.notes },
     ],
-    extraFoot: isNew ? '' : `<button class="btn danger" id="ldDel" style="margin-right:auto">Delete</button>${leadPipe(l) === 'marketing' ? `<button class="btn" id="ldToSales">→ Move to ${DIV[l.division] ? DIV[l.division].name : 'Sales'} Pipeline</button>` : ''}<button class="btn" id="ldEst">→ Create proposal</button>`,
+    extraFoot: isNew ? '' : `<button class="btn danger" id="ldDel" style="margin-right:auto">Delete</button>${leadPipe(l) === 'marketing' ? `<button class="btn" id="ldToSales">${nxMarketing(l)?'Close won': '→ Move to'} ${DIV[l.division] ? DIV[l.division].name : 'Sales'} Pipeline</button>` : ''}<button class="btn" id="ldEst">→ Create proposal</button>`,
     onSave(v, bg) {
       if(isSales()&&(!cloud.techId||(v.customerId!=='__new'&&!pickerCustomers().some(c=>c.id===v.customerId))))return false;
       if (origin && (origin.status!==originStatus || !proposalAction(origin) || db.leads.some(x=>x.id===l.id) || !db.estimates.includes(origin) || proposalDeal(origin) || v.customerId!==origin.customerId ||
-          v.division!==origin.division || PIPELINES[v.pipeKey]?.division!==origin.division || origin.status==='declined' || !propsOn() || !routeAllowed('deal'))) {
+          v.division!==origin.division || (!nxMarketing(l)&&PIPELINES[v.pipeKey]?.division!==origin.division) || origin.status==='declined' || !propsOn() || !routeAllowed('deal'))) {
         toast('Review the linked proposal, customer and service before creating this deal.'); return false;
       }
       if (v.customerId === '__new') { if (!v.newName) { toast('Enter the new customer\'s name'); return false; } const c = newCustomer({ name: v.newName, phone: v.newPhone, email: v.newEmail, ...splitAddr(v.newAddress), source: v.source }); v.customerId = c.id; }
@@ -838,7 +840,7 @@ function leadModal(l, pipe, origin) {
         (origin.proposal.input ||= {}).leadId=l.id;
         if (origin.status==='approved') Object.assign(l,{value:num(origin.proposal.pub.total),stage:proposalDealDraft(origin).stage,jobId:origin.jobId});
       }
-      if (isNew) { l.stageAt = l.createdAt; db.leads.unshift(l); log(`New deal: ${cust(l.customerId).name} (${DIV[l.division].name})`); toast('Deal created'); emit('lead.created', 'lead', l);
+      if (isNew) { nxRoute(l,origin?.status==='approved');l.stageAt = l.createdAt; db.leads.unshift(l); log(`New deal: ${cust(l.customerId).name} (${DIV[l.division].name})`); toast('Deal created'); emit('lead.created', 'lead', l);
         const pend = bg && $$('[data-ld-cat]', bg).flatMap(i => [...i.files].map(f => [i.dataset.ldCat, f]));
         if (pend && pend.length) setTimeout(async () => { for (const cat of [...new Set(pend.map(x => x[0]))]) await docUploadFiles('lead', l, pend.filter(x => x[0] === cat).map(x => x[1]), cat); }, 0); }
       else if (prevStage !== l.stage) { l.stageAt = iso(new Date()); emit('lead.stage', 'lead', l, { to: l.stage }); }
@@ -865,7 +867,7 @@ function leadModal(l, pipe, origin) {
   if (!isNew) {
     $('#ldDel', m.el).onclick = () => { m.close(); confirmDlg('Delete this lead?', () => { db.leads = db.leads.filter(x => x.id !== l.id); }); };
     const toSales = $('#ldToSales', m.el);
-    if (toSales) toSales.onclick = () => { m.close(); l.stage = 'new'; l.pipeline = l.pipeline && PIPELINES[l.pipeline] && !PIPELINES[l.pipeline].marketing ? l.pipeline : ''; l.stageAt = iso(new Date()); const pn = PIPELINES[leadPipe(l)].name; log(`Lead "${l.title}" moved to ${pn}`); emit('lead.stage', 'lead', l, { to: 'new' }); save(); state.filters.pipe = leadPipe(l); render(); toast('Moved to ' + pn); };
+    if (toSales) toSales.onclick = () => { m.close();if(nxMarketing(l))return nxClose(l); l.stage = 'new'; l.pipeline = l.pipeline && PIPELINES[l.pipeline] && !PIPELINES[l.pipeline].marketing ? l.pipeline : ''; l.stageAt = iso(new Date()); const pn = PIPELINES[leadPipe(l)].name; log(`Lead "${l.title}" moved to ${pn}`); emit('lead.stage', 'lead', l, { to: 'new' }); save(); state.filters.pipe = leadPipe(l); render(); toast('Moved to ' + pn); };
     { const b = $('#ldEst', m.el); if (b) { if (nexisProposals()) b.onclick=openNexisProposal; else if (!propsOn()) b.remove(); else b.onclick = () => { m.close(); QB = null; location.hash = '#/quote?lead=' + l.id; }; } }
   }
 }
@@ -2334,7 +2336,7 @@ ROUTES.jobs = () => {
   const rows=matching.map(projectSnapshot),key=state.filters.pjFocus||'',table=state.filters.projectMode==='list';
   const visible=rows.filter(r=>!key||r[key]),list=visible.map(r=>r.j);
   const focus=(k,label)=>`<button class="pipeStat ${['blocked','late'].includes(k)?'risk':''}" data-act="pjFocus" data-k="${k}" aria-pressed="${key===k}"><span>${label}</span><b>${k?rows.filter(r=>r[k]).length:rows.length}</b></button>`;
-  const controls=`<section class="projectDesk">${serviceTabs(db.jobs)}
+  const controls=`<section class="projectDesk">${bulkBtn('jobs',list)}${serviceTabs(db.jobs)}
     <div class="pjLine mb"><select class="inp sm" aria-label="Project status" data-act-input="pjStatus">${[['open','Open'],['all','All statuses'],...Object.entries(JOB_ST).map(([k,v])=>[k,v[0]])].map(([k,v])=>`<option value="${k}" ${f===k?'selected':''}>${v} (${all.filter(j=>k==='all'||(k==='open'?!['completed','cancelled'].includes(j.status):j.status===k)).length})</option>`).join('')}</select>
     <div class="row" style="flex-wrap:wrap"><button class="btn sm ${key==='review'?'primary':''}" data-act="pjFocus" data-k="review">Crew review · ${rows.filter(r=>r.review).length}</button>${[['noOwner','No stage owner'],['noDeadline','No deadline']].map(([k,label])=>`<button class="btn sm ${key===k?'primary':''}" aria-pressed="${key===k}" data-act="pjFocus" data-k="${k}">${label} · ${rows.filter(r=>r[k]).length}</button>`).join('')}${['cards','list'].map(k=>`<button class="btn sm ${(table?'list':'cards')===k?'primary':''}" data-act="pjMode" data-k="${k}">${k==='cards'?'Cards':'Table'}</button>`).join('')}</div></div>
     <div class="pipeStats">${focus('','Projects')}${focus('blocked','Blocked')}${focus('late','Overdue stage')}${focus('today','Scheduled today')}${focus('unplanned','Unscheduled')}${focus('noCrew','No crew')}</div>
@@ -2681,7 +2683,7 @@ function wfMatches(wf, kind, rec, extra) {
 let wfDepth = 0;
 // Ejecuta una acción de workflow sobre un registro (la usa el motor de inscripciones).
 function wfAction(a, wf, kind, rec) {
-  const now = new Date(), c = wfInfo(kind, rec).c, link = { kind, id: rec.id };
+  if(kind==='lead'&&nxMarketing(rec)&&['task','message'].includes(a.type))return;const now = new Date(), c = wfInfo(kind, rec).c, link = { kind, id: rec.id };
   {
     if (a.type === 'task') db.tasks.unshift({ id: uid(), title: wfFill(a.title, kind, rec), due: ymd(addDays(now, num(a.days))), assignee: a.tech || (kind === 'job' ? rec.techIds[0] || '' : ''), done: false, customerId: c.id, link, wf: wf.name, createdAt: iso(now) });
     if (a.type === 'message') {
@@ -2852,19 +2854,19 @@ ROUTES.tasks = () => {
   const who = state.filters.taskWho || 'all', today = ymd(new Date()), view = state.filters.taskView === 'archived' ? 'archived' : 'active';
   const base = (db.tasks || []).filter(t => who === 'all' || t.assignee === who || (who === 'none' && !t.assignee));
   const all = base.filter(t => !t.archived), arch = base.filter(t => t.archived).sort((a, b) => String(b.archivedAt).localeCompare(String(a.archivedAt)));
-  const open = all.filter(t => !t.done).sort((a, b) => a.due.localeCompare(b.due));
-  const groups = view === 'archived' ? [['Archived', arch, 'muted']] : [['Overdue', open.filter(t => t.due < today), 'bad'], ['Today', open.filter(t => t.due === today), 'warn'], ['Upcoming', open.filter(t => t.due > today), 'info'], ['Completed', all.filter(t => t.done).sort((a, b) => String(b.doneAt).localeCompare(String(a.doneAt))).slice(0, 25), 'ok']];
+  const open = all.filter(t => !t.done).sort((a, b) => String(a.due||'z').localeCompare(String(b.due||'z')));
+  const groups = view === 'archived' ? [['Archived', arch, 'muted']] : [['Overdue', open.filter(t => t.due && t.due < today), 'bad'], ['Today', open.filter(t => t.due === today), 'warn'], ['Upcoming', open.filter(t => t.due > today), 'info'], ['No due date',open.filter(t=>!t.due),'muted'], ['Completed', all.filter(t => t.done).sort((a, b) => String(b.doneAt).localeCompare(String(a.doneAt))), 'ok']];
   taskGroups = {}; groups.forEach(([label, list]) => { taskGroups[label] = list.map(t => t.id); });
   const vis = new Set(Object.values(taskGroups).flat()); [...taskSel].forEach(id => { if (!vis.has(id)) taskSel.delete(id); });
   const n = taskSel.size, allOn = vis.size > 0 && n === vis.size;
-  const row = t => { const c = cust(t.customerId); const tk = tech(t.assignee); const on = taskSel.has(t.id); return `<div class="list-item tk-row${on ? ' tk-on' : ''}" style="align-items:flex-start"><input type="checkbox" class="tk-sel" title="Select" data-act-input="taskSel" data-id="${t.id}" ${on ? 'checked' : ''}><input type="checkbox" class="tk-done" title="${t.done ? 'Mark as not done' : 'Mark complete'}" data-act-input="taskDone" data-id="${t.id}" ${t.done ? 'checked' : ''}><div style="flex:1;min-width:0"><div class="b" style="${t.done ? 'text-decoration:line-through;color:var(--muted)' : ''}">${t.type === 'message' ? (t.channel === 'email' ? '@ ' : '✉ ') : ''}${esc(t.title)}</div>${t.type === 'message' ? `<div class="small" style="white-space:pre-wrap;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin:6px 0">${esc(t.body)}</div>` : ''}${t.notes ? `<div class="small muted">${esc(t.notes)}</div>` : ''}<div class="small muted">${taskLink(t)} · ${t.due === today ? 'Today' : fDate(parseLocal(t.due))}${t.wf ? ` · <span class="pill brand" style="font-size:11px">⚡ ${esc(t.wf)}</span>` : ''}${t.archived && t.archivedAt ? ` · Archived ${fDate(new Date(t.archivedAt))}` : ''}</div></div>${tk ? avatar(tk) : ''}${t.archived ? `<button class="btn sm" data-act="taskRestore" data-id="${t.id}">Restore</button>` : ''}${!t.archived && t.type === 'message' && !t.done && ghlOn() && c.id ? `<button class="btn sm primary" data-act="taskGhl" data-id="${t.id}">⚡ Send via HighLevel</button>` : ''}${!t.archived && t.type === 'message' && !t.done && !ghlOn() ? (t.channel === 'email' ? `<a class="btn sm primary" data-act="taskSend" data-id="${t.id}" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(db.settings.company)}&body=${encodeURIComponent(t.body)}">@ Send</a>` : `<a class="btn sm primary" data-act="taskSend" data-id="${t.id}" href="sms:${esc(c.phone)}?body=${encodeURIComponent(t.body)}">✉ Send</a>`) : ''}<button class="btn ghost sm danger" data-act="taskDel" data-id="${t.id}" title="Delete">✕</button></div>`; };
+  const row = t => { const c = cust(t.customerId); const tk = tech(t.assignee); const on = taskSel.has(t.id); return `<div class="list-item tk-row${on ? ' tk-on' : ''}" style="align-items:flex-start"><input type="checkbox" class="tk-sel" title="Select" data-act-input="taskSel" data-id="${t.id}" ${on ? 'checked' : ''}><input type="checkbox" class="tk-done" title="${t.done ? 'Mark as not done' : 'Mark complete'}" data-act-input="taskDone" data-id="${t.id}" ${t.done ? 'checked' : ''}><div style="flex:1;min-width:0"><div class="b" style="${t.done ? 'text-decoration:line-through;color:var(--muted)' : ''}">${t.type === 'message' ? (t.channel === 'email' ? '@ ' : '✉ ') : ''}${esc(t.title)}</div>${t.notes||t.type==='message'?'<details class="tkMore"><summary>Details</summary>':''}${t.type === 'message' ? `<div class="small" style="white-space:pre-wrap;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin:6px 0">${esc(t.body)}</div>` : ''}${t.notes ? `<div class="small muted">${esc(t.notes)}</div>` : ''}${t.notes||t.type==='message'?'</details>':''}<div class="small muted">${taskLink(t)} · ${!t.due?'No due date':t.due === today ? 'Today' : fDate(parseLocal(t.due))}${t.wf ? ` · <span class="pill brand" style="font-size:11px">⚡ ${esc(t.wf)}</span>` : ''}${t.archived && t.archivedAt ? ` · Archived ${fDate(new Date(t.archivedAt))}` : ''}</div></div>${tk ? avatar(tk) : ''}${t.archived ? `<button class="btn sm" data-act="taskRestore" data-id="${t.id}">Restore</button>` : ''}${!t.archived && t.type === 'message' && !t.done && ghlOn() && c.id ? `<button class="btn sm primary" data-act="taskGhl" data-id="${t.id}">⚡ Send via HighLevel</button>` : ''}${!t.archived && t.type === 'message' && !t.done && !ghlOn() ? (t.channel === 'email' ? `<a class="btn sm primary" data-act="taskSend" data-id="${t.id}" href="mailto:${esc(c.email)}?subject=${encodeURIComponent(db.settings.company)}&body=${encodeURIComponent(t.body)}">@ Send</a>` : `<a class="btn sm primary" data-act="taskSend" data-id="${t.id}" href="sms:${esc(c.phone)}?body=${encodeURIComponent(t.body)}">✉ Send</a>`) : ''}<button class="btn ghost sm danger" data-act="taskDel" data-id="${t.id}" title="Delete">✕</button></div>`; };
   const tabs = `<div class="tk-tabs"><button class="tk-tab${view === 'active' ? ' on' : ''}" data-act="filt" data-f="taskView" data-v="active">Active <span class="muted">${all.length}</span></button><button class="tk-tab${view === 'archived' ? ' on' : ''}" data-act="filt" data-f="taskView" data-v="archived">Archived <span class="muted">${arch.length}</span></button></div>`;
   const acts = view === 'archived'
     ? `<button class="btn sm" data-act="taskBulk" data-op="restore">Restore</button><button class="btn sm" data-act="taskBulk" data-op="assign">${ico('userPlus')} Assign</button><button class="btn sm danger" data-act="taskBulk" data-op="delete">${ico('trash')} Delete</button>`
     : `<button class="btn sm primary" data-act="taskBulk" data-op="done">${ico('check')} Mark complete</button><button class="btn sm" data-act="taskBulk" data-op="assign">${ico('userPlus')} Assign</button><button class="btn sm" data-act="taskBulk" data-op="archive">${ico('download')} Archive</button><button class="btn sm danger" data-act="taskBulk" data-op="delete">${ico('trash')} Delete</button>`;
   const bar = `<div class="tk-bulk${n ? ' on' : ''}"><label class="tk-all"><input type="checkbox" class="tk-sel" data-act-input="taskSelAll" ${allOn ? 'checked' : ''} ${vis.size ? '' : 'disabled'}> Select all <span class="muted">(${vis.size})</span></label>${n ? `<b class="tk-count">${n} selected</b><div class="tk-acts">${acts}<button class="btn sm ghost" data-act="taskSelClear">Clear</button></div>` : `<span class="muted small">Select tasks to ${view === 'archived' ? 'restore, assign or delete' : 'complete, assign, archive or delete'} them all at once.</span>`}</div>`;
-  return head('Tasks', `${open.length} open · ${open.filter(t => t.due < today).length} overdue`, `<select class="inp" style="width:auto" data-act-input="taskWho"><option value="all">Whole team</option><option value="none" ${who === 'none' ? 'selected' : ''}>Unassigned</option>${db.techs.map(t => `<option value="${t.id}" ${who === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><a class="btn" href="#/workflows">⚡ Workflows</a><button class="btn primary" data-act="taskNew">＋ Task</button>`) + tabs + bar +
-    groups.map(([label, list, cls]) => { const showAll = state.filters['taskAll' + label], shown = showAll ? list : list.slice(0, 100), gOn = list.length > 0 && list.every(t => taskSel.has(t.id)); return list.length || (label !== 'Completed' && label !== 'Archived') ? `<div class="card mb"><div class="card-h"><h3>${list.length ? `<input type="checkbox" class="tk-sel" title="Select all ${label.toLowerCase()}" data-act-input="taskSelGroup" data-g="${label}" ${gOn ? 'checked' : ''}> ` : ''}<span class="pill ${cls}">${label}</span> <span class="muted small">${list.length}</span></h3></div><div class="card-b" style="padding-top:4px;padding-bottom:4px">${shown.map(row).join('') || '<div class="muted small" style="padding:10px 0">Nothing here.</div>'}${shown.length < list.length ? `<div style="padding:10px 0"><button class="btn sm" data-act="filt" data-f="taskAll${label}" data-v="1">Show all ${list.length}</button></div>` : ''}</div></div>` : ''; }).join('') +
+  return head('Tasks', `${open.length} open · ${open.filter(t => t.due && t.due < today).length} overdue`, `<select class="inp" style="width:auto" data-act-input="taskWho"><option value="all">Whole team</option><option value="none" ${who === 'none' ? 'selected' : ''}>Unassigned</option>${db.techs.map(t => `<option value="${t.id}" ${who === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><a class="btn" href="#/workflows">⚡ Workflows</a><button class="btn primary" data-act="taskNew">＋ Task</button>`) + tabs + bar +
+    groups.map(([label, list, cls]) => { const showAll = state.filters['taskAll' + label], shown = showAll ? list : list.slice(0, 100), gOn = list.length > 0 && list.every(t => taskSel.has(t.id)); return list.length ? `<div class="card mb"><div class="card-h"><h3>${list.length ? `<input type="checkbox" class="tk-sel" title="Select all ${label.toLowerCase()}" data-act-input="taskSelGroup" data-g="${label}" ${gOn ? 'checked' : ''}> ` : ''}<span class="pill ${cls}">${label}</span> <span class="muted small">${list.length}</span></h3></div><div class="card-b" style="padding-top:4px;padding-bottom:4px">${shown.map(row).join('') || '<div class="muted small" style="padding:10px 0">Nothing here.</div>'}${shown.length < list.length ? `<div style="padding:10px 0"><button class="btn sm" data-act="filt" data-f="taskAll${label}" data-v="1">Show all ${list.length}</button></div>` : ''}</div></div>` : ''; }).join('') +
     (view === 'archived' && !arch.length ? '<div class="card"><div class="card-b muted">No archived tasks. Archived tasks are hidden from Home, alerts and reminders, and you can restore them any time.</div></div>' : '');
 };
 
@@ -4903,7 +4905,7 @@ function applyPipelines() {
   Object.keys(PIPELINES).forEach(k => delete PIPELINES[k]);
   Object.keys(SERVICE_PIPES).forEach(k => delete SERVICE_PIPES[k]);
   for (const p of list) {
-    PIPELINES[p.key] = { name: p.name, stages: p.stages, entry: p.marketing ? 'warm' : 'new', division: p.division || '', custom: !p.builtin, marketing: !!p.marketing, phases: p.phases || {}, rules: p.rules || {}, sla: p.sla || {} };
+    PIPELINES[p.key] = { name: p.name, stages: p.stages, entry: p.marketing ? 'warm' : (p.stages[0]?.[0] || 'new'), division: p.division || '', custom: !p.builtin, marketing: !!p.marketing, phases: p.phases || {}, rules: p.rules || {}, sla: p.sla || {} };
     if (p.builtin && !p.marketing && p.division) SERVICE_PIPES[p.division] = p.stages;
   }
   CLOSED.splice(0, CLOSED.length, 'won', 'lost', 'notint', ...list.flatMap(p => p.stages.filter(st => st[2] === 'won' || st[2] === 'lost').map(st => st[0])).filter(k => !['won', 'lost', 'notint'].includes(k)));
@@ -5199,7 +5201,7 @@ function wfAction2(a, wf, kind, rec) {
   if (a.type === 'create_lead') {
     const P = PIPELINES[a.pipeline] || PIPELINES.solar;
     const l = { id: uid(), customerId: c.id, title: wfFill(a.title || '{{title}}', kind, rec), division: P.division || rec.division || 'solar', pipeline: P.marketing ? '' : (a.pipeline || ''), stage: a.stage || P.entry, stageAt: iso(new Date()), value: num(a.value), source: srcEN(rec.source || c.source || 'Repeat customer'), createdAt: iso(new Date()), next: ymd(addDays(new Date(), 1)), notes: `Created by workflow “${wf.name}”` };
-    db.leads.unshift(l); emit('lead.created', 'lead', l); return;
+    nxRoute(l);db.leads.unshift(l); emit('lead.created', 'lead', l); return;
   }
   if (a.type === 'notify') {
     const text = wfFill(a.text, kind, rec); toast('⚡ ' + text);
@@ -5652,7 +5654,7 @@ ROUTES.pipeline = () => {
   }).map((h, i) => (colHtml[colsDef[i][0]] = h)).join('');
   // Tablero al estilo HubSpot: todas las etapas abiertas en una fila con desplazamiento lateral.
   const body = f.view === 'table' ? pvTable(pk, P, leads) : `<div class="kanban hs" id="hsBoard">${cols}</div>`;
-  return '<section class="pipeDesk">'+pvHeader(pk, P, all, leads) + (cloud.on && cloud.role==='sales'?'<a class="btn sm mb" href="#/mycomm">My commissions · Owed &amp; paid</a>':'') + (leads.length?body:'<div class="card empty">'+(all.length?'No matching deals. <button class="btn sm" data-act="pvClear">Clear filters</button>':'No deals in this pipeline yet.')+'</div>')+'</section>'+pvDrawer();
+  return '<section class="pipeDesk">'+pvHeader(pk, P, all, leads) + bulkBtn('leads',leads) + (cloud.on && cloud.role==='sales'?'<a class="btn sm mb" href="#/mycomm">My commissions · Owed &amp; paid</a>':'') + (leads.length?body:'<div class="card empty">'+(all.length?'No matching deals. <button class="btn sm" data-act="pvClear">Clear filters</button>':'No deals in this pipeline yet.')+'</div>')+'</section>'+pvDrawer();
 };
 ROUTES['pipeline:after'] = () => {
   $$('[data-lead]').forEach(el => {
@@ -5667,7 +5669,7 @@ ROUTES['pipeline:after'] = () => {
   });
   const q = $('#pvQ'); if (q) q.oninput = () => { clearTimeout(q._t); q._t = setTimeout(() => { PV().q = q.value; PV().rows = 200; const pos = q.selectionStart; render(); const n = $('#pvQ'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } }, 250); };
   const lead = db.leads.find(x => x.id === PV().open);
-  const tf = $('#pvTaskForm'); if (tf && lead) tf.onsubmit = ev => { ev.preventDefault(); const t = tf.t.value.trim(); if (!t) return; db.tasks.unshift({ id: uid(), title: t, due: tf.d.value, assignee: lead.owner || '', done: false, customerId: lead.customerId, link: { kind: 'lead', id: lead.id }, createdAt: iso(new Date()) }); save(); render(); toast('Task added'); };
+  const tf = $('#pvTaskForm'); if (tf && lead) tf.onsubmit = ev => { ev.preventDefault();if(nxMarketing(lead))return toast("Tasks are for operations only"); const t = tf.t.value.trim(); if (!t) return; db.tasks.unshift({ id: uid(), title: t, due: tf.d.value, assignee: lead.owner || '', done: false, customerId: lead.customerId, link: { kind: 'lead', id: lead.id }, createdAt: iso(new Date()) }); save(); render(); toast('Task added'); };
   const nf = $('#pvNoteForm'); if (nf && lead) nf.onsubmit = ev => { ev.preventDefault(); const t = nf.n.value.trim(); if (!t) return; lead.history = [{ ts: iso(new Date()), by: me(), text: t }, ...(lead.history || [])].slice(0, 120); save(); render(); toast('Note logged'); };
 };
 Object.assign(ACT, {
@@ -6838,10 +6840,10 @@ ROUTES.deal = id => {
       ${visitTools(l)}
       ${dealOperations(l,true)}
 
-      <div class="deal-acts">${Object.entries(DEAL_KINDS).map(([k, [ic, lb]]) => `<button class="deal-act ${tab === 'activity' && kind === k ? 'on' : ''}" data-act="dealCompose" data-k="${k}"><span>${ic}</span>${lb}</button>`).join('')}</div>
+      <div class="deal-acts">${Object.entries(DEAL_KINDS).filter(([k])=>k!=='task'||!nxMarketing(l)).map(([k, [ic, lb]]) => `<button class="deal-act ${tab === 'activity' && kind === k ? 'on' : ''}" data-act="dealCompose" data-k="${k}"><span>${ic}</span>${lb}</button>`).join('')}</div>
     </div>
     <details class="deal-about"><summary>About this deal</summary><div class="card-b" style="padding-top:4px">
-      ${field('Pipeline', `<select class="inp sm" data-act-input="dealPipe" data-id="${l.id}">${Object.entries(PIPELINES).map(([k, v]) => `<option value="${k}" ${leadPipe(l) === k ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select>`)}
+      ${nxMarketing(l)?`<button class="btn primary" data-act="nxClose" data-id="${esc(l.id)}">Close won · Choose service</button>`:field('Pipeline', `<select class="inp sm" data-act-input="dealPipe" data-id="${l.id}">${Object.entries(PIPELINES).map(([k, v]) => `<option value="${k}" ${leadPipe(l) === k ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select>`)}
       ${field('Stage', `<select class="inp sm" data-act-input="pvStage" data-id="${l.id}">${P.stages.map(([k, v]) => `<option value="${k}" ${k === l.stage ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`)}
       ${field('Amount', `<input class="inp sm" type="number" data-act-input="dealField" data-id="${l.id}" data-k="value" value="${num(l.value) || ''}">`)}
       ${field('Owner', `<select class="inp sm" data-act-input="pvOwner" data-id="${l.id}" ${isSales() ? 'disabled' : ''}><option value="">${l.owner ? '— Unassigned' : esc(l.ownerName || '— Unassigned')}</option>${db.techs.map(t => `<option value="${t.id}" ${t.id === l.owner ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>`)}
@@ -6855,7 +6857,7 @@ ROUTES.deal = id => {
   </div>`;
   const recent = ev.slice(0, 5);
   const evRow = e => `<div class="tl-item tl-${e.cat === 'files' ? 'files' : e.cat === 'stage' ? 'sales' : 'talk'}"><div class="tl-ic">${e.ic}</div><div class="tl-body"><div class="tl-title">${esc(e.title)}</div>${e.sub ? `<div class="small muted tl-sub">${esc(e.sub)}</div>` : ''}</div><div class="small muted" style="white-space:nowrap">${fDT(e.ts)}</div></div>`;
-  const composer = `<form id="dealForm" class="deal-compose"><div class="deal-ktabs">${Object.entries(DEAL_KINDS).map(([k, [ic, lb]]) => `<button type="button" class="${kind === k ? 'on' : ''}" data-act="dealCompose" data-k="${k}">${ic} ${lb}</button>`).join('')}</div>
+  const composer = `<form id="dealForm" class="deal-compose"><div class="deal-ktabs">${Object.entries(DEAL_KINDS).filter(([k])=>k!=='task'||!nxMarketing(l)).map(([k, [ic, lb]]) => `<button type="button" class="${kind === k ? 'on' : ''}" data-act="dealCompose" data-k="${k}">${ic} ${lb}</button>`).join('')}</div>
       ${kind === 'call' && c.phone ? `<a class="btn sm mb" href="tel:${esc(c.phone)}">✆ Call ${esc(c.phone)}</a>` : ''}${kind === 'sms' && c.phone ? `<a class="btn sm mb" href="sms:${esc(c.phone)}">✉ Open text to ${esc(c.phone)}</a>` : ''}${kind === 'email' && c.email ? `<a class="btn sm mb" href="mailto:${esc(c.email)}">@ Write to ${esc(c.email)}</a>` : ''}
       <textarea class="inp" name="t" rows="3" placeholder="${kind === 'task' ? 'What needs to be done?' : kind === 'note' ? 'Write a note…' : `What happened on the ${DEAL_KINDS[kind][1].toLowerCase()}?`}"></textarea>
       <div class="row mt" style="justify-content:flex-end;gap:8px">${kind === 'task' ? `<input class="inp" type="date" name="d" value="${ymd(addDays(new Date(), 1))}" style="width:auto">` : ''}<button class="btn primary">${kind === 'task' ? 'Create task' : 'Save'}</button></div></form>`;
@@ -6869,7 +6871,7 @@ ROUTES.deal = id => {
       ${l.notes ? `<div class="card mb"><div class="card-h"><h3>Description</h3></div><div class="card-b small" style="white-space:pre-wrap">${esc(l.notes)}</div></div>` : ''}
       <div class="card"><div class="card-h"><h3>Recent activity</h3><button class="btn sm ghost" data-act="tab" data-t="deal" data-v="activity">See all</button></div><div class="card-b tl">${recent.map(evRow).join('') || '<div class="empty">No activity yet.</div>'}</div></div>`
     : tab==='communications'?conversationPanel(c,l)
-    : tab==='tasks'?`<button class="btn primary mb" data-act="dealCompose" data-k="task">＋ Add task</button>
+    : tab==='tasks'?nxMarketing(l)?'<p>Marketing leads do not generate tasks.</p>':`<button class="btn primary mb" data-act="dealCompose" data-k="task">＋ Add task</button>
     ${box('Open tasks', tasks.length, tasks.map(t => `<label class="check pv-task ${t.due && t.due < ymd(new Date()) ? 'late' : ''}"><input type="checkbox" data-act="dealTaskDone" data-id="${t.id}"><span>${esc(t.title)}${t.due ? ` <span class="small muted">· ${shortDay(t.due)}</span>` : ''}</span></label>`).join('') || '<div class="small muted">No open tasks.</div>')}`
     : tab==='scope'?`<p class="small muted">Only records linked to this deal appear here.</p>
       ${linkedProposal && propsOn() && routeAllowed('proposal') ? `<div class="row mb"><a class="btn sm" href="#/proposal/${encodeURIComponent(linkedProposal.id)}">${esc(linkedProposal.number)} · Service details</a><a class="btn sm" href="#/agreement/${encodeURIComponent(linkedProposal.id)}">Contract ↗</a></div>` : ''}
@@ -6898,7 +6900,7 @@ ROUTES['deal:after'] = id => {
   const l = dealOf(id), f = $('#dealForm'); if (!l || !f) return;
   f.onsubmit = ev => {
     ev.preventDefault(); const t = f.t.value.trim(); if (!t) return; const kind = state.tabs.dealKind || 'note', c = cust(l.customerId), by = (tech(cloud.techId) || {}).name || me();
-    if (kind === 'task') { db.tasks.unshift({ id: uid(), title: t, due: f.d ? f.d.value : ymd(new Date()), assignee: l.owner || cloud.techId || '', done: false, customerId: l.customerId, link: { kind: 'lead', id: l.id }, createdAt: iso(new Date()) }); toast('Task created'); }
+    if (kind === 'task') { if(nxMarketing(l))return toast("Tasks are for operations only");db.tasks.unshift({ id: uid(), title: t, due: f.d ? f.d.value : ymd(new Date()), assignee: l.owner || cloud.techId || '', done: false, customerId: l.customerId, link: { kind: 'lead', id: l.id }, createdAt: iso(new Date()) }); toast('Task created'); }
     else {
       const lbl = { call: 'Call', sms: 'Text', email: 'Email' }[kind];
       l.history = [{ ts: iso(new Date()), by, text: lbl ? `${lbl} · ${t}` : t }, ...(l.history || [])].slice(0, 120);
@@ -9108,7 +9110,7 @@ const NAV_GROUPS = [
   { k: 'money', label: 'Money', ic: 'dollar', items: ['money', 'finance', 'accounting', 'exceptions', 'purchasing', 'commissions', 'mycomm', 'plans', 'rebates'] },
   { k: 'marketing', label: 'Marketing', ic: 'megaphone', items: ['leads', 'workflows', 'quote', 'tools'] },
   { k: 'reporting', label: 'Reporting', ic: 'chart', items: ['dashboard', 'boards', 'reports', 'runs', 'audit'] },
-  {k:'operations',label:'Operations',ic:'briefcase',items:['field','permits','service','compdocs','subs']},
+  {k:'operations',label:'Operations',ic:'briefcase',items:['tasks','field','permits','service','compdocs','subs']},
   {k:'sales',label:'Sales',ic:'chart',items:['salesReps','salesRank','salesTotal']},
   {k:'team',label:'Teams',ic:'team',items:['team','mydocs']},
 ];
@@ -9452,7 +9454,7 @@ ROUTES.leads = () => {
   const owners = db.techs.filter(t => db.leads.some(l => l.owner === t.id));
   const row = l => { const c = l.customerId ? byId('customers', l.customerId) || {} : {}, k = leadCat(l), j = k === 'won' ? leadJob(l) : null, lc = leadLastContact(l), o = l.owner ? tech(l.owner) : null;
     return `<tr class="click" data-go="${j ? '#/job/' + j.id : '#/deal/' + l.id}" tabindex="0"><td><div class="b">${esc(c.name || l.title || '—')}</div><div class="small muted">${esc([c.phone, c.city].filter(Boolean).join(' · ')) || '&nbsp;'}</div></td><td>${esc(srcEN(l.source)) || '<span class="muted">—</span>'}</td><td><span class="chip ${k}">${LEAD_CHIP[k]}</span>${j ? ` <span class="small muted">· ${esc(j.number)}</span>` : ''}</td><td>${o ? `<span class="row" style="gap:6px;flex-wrap:nowrap">${avatar(o)}${esc(o.name)}</span>` : leadOwnerName(l) ? esc(leadOwnerName(l)) : '<span class="muted">Unassigned</span>'}</td><td class="right">${num(l.value) ? money(l.value) : '<span class="muted">—</span>'}</td><td>${lc ? `${fDate(lc)}<div class="small muted">${ago(lc)} ago</div>` : '<span class="muted">Never</span>'}</td></tr>`; };
-  return head('Leads', `${db.leads.filter(divOK).length} leads`, `<button class="btn" data-act="leadImport">${ico('upload')} Import</button><button class="btn primary" data-act="newLead">${ico('plus')} Create New Opportunity</button>`) + `
+  return head('Leads', `${db.leads.filter(divOK).length} leads`, `${bulkBtn('leads',list)}<button class="btn" data-act="leadImport">${ico('upload')} Import</button><button class="btn primary" data-act="newLead">${ico('plus')} Create New Opportunity</button>`) + `
   <div class="tabs" role="tablist">${LEAD_TABS.map(([k, v]) => `<button role="tab" aria-selected="${tab === k}" data-act="ldTab" data-v="${k}" class="${tab === k ? 'on' : ''}">${v} <span class="muted">${k === 'all' ? base.length : counts[k] || 0}</span></button>`).join('')}</div>
   <div class="card"><div class="toolbar ld-tools">
     <label class="ld-search">${ico('search')}<input id="ldQ" type="search" placeholder="Search by name, phone or address" value="${esc(f.ldQ || '')}" aria-label="Search leads"></label>
@@ -9502,7 +9504,7 @@ function csvImportModal(kind) {
         recs.forEach(r => {
           let c = (normPhone(r.phone) && byPhone.get(normPhone(r.phone))) || (r.email && byMail.get(r.email.toLowerCase()));
           if (c) dup++; else if (r.name) { c = newCustomer({ name: r.name, phone: r.phone, email: r.email, address: r.address, city: r.city, zip: r.zip, source: r.source || 'Import', notes: r.notes }); if (r.company) c.company = r.company; if (r.tags) c.tags = r.tags.split(/[;,|]/).map(s => s.trim()).filter(Boolean); nc++; if (normPhone(c.phone)) byPhone.set(normPhone(c.phone), c); if (c.email) byMail.set(c.email.toLowerCase(), c); }
-          if (kind === 'leads' && c) { const div = state.div !== 'all' ? state.div : 'solar', P = PIPELINES[div] || PIPELINES.solar, now = iso(new Date()); db.leads.unshift({ id: uid(), customerId: c.id, title: r.title || `${DIV[div] ? DIV[div].name : 'New'} lead`, division: div, pipeline: div, stage: P.entry, stageAt: now, createdAt: now, value: num(String(r.value || '').replace(/[$,]/g, '')), source: r.source || 'Import', owner: '', notes: r.notes || '', history: [{ ts: now, by: me(), text: 'Imported from CSV' }] }); nl++; }
+          if (kind === 'leads' && c) { const div = state.div !== 'all' ? state.div : 'solar', P = PIPELINES[div] || PIPELINES.solar, now = iso(new Date()); db.leads.unshift({ id: uid(), customerId: c.id, title: r.title || `${DIV[div] ? DIV[div].name : 'New'} lead`, division: div, pipeline: nxIntake()?'marketing':div, stage: nxIntake()?'warm':P.entry, stageAt: now, createdAt: now, value: num(String(r.value || '').replace(/[$,]/g, '')), source: r.source || 'Import', owner: '', notes: r.notes || '', history: [{ ts: now, by: me(), text: 'Imported from CSV' }] }); nl++; }
         });
         log(`CSV import: ${nc} customers${kind === 'leads' ? `, ${nl} leads` : ''} (${dup} already existed)`); save(); close(); render();
         toast(kind === 'leads' ? `Imported ${nl} leads · ${nc} new customers` : `Imported ${nc} customers${dup ? ` · ${dup} already existed` : ''}`);
@@ -11263,7 +11265,7 @@ function followQueue(){
   };
   const stale=date=>date<ymd(addDays(new Date(),-7));
   for(const l of db.leads){
-    if(l.archived||['won','lost'].includes(leadCat(l)))continue;
+    if(nxMarketing(l)||l.archived||['won','lost'].includes(leadCat(l)))continue;
     const next=String(l.next||'').slice(0,10),last=lastActivity(l);
     if(next?next>today||!/^\d{4}-\d{2}-\d{2}$/.test(next):!['new','warm'].includes(l.stage)||!(Date.now()-Date.parse(last)>=R.leadHours*3600000))continue;
     const day=next||ymd(new Date(last));
@@ -12648,7 +12650,7 @@ const APP_CATS = [
   ['Insights & Productivity', [['home', 'Dashboard', 'home'], ['dashboard', 'Business dashboard', 'chart'], ['schedule', 'Calendar', 'calendar'], ['tasks', 'Tasks', 'checkSquare'], ['mywork', 'My Work', 'star'], ['reports', 'Reports', 'chart'], ['@ai', 'Ask AI', 'sparkle']]],
   ['Communication', [['@chats', 'Conversations', 'chat'], ['@call', 'Dialer', 'phone'], ['customers', 'Contacts', 'users'], ['alerts', 'Notifications', 'bell']]],
   ['Projects & products', [['estimates', 'Proposals', 'file'], ['invoices', 'Invoices', 'receipt'], ['pricebook', 'Products', 'book'], ['pipeline', 'Opportunities', 'pipeline'], ['leads', 'Leads', 'userPlus'], ['jobs', 'Projects', 'briefcase'], ['plans', 'Memberships', 'clock'], ['purchasing', 'Purchasing', 'dollar'], ['tools', 'Calculators', 'code'], ['rebates', 'Rebates', 'star'], ['mydocs', 'My documents', 'file']]],
-  ['Operations', [['field','Field work orders','form'],['permits','Permits & inspections','shield'],['service','Service & warranties','settings'],['compdocs','Company documents','file'],['subs','Subs','team']]],
+  ['Operations', [['tasks','Tasks','check'],['field','Field work orders','form'],['permits','Permits & inspections','shield'],['service','Service & warranties','settings'],['compdocs','Company documents','file'],['subs','Subs','team']]],
   ['Sales', [['salesReps','Sales reps','users'],['salesRank','Sales ranking','chart'],['salesTotal','Total sales','dollar']]],
   ['Teams', [['team','Users','team']]],
   ['Marketing & Growth', [['workflows', 'Campaigns & workflows', 'megaphone'], ['runs', 'Automation log', 'clock']]],
@@ -13398,7 +13400,7 @@ ROUTES.customers = () => {
   <div class="table-wrap"><table class="cu-table"><thead><tr><th style="width:36px"><input type="checkbox" data-act-input="cuSelAll" ${allSel ? 'checked' : ''} aria-label="Select all on this page"></th>${cols.map(sortTh).join('')}</tr></thead><tbody>
   ${rows.map(c => `<tr class="click" data-go="#/customer/${c.id}" tabindex="0"><td><input type="checkbox" data-act-input="cuSel" data-id="${c.id}" ${f.sel.includes(c.id) ? 'checked' : ''} aria-label="Select ${esc(c.name)}"></td>${cols.map(col => `<td>${col[2](c)}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${cols.length + 1}"><div class="empty">${total ? 'No contacts match.' : 'No contacts yet.'}</div></td></tr>`}
   </tbody></table></div>
-  <div class="pager">${n ? `<span class="small b">${n} selected <button class="btn sm ghost" data-act="cuSelNone">Clear</button>${n < all.length && allSel ? ` <button class="btn sm ghost" data-act="cuSelEvery">Select all ${all.length}</button>` : ''}</span>` : ''}<span class="small muted">${all.length ? `${page * per + 1}–${Math.min(all.length, page * per + per)} of ${all.length.toLocaleString('en-US')}` : '0'}</span><label class="small muted">Rows per page <select data-act-input="cuPer">${[25, 50, 100, 200].map(x => `<option ${per === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label><button class="icon-btn" data-act="cuPage" data-v="${page - 1}" ${page ? '' : 'disabled'} aria-label="Previous page">${ico('chevL')}</button><button class="icon-btn" data-act="cuPage" data-v="${page + 1}" ${page < pages - 1 ? '' : 'disabled'} aria-label="Next page">${ico('chev')}</button></div></div>`;
+  <div class="pager">${!n&&all.length?`<button class="btn sm" data-act="cuSelEvery">Select all ${all.length}</button>`:""}${n ? `<span class="small b">${n} selected <button class="btn sm ghost" data-act="cuSelNone">Clear</button>${n < all.length ? ` <button class="btn sm ghost" data-act="cuSelEvery">Select all ${all.length}</button>` : ''}</span>` : ''}<span class="small muted">${all.length ? `${page * per + 1}–${Math.min(all.length, page * per + per)} of ${all.length.toLocaleString('en-US')}` : '0'}</span><label class="small muted">Rows per page <select data-act-input="cuPer">${[25, 50, 100, 200].map(x => `<option ${per === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label><button class="icon-btn" data-act="cuPage" data-v="${page - 1}" ${page ? '' : 'disabled'} aria-label="Previous page">${ico('chevL')}</button><button class="icon-btn" data-act="cuPage" data-v="${page + 1}" ${page < pages - 1 ? '' : 'disabled'} aria-label="Next page">${ico('chev')}</button></div></div>`;
 };
 ROUTES['customers:after'] = () => searchBind('#cuQ', v => { CU().q = v; CU().page = 0; });
 
@@ -14573,7 +14575,7 @@ function hsDeals(){
 function hsReviewAllowed(){return cloud.on&&canAdmin()&&routeAllowed('jobs')&&routeAllowed('deal')}
 function hsReviewRows(){
   const customers=new Map(db.customers.map(c=>[c.id,c]));
-  const ops=['hs_default','hs_29151873','hs_8165027','hs_70702005'];
+  const ops=['solar','hs_29151873','hs_8165027','hs_70702005'];
   return hsDeals().map(l=>{
     const c=customers.get(l.customerId),j=leadJob(l),stage=leadStageName(l)||l.stage||'';
     const pipe=PIPELINES[l.pipeline]?.name||l.pipeline||'Unknown';
@@ -14651,6 +14653,54 @@ ACT.hsReview=()=>{
       };
       draw();
     }});
+};
+
+
+// Nexis intake and explicit service handoff
+function nxIntake(){return cloud.on&&(cloud.acting?.id||cloud.company?.id)==='c71d109b-15ef-4618-b6d2-6bfdab77a976'&&!!PIPELINES.marketing}
+function nxMarketing(l){return nxIntake()&&l&&['marketing','hs_13362984'].includes(leadPipe(l))}
+function nxRoute(l,approved=false){
+ if(!nxIntake())return;
+ if(!approved){l.pipeline='marketing';if(!PIPELINES.marketing.stages.some(a=>a[0]===l.stage))l.stage='warm';return}
+ const k=l.division;
+ if(!PIPELINES[k])return;
+ l.pipeline=k;l.marketingWonAt ||= iso(new Date());
+ l.stage=k==='solar'?'hs_appointmentscheduled':'won';
+}
+function nxClose(l){
+ if(!nxMarketing(l)||isSales()&&!myWorkRows().includes(l))return;
+ form({title:'Close won · '+esc(l.title),fields:[{k:'service',label:'Service pipeline',type:'select',options:Object.keys(DIV).filter(k=>PIPELINES[k]).map(k=>[k,PIPELINES[k].name]),value:l.division,required:true}],
+ onSave(v){if(!db.leads.includes(l)||!nxMarketing(l)||!DIV[v.service]||!PIPELINES[v.service])return false;
+ l.division=v.service;nxRoute(l,true);l.stageAt=l.marketingWonAt;
+ (l.history ||= []).unshift({ts:l.stageAt,by:me(),text:'Marketing · Closed won → '+PIPELINES[l.pipeline].name});
+ state.filters.pipe=l.pipeline;save();render();toast('Closed won · '+PIPELINES[l.pipeline].name)}});
+}
+ACT.nxClose=el=>nxClose(dealOf(el.dataset.id));
+const bulkPool=new Map();
+function bulkBtn(kind,list){
+ if(!canAdmin()&&cloud.role!=='ops')return '';
+ bulkPool.set(kind,list.slice());
+ return '<button class="btn sm mb" data-act="deskBulk" data-k="'+kind+'" '+(list.length?'':'disabled')+'>Bulk actions · '+list.length+'</button>';
+}
+ACT.deskBulk=el=>{
+ const kind=el.dataset.k,rows=bulkPool.get(kind),jobs=kind==='jobs';
+ if(!rows?.length||!canAdmin()&&cloud.role!=='ops')return;
+ const label=r=>[r.number||r.title,cust(r.customerId)?.name,jobs?r.status:leadStageName(r)].filter(Boolean).join(' · ');
+ modal({title:'Bulk actions · '+(jobs?'Projects':'Deals'),body:'<label class="bulkLine"><input type="checkbox" id="baAll"> Select all '+rows.length+' across pages</label><div class="bulkList">'+rows.map((r,i)=>'<label class="bulkLine"><input type="checkbox" data-ba="'+i+'">'+esc(label(r))+'</label>').join('')+'</div><label>Append note<textarea class="inp" id="baNote" maxlength="1500"></textarea></label>',
+ foot:'<span id="baCount" aria-live="polite"></span><button class="btn" id="baExport">Export CSV</button><button class="btn primary" id="baApply">Add note</button>',
+ onMount(bg,close){
+ const all=$('#baAll',bg),checks=Array.from(bg.querySelectorAll('[data-ba]')),apply=$('#baApply',bg),exp=$('#baExport',bg),note=$('#baNote',bg);
+ const selected=()=>checks.filter(b=>b.checked).map(b=>rows[+b.dataset.ba]);
+ function refresh(){const n=selected().length;all.indeterminate=n>0&&n<rows.length;all.checked=n===rows.length;$('#baCount',bg).textContent=n+' selected';exp.disabled=!n;apply.disabled=!n||!note.value.trim()}
+ all.onchange=()=>{checks.forEach(b=>b.checked=all.checked);refresh()};checks.forEach(b=>b.onchange=refresh);note.oninput=refresh;refresh();
+ function valid(){const set=new Set(db[kind]),sel=selected();if((!canAdmin()&&cloud.role!=='ops')||!sel.every(r=>set.has(r))){close();toast('Records changed. Please reselect.');return []}return sel}
+ exp.onclick=()=>{const sel=valid();if(!sel.length)return;
+ const cell=x=>'"'+String(x??'').replace(/^\s*[=+@-]/,"'$&").replaceAll('"','""')+'"';
+ const csv=[['ID','Record','Customer','Status'],...sel.map(r=>[r.id,r.number||r.title,cust(r.customerId)?.name,jobs?r.status:leadStageName(r)])].map(row=>row.map(cell).join(',')).join('\r\n');
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download=(jobs?'projects':'deals')+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)};
+ apply.onclick=()=>{const sel=valid(),msg=note.value.trim();if(!msg||!sel.length||!confirm('Append this note to '+sel.length+' records?'))return;
+ sel.forEach(r=>r.notes=[r.notes,msg].filter(Boolean).join('\n'));save();close();render();toast('Note added · '+sel.length)};
+ }});
 };
 
 boot();
