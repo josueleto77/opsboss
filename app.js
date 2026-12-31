@@ -2311,7 +2311,7 @@ function projectSnapshot(j){
   const s=stageStatus(j,j.ops.stage),block=active&&blockersOf(j)[0],crew=(j.techIds||[]).map(techName).filter(Boolean);
   const pct=closed?100:flow.length?Math.round(i/flow.length*100):null;
   const next=!active?JOB_ST[j.status]?.[0]||'Closed':block?block.reason:!j.start?'Schedule installation':!crew.length?'Assign crew':s.left[0]?.t||'Review stage';
-  return {review:active&&j.crewReview?.state==="sent",j,active,crew,pct,s,next,blocked:!!block,late:s.late,unplanned:active&&!j.start,noCrew:active&&!crew.length,today:active&&j.start&&ymd(new Date(j.start))===ymd(new Date())};
+  return {noOwner:active&&flow.length>0&&!s.owner,noDeadline:active&&flow.length>0&&!s.due,review:active&&j.crewReview?.state==="sent",j,active,crew,pct,s,next,blocked:!!block,late:s.late,unplanned:active&&!j.start,noCrew:active&&!crew.length,today:active&&j.start&&ymd(new Date(j.start))===ymd(new Date())};
 }
 function projectTile(r){
   const {j,s,pct,next,crew,active}=r,c=cust(j.customerId),service=serviceBucket(j);
@@ -2321,7 +2321,7 @@ function projectTile(r){
     <div><h3>${esc(c.name||j.title)}</h3><div class="small muted">${esc([j.title,c.city].filter(Boolean).join(' · '))}</div></div>
     <div><div class="pjLine small"><b>${esc(j.status==='cancelled'?'Cancelled':pct===100?'Completed':stageLabel(j))}</b>${pct==null?'':`<b>${pct}%</b>`}</div>
     ${pct==null?'':`<div class="progress mt"><div style="width:${pct}%"></div></div>`}</div>
-    ${active?`<div class="pjNext ${r.late||r.blocked?'pjAlert':''}"><div class="pjLine small"><span>${r.blocked?'Blocked':'Next action'}</span>${s.due?`<b>${r.late?'Overdue · ':''}${esc(shortDay(s.due))}</b>`:''}</div><b>${esc(next)}</b><div class="small">${esc(techName(s.owner)||'No stage owner')}</div></div>`:''}
+    ${active?`<div class="pjNext ${r.late||r.blocked?'pjAlert':''}"><div class="pjLine small"><span>${r.blocked?'Blocked':'Next action'}</span>${s.due?`<b>${r.late?'Overdue · ':''}${esc(shortDay(s.due))}</b>`:''}</div><b>${esc(next)}</b><div class="small">${esc(techName(s.owner)||'No stage owner')} · ${s.done}/${s.total} tasks${r.noDeadline?' · No deadline':''}</div></div>`:''}
     <div class="pjLine pjFoot small"><div>Installation<b>${j.start?fDay(j.start)+' · '+fTime(j.start):'Unscheduled'}</b></div><div>Crew<b>${esc(crew.join(', ')||'Unassigned')}</b></div></div>
   </a>`;
 }
@@ -2336,10 +2336,10 @@ ROUTES.jobs = () => {
   const focus=(k,label)=>`<button class="pipeStat ${['blocked','late'].includes(k)?'risk':''}" data-act="pjFocus" data-k="${k}" aria-pressed="${key===k}"><span>${label}</span><b>${k?rows.filter(r=>r[k]).length:rows.length}</b></button>`;
   const controls=`<section class="projectDesk">${serviceTabs(db.jobs)}
     <div class="pjLine mb"><select class="inp sm" aria-label="Project status" data-act-input="pjStatus">${[['open','Open'],['all','All statuses'],...Object.entries(JOB_ST).map(([k,v])=>[k,v[0]])].map(([k,v])=>`<option value="${k}" ${f===k?'selected':''}>${v} (${all.filter(j=>k==='all'||(k==='open'?!['completed','cancelled'].includes(j.status):j.status===k)).length})</option>`).join('')}</select>
-    <div class="row" style="flex-wrap:wrap"><button class="btn sm ${key==='review'?'primary':''}" data-act="pjFocus" data-k="review">Crew review · ${rows.filter(r=>r.review).length}</button>${['cards','list'].map(k=>`<button class="btn sm ${(table?'list':'cards')===k?'primary':''}" data-act="pjMode" data-k="${k}">${k==='cards'?'Cards':'Table'}</button>`).join('')}</div></div>
+    <div class="row" style="flex-wrap:wrap"><button class="btn sm ${key==='review'?'primary':''}" data-act="pjFocus" data-k="review">Crew review · ${rows.filter(r=>r.review).length}</button>${[['noOwner','No stage owner'],['noDeadline','No deadline']].map(([k,label])=>`<button class="btn sm ${key===k?'primary':''}" aria-pressed="${key===k}" data-act="pjFocus" data-k="${k}">${label} · ${rows.filter(r=>r[k]).length}</button>`).join('')}${['cards','list'].map(k=>`<button class="btn sm ${(table?'list':'cards')===k?'primary':''}" data-act="pjMode" data-k="${k}">${k==='cards'?'Cards':'Table'}</button>`).join('')}</div></div>
     <div class="pipeStats">${focus('','Projects')}${focus('blocked','Blocked')}${focus('late','Overdue stage')}${focus('today','Scheduled today')}${focus('unplanned','Unscheduled')}${focus('noCrew','No crew')}</div>
     <div class="pjLine small muted mb"><span aria-live="polite">${visible.length} of ${rows.length} projects · ${table?'Checklist':'Stage'} progress</span><button class="btn sm ghost" data-act="pjReset">Reset filters</button></div>`;
-  return head('Projects', `${all.filter(j => !['completed', 'cancelled'].includes(j.status)).length} open projects`, `<button class="btn" data-act="exportCsv" data-what="jobs">⇩ CSV</button><button class="btn primary" data-act="newJob">＋ Project</button>`) +controls+(!list.length?'<div class="card empty">No projects match these filters.</div>':!table?'<div class="pjCards">'+visible.map(projectTile).join('')+'</div>':`<div class="card">
+  return head('Projects', `${all.filter(j => !['completed', 'cancelled'].includes(j.status)).length} open projects`, `${hsReviewAllowed()&&hsDeals().length?'<button class="btn" data-act="hsReview">HubSpot review</button>':""}<button class="btn" data-act="exportCsv" data-what="jobs">⇩ CSV</button><button class="btn primary" data-act="newJob">＋ Project</button>`) +controls+(!list.length?'<div class="card empty">No projects match these filters.</div>':!table?'<div class="pjCards">'+visible.map(projectTile).join('')+'</div>':`<div class="card">
 
 
   <div class="table-wrap"><table class="jb-table"><thead><tr><th>#</th><th>Job</th><th>Customer</th><th>Scheduled</th><th>Crew</th><th>Progress</th>${canMoney()?'<th class="right">Amount</th>':''}<th>Status</th></tr></thead><tbody>
@@ -4848,7 +4848,7 @@ async function hubspotStatus(force) {
     const s = hsCache.s; if (!$('#hsBox')) return;
     $('#hsPill').className = 'pill ' + (s.configured ? 'ok' : ''); $('#hsPill').textContent = s.configured ? 'Token set' : 'Not connected';
     box.innerHTML = s.configured
-      ? `<p class="small">Imports every HubSpot deal (except Recruiting) into its copied pipeline, with the contact or company as the customer, its notes in the lead history and its open tasks. Running it again updates the same records — nothing is duplicated, and stages moved in Tasquill are kept.</p><p class="small muted">${s.imported} deals imported so far.</p><button class="btn primary" data-act="hsImport" ${hsRun && hsRun.on ? 'disabled' : ''}>Import from HubSpot</button><div id="hsProg" class="small mt">${hsRun ? hsRun.html : ''}</div>`
+      ? `<p class="small">Imports every HubSpot deal (except Recruiting) into its copied pipeline, with the contact or company as the customer, its notes in the lead history and its open tasks. Only one associated contact or company is used per deal. Projects need separate review.</p><p class="small muted">${hsDeals().length.toLocaleString()} imported deals in this workspace. ${hsReviewAllowed()?'<button class="btn sm" data-act="hsReview">Review HubSpot</button>':""}</p><button class="btn primary" data-act="hsImport" ${hsRun && hsRun.on ? 'disabled' : ''}>Import from HubSpot</button><div id="hsProg" class="small mt">${hsRun ? hsRun.html : ''}</div>`
       : `<p class="small">To import, create a <b>Private App</b> in HubSpot (Settings → Integrations → Private Apps) with <b>read</b> scopes for contacts, companies, deals, owners, notes and tasks, then add its token as the <code>HUBSPOT_TOKEN</code> secret in Supabase → Edge Functions → Secrets.</p>`;
   } catch (e) { if ($('#hsBox')) $('#hsBox').innerHTML = `<div class="auth-msg bad">${esc(e.message)}</div>`; }
 }
@@ -14477,6 +14477,92 @@ function compactPage(route,id){
     <div class="empty" hidden id="workEmpty">No matches <button class="btn" data-act="workFilter" data-filter="all" data-reset="1">Reset filters</button></div>`:'')+
     '<div class="grid g3 compactCards">'+(list.map(r=>myWorkCard(r,detail)).join('')||'<div class="card card-b">No assignments yet. New work will appear here.</div>')+'</div></section>';
 }
+
+function hsDeals(){
+  return db.leads.filter(l=>/^hs-d-\d+$/.test(l.id));
+}
+function hsReviewAllowed(){return cloud.on&&canAdmin()&&routeAllowed('jobs')&&routeAllowed('deal')}
+function hsReviewRows(){
+  const customers=new Map(db.customers.map(c=>[c.id,c]));
+  const ops=['hs_default','hs_29151873','hs_8165027','hs_70702005'];
+  return hsDeals().map(l=>{
+    const c=customers.get(l.customerId),j=leadJob(l),stage=leadStageName(l)||l.stage||'';
+    const pipe=PIPELINES[l.pipeline]?.name||l.pipeline||'Unknown';
+    const missing=!c||c.archived||/^hs-co-deal/.test(c.id);
+    const closed=l.archived||leadCat(l)==='lost'||/cancel|complete|withdraw|inactiv|terminated|closed lost/i.test(stage);
+    const candidate=!closed&&!j&&(ops.includes(l.pipeline)||l.stage==='won'||/\b(contract signed|closed won|install scheduled)\b/i.test(stage));
+    const conflict=!!(l.jobId||db.leads.some(x=>x.id!==l.id&&x.customerId===l.customerId&&!x.archived&&ops.includes(x.pipeline)&&!CLOSED.includes(x.stage))||db.jobs.some(x=>x.leadId===l.id||x.customerId===l.customerId)||l.estimateId&&db.estimates.some(e=>e.id===l.estimateId&&(e.jobId||e.status!=='approved')));
+    const status=j?'Linked':closed?'Closed / inactive':missing?'Check contact':conflict?'Check links':candidate?'Review for scheduling':'Sales';
+    const search=[c?.name,l.title,l.id,l.ownerName,stage,pipe].join(' ').toLowerCase();
+    return {l,j,c,stage,pipe,status,search,missing};
+  });
+}
+function hsCompare(text,kind){
+  const [header,...rows]=csvParse(text.replace(/^\uFEFF/,''));
+  const deal=kind==='deal',idx=header?.findIndex(h=>(deal?/^(record id|deal id|hs_object_id|id de registro|id del negocio)$/i:/^(record id|contact id|hs_object_id|id de registro|id del contacto)$/i).test(h.trim()));
+  if(!(idx>=0)||!rows.length)throw Error('Use a HubSpot CSV with a Record ID column and at least one row.');
+  const existing=new Set(deal?hsDeals().map(l=>l.id.slice(5)):db.customers.flatMap(c=>[String(c.id).match(/^hs-c-(\d+)$/)?.[1],String(c.hubspotId).match(/^c(\d+)$/)?.[1]]).filter(Boolean));
+  const ids=new Set();let invalid=0,duplicates=0;
+  for(const row of rows){
+    const id=String(row[idx]||'').trim();
+    if(!/^\d+$/.test(id)){invalid++;continue}
+    if(ids.has(id))duplicates++;
+    ids.add(id);
+  }
+  const missing=[...ids].filter(id=>!existing.has(id));
+  return {matched:ids.size-missing.length,missing,invalid,duplicates};
+}
+ACT.hsReview=()=>{
+  if(!hsReviewAllowed())return;
+  const rows=hsReviewRows(),pipes=[...new Set(rows.map(r=>r.pipe))].sort();
+  const options=keys=>keys.map(k=>'<option value="'+esc(k)+'">'+esc(k)+'</option>').join('');
+  modal({title:'HubSpot review',wide:true,body:`
+    <p class="small muted">All services · ${rows.length} imported deals · ${rows.filter(r=>r.j).length} linked to a project · ${rows.filter(r=>!r.l.owner).length} without a Tasquill owner</p>
+    <details class="card card-b mb"><summary style="cursor:pointer"><b>Compare a HubSpot export</b></summary>
+    <p class="small">Choose the matching export type. Checks Record IDs locally without uploading files or changing records. Merged contacts may have a different ID.</p>
+    <select class="inp" id="hsKind" aria-label="Export type"><option value="deal">Deals</option><option value="contact">Contacts</option></select>
+    <input class="inp" id="hsInput" aria-label="HubSpot CSV" type="file" accept=".csv,text/csv"><div class="small mt" id="hsDiff" aria-live="polite"></div></details>
+    <div class="row mb" style="flex-wrap:wrap"><input class="inp" id="hsSearch" aria-label="Find imported deal" placeholder="Customer, deal, ID or original owner">
+    <select class="inp" id="hsFilter" aria-label="Review status">${options(['Review for scheduling','Check contact','Check links','Linked','Sales','Closed / inactive','All deals','Unassigned'])}</select>
+    <select class="inp" id="hsPipe" aria-label="Imported pipeline"><option value="">All pipelines</option>${options(pipes)}</select></div>
+    <p class="small muted">Check contract and installation status before scheduling. Scheduling creates a project and may trigger workflows.</p>
+    <div id="hsResults"></div>`,onMount(bg,close){
+      const get=id=>bg.querySelector('#hs'+id);
+      let page=0;
+      function draw(){
+        const k=get('Filter').value,p=get('Pipe').value,q=get('Search').value.trim().toLowerCase();
+        const shown=rows.filter(r=>(k==='All deals'||r.status===k||k==='Unassigned'&&!r.l.owner)&&(!p||r.pipe===p)&&r.search.includes(q));
+        get('Results').innerHTML=`<div class="pjLine"><b>${shown.length} matches</b><div><button class="btn sm" id="hsPrev" ${page?'':'disabled'}>Previous</button> <button class="btn sm" id="hsNext" ${(page+1)*20>=shown.length?'disabled':''}>Next</button></div></div>`+
+        shown.slice(page*20,page*20+20).map(({l,j,c,stage,pipe,status})=>`<div class="list-item" style="flex-wrap:wrap"><div style="flex:1;min-width:165px;overflow-wrap:anywhere"><b>${esc(c?.name||l.title||l.id)}</b>
+        <div class="small">${esc(pipe)} · ${esc(stage)}</div><div class="small muted">${esc(status)} · HubSpot #${esc(l.id.slice(5))} · Original owner: ${esc(l.ownerName||'Unknown')}</div></div>
+        <a class="btn sm" href="#/deal/${esc(l.id)}">Deal</a>
+        ${j?'<a class="btn sm" href="#/job/'+esc(j.id)+'">Project</a>':status==='Review for scheduling'&&canScheduleDeal()?'<button class="btn primary sm" data-schedule="'+esc(l.id)+'">Schedule</button>':''}</div>`).join('');
+        get('Prev').onclick=()=>{page--;draw()};get('Next').onclick=()=>{page++;draw()};
+      }
+      for(const id of ['Search','Filter','Pipe'])get(id).oninput=()=>{page=0;draw()};
+      get('Results').addEventListener('click',e=>{
+        if(e.target.closest('a')){close();return}
+        const btn=e.target.closest('[data-schedule]');if(!btn||!hsReviewAllowed())return;
+        const row=hsReviewRows().find(r=>r.l.id===btn.dataset.schedule);
+        if(row?.status!=='Review for scheduling'){close();toast('Reopen review to see current project links.');return}
+        close();ACT.scheduleDeal({dataset:{id:row.l.id}});
+      });
+      get('Kind').onchange=()=>{get('Input').value='';get('Diff').textContent=''};
+      get('Input').onchange=async()=>{
+        const file=get('Input').files[0],kind=get('Kind').value,out=get('Diff');out.textContent='';if(!file)return;
+        try{
+          const data=await file.text();if(get('Input').files[0]!==file||!hsReviewAllowed())return;
+          const r=hsCompare(data,kind);
+          out.textContent=`${r.matched} matched · ${r.missing.length} unmatched · ${r.duplicates} repeated IDs · ${r.invalid} invalid rows`;
+          if(r.missing.length){
+            const b=document.createElement('button');b.className='btn sm';b.textContent='Download unmatched IDs';
+            b.onclick=()=>download('unmatched-'+kind+'.csv','Record ID\n'+r.missing.join('\n'),'text/csv');out.appendChild(b);
+          }
+        }catch(e){out.textContent=e.message}
+      };
+      draw();
+    }});
+};
 
 boot();
 })();
