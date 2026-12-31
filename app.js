@@ -1522,7 +1522,7 @@ function setVisitTemplate(job) {
   job.checklist = ['Inspect equipment', 'Check filters and drainage', 'Verify operation', 'Document findings'].map(t => ({ id: uid(), t, done: false }));
 }
 const maintenanceVisit = j => j.division === 'hvac' && j.workflowTemplate === 'hvac-maintenance';
-const flowOf = j => j.workflowTemplate === 'service-repair' ? repairFlow :
+const flowOf = j => hsPending(j) ? [] : j.workflowTemplate === 'service-repair' ? repairFlow :
   serviceVisit(j) ? maintenanceFlow : j.projectService==='combined' ? SERVICE_FLOW.combined : SERVICE_FLOW[j.division] || [];
 
 function projInit(j) {
@@ -1535,7 +1535,7 @@ function projInit(j) {
 }
 function hist(j, text) { (j.history = j.history || []).unshift({ ts: iso(new Date()), by: me(), text }); j.history = j.history.slice(0, 300); }
 const stageIdx = j => flowOf(j).findIndex(s => s[0] === (j.ops && j.ops.stage));
-const stageLabel = (j, k = j.ops && j.ops.stage) => (flowOf(j).find(s => s[0] === k) || [k, j.ops && j.ops.closed ? 'Closed' : '—'])[1];
+const stageLabel = (j, k = j.ops && j.ops.stage) => hsPending(j)?j.hsProject.stageLabel:(flowOf(j).find(s => s[0] === k) || [k, j.ops && j.ops.closed ? 'Closed' : '—'])[1];
 function blockersOf(j) {
   projInit(j);
   const open = j.blockers.filter(b => !b.resolvedAt).map(b => ({ ...b, kind: 'blocker' }));
@@ -2312,16 +2312,16 @@ function projectSnapshot(j){
   const flow=flowOf(j),i=Math.max(0,stageIdx(j)),closed=j.ops.closed||j.status==='completed',active=!closed&&j.status!=='cancelled';
   const s=stageStatus(j,j.ops.stage),block=active&&blockersOf(j)[0],crew=(j.techIds||[]).map(techName).filter(Boolean);
   const pct=closed?100:flow.length?Math.round(i/flow.length*100):null;
-  const next=!active?JOB_ST[j.status]?.[0]||'Closed':block?block.reason:!j.start?'Schedule installation':!crew.length?'Assign crew':s.left[0]?.t||'Review stage';
-  return {noOwner:active&&flow.length>0&&!s.owner,noDeadline:active&&flow.length>0&&!s.due,review:active&&j.crewReview?.state==="sent",j,active,crew,pct,s,next,blocked:!!block,late:s.late,unplanned:active&&!j.start,noCrew:active&&!crew.length,today:active&&j.start&&ymd(new Date(j.start))===ymd(new Date())};
+  const next=hsPending(j)?j.hsProject.stageLabel:!active?JOB_ST[j.status]?.[0]||'Closed':block?block.reason:!j.start?'Schedule installation':!crew.length?'Assign crew':s.left[0]?.t||'Review stage';
+  return {historical:hsPending(j),noOwner:active&&flow.length>0&&!s.owner,noDeadline:active&&flow.length>0&&!s.due,review:active&&j.crewReview?.state==="sent",j,active,crew,pct,s,next,blocked:!!block,late:s.late,unplanned:active&&!j.start,noCrew:active&&!crew.length,today:active&&j.start&&ymd(new Date(j.start))===ymd(new Date())};
 }
 function projectTile(r){
   const {j,s,pct,next,crew,active}=r,c=cust(j.customerId),service=serviceBucket(j);
-  const tag=r.review?'<span class="pill warn">Crew review</span>':r.blocked?'<span class="pill bad">Blocked</span>':r.late?'<span class="pill bad">Overdue</span>':pill(JOB_ST,j.status);
+  const tag=hsPending(j)&&j.hsProject.hold?'<span class="pill warn">On hold</span>':r.review?'<span class="pill warn">Crew review</span>':r.blocked?'<span class="pill bad">Blocked</span>':r.late?'<span class="pill bad">Overdue</span>':pill(JOB_ST,j.status);
   return `<a class="card projectTile" href="#/job/${esc(j.id)}" data-act="openProjectDesk" data-id="${esc(j.id)}">
     <div class="pjLine"><span class="pjSvc" data-service="${esc(service)}">${esc(projectServices[service]||service)} · ${esc(j.number)}</span>${tag}</div>
     <div><h3>${esc(c.name||j.title)}</h3><div class="small muted">${esc([j.title,c.city].filter(Boolean).join(' · '))}</div></div>
-    <div><div class="pjLine small"><b>${esc(j.status==='cancelled'?'Cancelled':pct===100?'Completed':stageLabel(j))}</b>${pct==null?'':`<b>${pct}%</b>`}</div>
+    <div><div class="pjLine small"><b>${esc(hsPending(j)?j.hsProject.stageLabel:j.status==='cancelled'?'Cancelled':pct===100?'Completed':stageLabel(j))}</b>${pct==null?'':`<b>${pct}%</b>`}</div>
     ${pct==null?'':`<div class="progress mt"><div style="width:${pct}%"></div></div>`}</div>
     ${active?`<div class="pjNext ${r.late||r.blocked?'pjAlert':''}"><div class="pjLine small"><span>${r.blocked?'Blocked':'Next action'}</span>${s.due?`<b>${r.late?'Overdue · ':''}${esc(shortDay(s.due))}</b>`:''}</div><b>${esc(next)}</b><div class="small">${esc(techName(s.owner)||'No stage owner')} · ${s.done}/${s.total} tasks${r.noDeadline?' · No deadline':''}</div></div>`:''}
     <div class="pjLine pjFoot small"><div>Installation<b>${j.start?fDay(j.start)+' · '+fTime(j.start):'Unscheduled'}</b></div><div>Crew<b>${esc(crew.join(', ')||'Unassigned')}</b></div></div>
@@ -2339,7 +2339,7 @@ ROUTES.jobs = () => {
   const controls=`<section class="projectDesk">${bulkBtn('jobs',list)}${serviceTabs(db.jobs)}
     <div class="pjLine mb"><select class="inp sm" aria-label="Project status" data-act-input="pjStatus">${[['open','Open'],['all','All statuses'],...Object.entries(JOB_ST).map(([k,v])=>[k,v[0]])].map(([k,v])=>`<option value="${k}" ${f===k?'selected':''}>${v} (${all.filter(j=>k==='all'||(k==='open'?!['completed','cancelled'].includes(j.status):j.status===k)).length})</option>`).join('')}</select>
     <div class="row" style="flex-wrap:wrap"><button class="btn sm ${key==='review'?'primary':''}" data-act="pjFocus" data-k="review">Crew review · ${rows.filter(r=>r.review).length}</button>${[['noOwner','No stage owner'],['noDeadline','No deadline']].map(([k,label])=>`<button class="btn sm ${key===k?'primary':''}" aria-pressed="${key===k}" data-act="pjFocus" data-k="${k}">${label} · ${rows.filter(r=>r[k]).length}</button>`).join('')}${['cards','list'].map(k=>`<button class="btn sm ${(table?'list':'cards')===k?'primary':''}" data-act="pjMode" data-k="${k}">${k==='cards'?'Cards':'Table'}</button>`).join('')}</div></div>
-    <div class="pipeStats">${focus('','Projects')}${focus('blocked','Blocked')}${focus('late','Overdue stage')}${focus('today','Scheduled today')}${focus('unplanned','Unscheduled')}${focus('noCrew','No crew')}</div>
+    <div class="pipeStats">${focus('','Projects')}${rows.some(r=>r.historical)?focus('historical','HubSpot imports'):''}${focus('blocked','Blocked')}${focus('late','Overdue stage')}${focus('today','Scheduled today')}${focus('unplanned','Unscheduled')}${focus('noCrew','No crew')}</div>
     <div class="pjLine small muted mb"><span aria-live="polite">${visible.length} of ${rows.length} projects · ${table?'Checklist':'Stage'} progress</span><button class="btn sm ghost" data-act="pjReset">Reset filters</button></div>`;
   return head('Projects', `${all.filter(j => !['completed', 'cancelled'].includes(j.status)).length} open projects`, `${hsReviewAllowed()&&hsDeals().length?'<button class="btn" data-act="hsReview">HubSpot review</button>':""}<button class="btn" data-act="exportCsv" data-what="jobs">⇩ CSV</button><button class="btn primary" data-act="newJob">＋ Project</button>`) +controls+(!list.length?'<div class="card empty">No projects match these filters.</div>':!table?'<div class="pjCards">'+visible.map(projectTile).join('')+'</div>':`<div class="card">
 
@@ -9537,7 +9537,7 @@ function stepWhen(j, k) {
 const trackStep = (j, k) => { j.track = j.track || {}; j.track[k] = { ts: iso(new Date()), by: (tech(cloud.techId) || {}).name || me() }; };
 function jobHeader(j) {
   const { done, next, inv } = jobStep(j), c = cust(j.customerId), can = canMoney();
-  const stepOk = next && (!['invoiced', 'paid'].includes(next[0]) || can) && j.status !== 'cancelled';
+  const stepOk = !hsPending(j) && next && (!['invoiced', 'paid'].includes(next[0]) || can) && j.status !== 'cancelled';
   const chip = j.status === 'cancelled' ? ['Cancelled', 'lost'] : done.paid ? ['Paid', 'won'] : done.invoiced ? ['Invoiced', 'estimate'] : done.completed ? ['Finished', 'won'] : done.inprogress ? ['In progress', 'contacted'] : done.enroute ? ['On my way', 'contacted'] : done.scheduled ? ['Scheduled', 'new'] : ['Unscheduled', 'estimate'];
   const tracker = `<ol class="jt-steps" aria-label="Job progress">${JOB_STEPS.map(([k, l], i) => { const w = done[k] ? stepWhen(j, k) : null, cur = next && next[0] === k; return `<li class="jt-step ${done[k] ? 'done' : ''} ${cur ? 'cur' : ''}" ${cur ? 'aria-current="step"' : ''}><span class="jt-dot">${done[k] ? ico('check') : i + 1}</span><span class="jt-lbl">${l}</span><span class="jt-when">${w && w.ts ? `${new Date(w.ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} ${new Date(w.ts).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}${w.by ? ' · ' + esc(String(w.by).split('@')[0]) : ''}` : ''}</span></li>`; }).join('')}</ol>`;
   const sale=routeAllowed("deal")?linkedSale(j):null;
@@ -9586,7 +9586,7 @@ function jobItemsTable(j, editable) {
   const old = _jobV3(id), gi = old.indexOf('<div class="grid g-2-1">'), tpl = document.createElement('template'); tpl.innerHTML = gi > 0 ? old.slice(gi) : '';
   tpl.content.querySelectorAll('.card').forEach(cd => { const h = cd.querySelector('.card-h h3'); if (h && /^(Job line items|Notes|Customer & location)$/.test(h.textContent.trim())) cd.remove(); });
   const extra = tpl.innerHTML; let moreOpen = true; try { moreOpen = localStorage.getItem('tasquill.jdMore') !== '0'; } catch (e) { moreOpen = true; }
-  return jobHeader(j) + projTabs(j, tab) + stageOverview(j) + fieldLedger(j) + jobDetailBody(j) + `<details class="card mt jd-more" ${moreOpen ? 'open' : ''}><summary class="card-h"><h3>Project stages, checklist, photos and permits</h3>${ico('chev')}</summary><div class="card-b">${projProgress(j)}${projSummary(j)}${extra}</div></details>`;
+  return jobHeader(j) + projTabs(j, tab) + hsProjectCard(j) + stageOverview(j) + (hsPending(j)?'':fieldLedger(j)) + jobDetailBody(j) + `<details class="card mt jd-more" ${moreOpen ? 'open' : ''}><summary class="card-h"><h3>Project stages, checklist, photos and permits</h3>${ico('chev')}</summary><div class="card-b">${projProgress(j)}${projSummary(j)}${extra}</div></details>`;
 }; }
 Object.assign(ACT, {
   jobStep: el => {
@@ -11101,7 +11101,7 @@ const projCity = j => { const c = cust(j.customerId), p = (c.properties || []).f
 const projRep = j => { const l=linkedSale(j); return (l && leadOwnerName(l)) || j.salesRep || 'Unassigned'; };
 const projCrew = j => (j.techIds || []).map(t => (tech(t) || {}).name).filter(Boolean).join(', ') || 'No crew';
 const isDone = j => j.status === 'completed' || (j.ops && j.ops.closed);
-const ccJobs = () => db.jobs.filter(divOK).filter(j => j.status !== 'cancelled');
+const ccJobs = () => db.jobs.filter(divOK).filter(j => !hsPending(j)&&j.status !== 'cancelled');
 const finPayer = i => { const j = db.jobs.find(x => x.id === i.jobId); return i.payer || (j && j.financing && j.financing.mode !== 'cash' && j.financing.payer) || ''; };
 
 // 13 semanas: saldo inicial + cobros probables − salidas por fecha. Escenario adverso: financiador paga 14 días tarde, materiales +5%.
@@ -14593,8 +14593,8 @@ function hsReviewRows(){
     const closed=l.archived||leadCat(l)==='lost'||/cancel|complete|withdraw|inactiv|terminated|closed lost/i.test(stage);
     const candidate=!closed&&!j&&(ops.includes(l.pipeline)||l.stage==='won'||/\b(contract signed|closed won|install scheduled)\b/i.test(stage));
     const conflict=!!(l.jobId||db.leads.some(x=>x.id!==l.id&&x.customerId===l.customerId&&!x.archived&&ops.includes(x.pipeline)&&!CLOSED.includes(x.stage))||db.jobs.some(x=>x.leadId===l.id||x.customerId===l.customerId)||l.estimateId&&db.estimates.some(e=>e.id===l.estimateId&&(e.jobId||e.status!=='approved')));
-    const status=j?'Linked':closed?'Closed / inactive':missing?'Check contact':conflict?'Check links':candidate?'Review for scheduling':'Sales';
-    const search=[c?.name,l.title,l.id,hsDealKey(l),l.hubspotOwnerName,l.ownerName,stage,pipe].join(' ').toLowerCase();
+    const status=j?'Linked':l.hsReviewReason?'Check links':closed?'Closed / inactive':missing?'Check contact':conflict?'Check links':candidate?'Review for scheduling':'Sales';
+    const search=[c?.name,l.hsReviewReason,l.title,l.id,hsDealKey(l),l.hubspotOwnerName,l.ownerName,stage,pipe].join(' ').toLowerCase();
     return {l,j,c,stage,pipe,status,search,missing};
   });
 }
@@ -14635,7 +14635,7 @@ ACT.hsReview=()=>{
         const shown=rows.filter(r=>(k==='All deals'||r.status===k||k==='Unassigned'&&!r.l.owner)&&(!p||r.pipe===p)&&r.search.includes(q));
         get('Results').innerHTML=`<div class="pjLine"><b>${shown.length} matches</b><div><button class="btn sm" id="hsPrev" ${page?'':'disabled'}>Previous</button> <button class="btn sm" id="hsNext" ${(page+1)*20>=shown.length?'disabled':''}>Next</button></div></div>`+
         shown.slice(page*20,page*20+20).map(({l,j,c,stage,pipe,status})=>`<div class="list-item" style="flex-wrap:wrap"><div style="flex:1;min-width:165px;overflow-wrap:anywhere"><b>${esc(c?.name||l.title||l.id)}</b>
-        <div class="small">${esc(pipe)} · ${esc(stage)}</div><div class="small muted">${esc(status)} · HubSpot #${esc(hsDealKey(l))} · Original owner: ${esc(l.hubspotOwnerName||l.ownerName||'Unknown')}</div></div>
+        <div class="small">${esc(pipe)} · ${esc(stage)}</div><div class="small muted">${esc(status)}${l.hsReviewReason?" · "+esc(l.hsReviewReason):""} · HubSpot #${esc(hsDealKey(l))} · Original owner: ${esc(l.hubspotOwnerName||l.ownerName||'Unknown')}</div></div>
         <a class="btn sm" href="#/deal/${esc(l.id)}">Deal</a>
         ${j?'<a class="btn sm" href="#/job/'+esc(j.id)+'">Project</a>':status==='Review for scheduling'&&canScheduleDeal()?'<button class="btn primary sm" data-schedule="'+esc(l.id)+'">Schedule</button>':''}</div>`).join('');
         get('Prev').onclick=()=>{page--;draw()};get('Next').onclick=()=>{page++;draw()};
@@ -14810,6 +14810,7 @@ function operationsDesk(){
  groups.push('<details class="card card-b mb fieldLedger" '+(open&&rows.length?'open':'')+'><summary>'+name+' · '+rows.length+'</summary><div class="fieldRoll">'+(rows.map(([href,title,info])=>'<a class="fieldRow" href="'+esc(href)+'"><div><b>'+esc(title)+'</b><br><small>'+esc(info)+'</small></div>→</a>').join('')||'<p class="muted">All clear</p>')+'</div></details>');
  }
  const line=({j,s},msg)=>['#/job/'+encodeURIComponent(j.id),[j.number,cust(j.customerId).name].filter(Boolean).join(' · '),[msg,techName(s.owner)||'Unassigned',s.due].filter(Boolean).join(' · ')];
+ add('Imported projects to review',db.jobs.filter(j=>divOK(j)&&crewActive(j)&&hsPending(j)).map(j=>['#/job/'+encodeURIComponent(j.id),j.number+' · '+cust(j.customerId).name,j.hsProject.stageLabel]));
  add('Field issues & materials',jobs.flatMap(r=>crewTickets(r.j).map(h=>line(r,h.text))),true);
  add('Awaiting office review',jobs.filter(r=>r.review).map(r=>line(r,r.j.crewReview.message)),true);
  add('Blocked or overdue',jobs.filter(r=>r.blocked||r.late).map(r=>line(r,r.next)),true);
@@ -14856,6 +14857,35 @@ function hsIntegrity(rows){
  const cards=[['Check customer',tally(r=>r.missing)],['Broken project reference',tally(r=>r.l.jobId&&!db.jobs.some(j=>j.id===r.l.jobId))],['Customer mismatch',tally(r=>r.j&&r.j.customerId!==r.l.customerId)],['Projects with multiple deals',[...links.values()].filter(n=>n>1).length],['No notes visible',tally(r=>!r.l.notes&&!r.l.history?.some(h=>h.by!=='HubSpot import'&&h.text))],['No stage match',tally(r=>!PIPELINES[leadPipe(r.l)]?.stages.some(s=>s[0]===r.l.stage))]];
  return '<details class="card card-b mb fieldLedger"><summary>Association & history checks</summary>'+cards.map(([label,n])=>'<div class="workLine">'+label+'<b>'+n+'</b></div>').join('')+'<p class="muted small">Local checks only. An empty history does not prove a missing note. Attachments and original associations require comparison with HubSpot.</p></details>';
 }
+
+
+function hsPending(j){return !!j.hsProject&&!j.hsProject.activatedAt}
+function hsProjectCard(j){
+ const h=j.hsProject;if(!h)return '';
+ const l=db.leads.find(x=>x.id===j.leadId&&x.customerId===j.customerId);
+ const linked=l&&routeAllowed('deal');
+ return '<section class="card card-b mb"><div class="pjLine"><b>HubSpot · '+esc(h.stageLabel)+'</b><span class="pill">'+esc(h.pipelineName)+'</span></div>'+
+ '<p class="small">'+(canMoney()?'Original deal value · '+money2(h.value)+' · ':'')+'#'+esc(h.dealId)+'</p>'+
+ (hsPending(j)?'<p class="small muted">Historical import. No invoice, balance or installation date inferred. Review the scope before starting operations.</p>':'')+
+ '<div class="row" style="flex-wrap:wrap">'+(linked?'<a class="btn sm" href="#/deal/'+encodeURIComponent(l.id)+'">Original deal & history</a>':'')+
+ (hsPending(j)&&canPlanStage(j)?'<button class="btn primary sm" data-act="hsBegin" data-id="'+esc(j.id)+'">Review & activate workflow</button>':'')+'</div>'+
+ (linked&&l.history?.length?'<details class="mt"><summary>Deal history · '+l.history.length+'</summary><div class="fieldRoll">'+l.history.map(x=>'<p class="small">'+esc(String(x.ts||'').slice(0,10))+' · '+esc(x.text||'')+'</p>').join('')+'</div></details>':'')+'</section>';
+}
+ACT.hsBegin=el=>{
+ const j=byId('jobs',el.dataset.id);
+ if(!j||!hsPending(j)||!canPlanStage(j)||!routeAllowed('job'))return;
+ const stages=flowOf({...j,hsProject:null});
+ form({title:'Activate project workflow',saveLabel:'Activate workflow',fields:[
+ {type:'html',html:'<p class="f full">HubSpot · '+esc(j.hsProject.stageLabel)+'. Confirm the current stage. No invoice or payment will be recorded.</p>'},
+ {k:'stage',type:'select',label:'Current stage',options:[['','Choose a stage'],...stages.map(([k,l])=>[k,l])],required:true,value:j.ops.stage},
+ {k:'owner',type:'select',label:'Responsible team member',options:techOptions(),required:true},
+ {k:'due',type:'date',label:'Deadline',required:true}
+ ],onSave(v){
+ if(byId('jobs',j.id)!==j||!hsPending(j)||!canPlanStage(j)||!stages.some(([k])=>k===v.stage)||!tech(v.owner))return false;
+ j.hsProject.activatedAt=iso(new Date());j.ops.stage=v.stage;j.ops.stageAt=j.hsProject.activatedAt;
+ projInit(j);setStagePlan(j,v.stage,v);addStageEvidence(j,v.stage);hist(j,'Workflow activated · '+stageLabel(j));
+ }});
+};
 
 boot();
 })();
