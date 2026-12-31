@@ -2865,7 +2865,7 @@ ROUTES.tasks = () => {
     ? `<button class="btn sm" data-act="taskBulk" data-op="restore">Restore</button><button class="btn sm" data-act="taskBulk" data-op="assign">${ico('userPlus')} Assign</button><button class="btn sm danger" data-act="taskBulk" data-op="delete">${ico('trash')} Delete</button>`
     : `<button class="btn sm primary" data-act="taskBulk" data-op="done">${ico('check')} Mark complete</button><button class="btn sm" data-act="taskBulk" data-op="assign">${ico('userPlus')} Assign</button><button class="btn sm" data-act="taskBulk" data-op="archive">${ico('download')} Archive</button><button class="btn sm danger" data-act="taskBulk" data-op="delete">${ico('trash')} Delete</button>`;
   const bar = `<div class="tk-bulk${n ? ' on' : ''}"><label class="tk-all"><input type="checkbox" class="tk-sel" data-act-input="taskSelAll" ${allOn ? 'checked' : ''} ${vis.size ? '' : 'disabled'}> Select all <span class="muted">(${vis.size})</span></label>${n ? `<b class="tk-count">${n} selected</b><div class="tk-acts">${acts}<button class="btn sm ghost" data-act="taskSelClear">Clear</button></div>` : `<span class="muted small">Select tasks to ${view === 'archived' ? 'restore, assign or delete' : 'complete, assign, archive or delete'} them all at once.</span>`}</div>`;
-  return head('Tasks', `${open.length} open · ${open.filter(t => t.due && t.due < today).length} overdue`, `<select class="inp" style="width:auto" data-act-input="taskWho"><option value="all">Whole team</option><option value="none" ${who === 'none' ? 'selected' : ''}>Unassigned</option>${db.techs.map(t => `<option value="${t.id}" ${who === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><a class="btn" href="#/workflows">⚡ Workflows</a><button class="btn primary" data-act="taskNew">＋ Task</button>`) + tabs + bar +
+  return head('Tasks', `${open.length} open · ${open.filter(t => t.due && t.due < today).length} overdue`, `<select class="inp" style="width:auto" data-act-input="taskWho"><option value="all">Whole team</option><option value="none" ${who === 'none' ? 'selected' : ''}>Unassigned</option>${db.techs.map(t => `<option value="${t.id}" ${who === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><a class="btn" href="#/workflows">⚡ Workflows</a><button class="btn primary" data-act="taskNew">＋ Task</button>`) + tabs + (view==='active'?opsStageQueue(who):'') + bar +
     groups.map(([label, list, cls]) => { const showAll = state.filters['taskAll' + label], shown = showAll ? list : list.slice(0, 100), gOn = list.length > 0 && list.every(t => taskSel.has(t.id)); return list.length ? `<div class="card mb"><div class="card-h"><h3>${list.length ? `<input type="checkbox" class="tk-sel" title="Select all ${label.toLowerCase()}" data-act-input="taskSelGroup" data-g="${label}" ${gOn ? 'checked' : ''}> ` : ''}<span class="pill ${cls}">${label}</span> <span class="muted small">${list.length}</span></h3></div><div class="card-b" style="padding-top:4px;padding-bottom:4px">${shown.map(row).join('') || '<div class="muted small" style="padding:10px 0">Nothing here.</div>'}${shown.length < list.length ? `<div style="padding:10px 0"><button class="btn sm" data-act="filt" data-f="taskAll${label}" data-v="1">Show all ${list.length}</button></div>` : ''}</div></div>` : ''; }).join('') +
     (view === 'archived' && !arch.length ? '<div class="card"><div class="card-b muted">No archived tasks. Archived tasks are hidden from Home, alerts and reminders, and you can restore them any time.</div></div>' : '');
 };
@@ -3082,7 +3082,7 @@ const ACT = {
   addDep: el => { const j = projInit(byId('jobs', el.dataset.id)); form({ title: 'Depends on another project', fields: [{ k: 'projectId', label: 'Project that must go first', type: 'select', options: projOptions().filter(([id]) => id !== j.id), full: true }, { k: 'stage', label: 'Until it finishes stage (blank = until completed)', value: '', ph: 'e.g. install' }], onSave(v) { const o = db.jobs.find(x => x.id === v.projectId); if (!o) return false; const st = flowOf(o).find(s => s[0] === v.stage || s[1].toLowerCase() === String(v.stage).toLowerCase()); j.dependsOn.push({ projectId: o.id, stage: st ? st[0] : '' }); hist(j, `Depends on ${o.number}${st ? ' finishing ' + st[1] : ''}`); } }); },
   stageAdvance: el => {
     const j = projInit(byId('jobs', el.dataset.id)), f = flowOf(j), i = stageIdx(j), [k, l] = f[i], open = (j.ops.tasks[k] || []).filter(t => !t.done), bl = blockersOf(j);
-    const go = reason => { if (reason) j.ops.exceptions.push({ stage: l, reason, by: me(), ts: iso(new Date()) }); if (i === f.length - 1) { j.ops.closed = true; j.ops.closedAt = iso(new Date()); hist(j, `Project closed${reason ? ' (exception: ' + reason + ')' : ''}`); } else { j.ops.stage = f[i + 1][0]; j.ops.stageAt = iso(new Date()); if (/permit/i.test(f[i + 1][0])) ensureStdPermits(j); hist(j, `Stage: ${l} → ${f[i + 1][1]}${reason ? ' (exception: ' + reason + ')' : ''}`); emit('job.status', 'job', j, { to: 'stage:' + f[i + 1][0] }); } save(); render(); };
+    const go = reason => planTransition(j,k,f[i+1]?.[0],()=>{ if (reason) j.ops.exceptions.push({ stage: l, reason, by: me(), ts: iso(new Date()) }); if (i === f.length - 1) { j.ops.closed = true; j.ops.closedAt = iso(new Date()); hist(j, `Project closed${reason ? ' (exception: ' + reason + ')' : ''}`); } else { j.ops.stage = f[i + 1][0]; j.ops.stageAt = iso(new Date()); if (/permit/i.test(f[i + 1][0])) ensureStdPermits(j); hist(j, `Stage: ${l} → ${f[i + 1][1]}${reason ? ' (exception: ' + reason + ')' : ''}`); emit('job.status', 'job', j, { to: 'stage:' + f[i + 1][0] }); } save(); render(); });
     if (!open.length && !bl.length) return go('');
     modal({ title: 'Advance with exception?', body: `<p>${open.length ? `${open.length} task(s) in <b>${esc(l)}</b> are not done: ${open.map(t => esc(t.t)).join(', ')}.` : ''} ${bl.length ? `The project has ${bl.length} open blocker(s).` : ''}</p>${canApprove() || ['ops', 'ops_manager'].includes(cloud.role) ? '<label class="f">Reason (recorded in history)<textarea class="inp" id="excReason"></textarea></label>' : '<p class="small muted">Only Operations, Finance or Admin can authorize exceptions.</p>'}`, foot: `<button class="btn" data-dismiss>Cancel</button>${canApprove() || ['ops', 'ops_manager'].includes(cloud.role) ? '<button class="btn primary" id="excGo">Advance with exception</button>' : ''}`, onMount(bg, close) { const b = $('#excGo', bg); if (b) b.onclick = () => { const r = $('#excReason', bg).value.trim(); if (!r) { toast('A reason is required'); return; } close(); go(r); }; } });
   },
@@ -4969,7 +4969,7 @@ Object.assign(INPUT, {
 const ITEM_GROUPS = [['equipment', 'Equipment'], ['adders', 'Adders'], ['materials', 'Materials'], ['services', 'Labor & services']];
 function itemGroup(it) {
   if (it.group) return it.group;
-  const p = (it.pbId && db.pricebook.find(x => x.id === it.pbId)) || db.pricebook.find(x => x.name === it.name);
+  const p = (it.pbId && db.pricebook?.find(x => x.id === it.pbId)) || db.pricebook?.find(x => x.name === it.name);
   const cat = it.cat || (p && p.category) || '', unit = it.unit || (p && p.unit) || '';
   if (/adder/i.test(cat)) return 'adders';
   if ((p && p.manufacturer) || /unit|handler|cassette|console|duct|condenser/i.test(cat) || /heat pump|inverter|battery|module|panels?\b|system/i.test(it.name)) return 'equipment';
@@ -9586,7 +9586,7 @@ function jobItemsTable(j, editable) {
   const old = _jobV3(id), gi = old.indexOf('<div class="grid g-2-1">'), tpl = document.createElement('template'); tpl.innerHTML = gi > 0 ? old.slice(gi) : '';
   tpl.content.querySelectorAll('.card').forEach(cd => { const h = cd.querySelector('.card-h h3'); if (h && /^(Job line items|Notes|Customer & location)$/.test(h.textContent.trim())) cd.remove(); });
   const extra = tpl.innerHTML; let moreOpen = true; try { moreOpen = localStorage.getItem('tasquill.jdMore') !== '0'; } catch (e) { moreOpen = true; }
-  return jobHeader(j) + projTabs(j, tab) + stageOverview(j) + jobDetailBody(j) + `<details class="card mt jd-more" ${moreOpen ? 'open' : ''}><summary class="card-h"><h3>Project stages, checklist, photos and permits</h3>${ico('chev')}</summary><div class="card-b">${projProgress(j)}${projSummary(j)}${extra}</div></details>`;
+  return jobHeader(j) + projTabs(j, tab) + stageOverview(j) + fieldLedger(j) + jobDetailBody(j) + `<details class="card mt jd-more" ${moreOpen ? 'open' : ''}><summary class="card-h"><h3>Project stages, checklist, photos and permits</h3>${ico('chev')}</summary><div class="card-b">${projProgress(j)}${projSummary(j)}${extra}</div></details>`;
 }; }
 Object.assign(ACT, {
   jobStep: el => {
@@ -11357,10 +11357,11 @@ ACT.followAssign=el=>{
     else if((cur.key.startsWith('permit:')&&!serverFollow())||!createFollow(cur,person)){toast('Check existing tasks first');return false;}
   }});
 };
-const ccSections=[['today','Today','checkSquare'],['cash','Cash flow','chart'],['billing','Billing','dollar'],['projects','Projects','briefcase'],['capacity','Capacity','team'],['follow','Follow-ups','checkSquare']];
+const ccSections=[['today','Today','checkSquare'],['operations','Operations','briefcase'],['cash','Cash flow','chart'],['billing','Billing','dollar'],['projects','Projects','briefcase'],['capacity','Capacity','team'],['follow','Follow-ups','checkSquare']];
 function ccSwitch(key){
   if(!canMoney()||!ccSections.some(([k])=>k===key))return;
   state.filters.ccSection=key;
+  if(key==='operations'){const panel=$('#cc-panel-operations');if(panel)panel.innerHTML=operationsDesk()}
   if(key==='follow'){const panel=$('#cc-panel-follow');if(panel)panel.innerHTML=followPanel();}
   $$('.ccDesk [data-cc-panel]').forEach(p=>p.hidden=p.dataset.ccPanel!==key);
   $$('.ccDesk [data-act="ccSwitch"]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.k===key)));
@@ -11407,6 +11408,7 @@ ROUTES.command = () => {
     ${T.map((d, i) => `<div class="cc-dec"><div class="cc-n">${i + 1}</div><div class="cc-body"><div class="b">${esc(d.title)}</div><div class="small muted">${esc(d.sub)}</div><div class="small cc-meta"><span class="pill ${d.kind === 'Cash' || d.kind === 'Margin' ? 'bad' : d.kind === 'Approval' ? 'warn' : 'info'}">${d.kind}</span> <b>${money(d.amt)}</b> · owner ${esc(d.owner)} · due ${fDate(parseLocal(d.due))}</div></div><div class="cc-act">${d.act}</div></div>`).join('') || '<div class="muted">Nothing urgent. ✓</div>'}
   </div></div>
   </section>
+  ${section('operations')}${current==='operations'?operationsDesk():''}</section>
   ${section('cash')}<div class="card mb" id="cc-cash"><div class="card-h"><h3>Company cash · 13 weeks</h3><div class="row">
     <label class="check small"><input type="checkbox" data-act-input="ccAdv" ${adverse ? 'checked' : ''}> Adverse scenario <span class="muted">(financier pays 14 d late · materials +5%)</span></label>
     ${priv ? `<button class="btn sm" data-act="ccOpening">Opening balance</button><button class="btn sm" data-act="ccEntry">＋ Planned in/out</button>` : ''}</div></div>
@@ -14401,13 +14403,15 @@ function crewSubmitOK(j){
 ACT.crewFinish=el=>{
   const j=crewJob(el.dataset.id),techId=cloud.techId;
   if(!j||!crewSubmitOK(j))return;
-  form({title:'Submit work for review',saveLabel:'Send to office',fields:[
+  form({title:'Complete assigned work',saveLabel:'Send to office',fields:[
     {type:'html',html:'<p class="f full">Confirm your assigned work is finished. The office will review it before closing the project.</p>'},
+    {type:'html',html:fieldChecks(j).map(x=>'<label class="check f full"><input type="checkbox" data-verify> '+esc(x)+'</label>').join('')},
     {k:'message',type:'textarea',label:'Completion notes',required:true,full:true}
-  ],onSave(v){
+  ],onSave(v,bg){
+    if(bg.querySelector('[data-verify]:not(:checked)')){toast('Complete the checklist before submitting');return false}
     if(techId!==cloud.techId||crewJob(j.id)!==j||!crewSubmitOK(j)){toast('Assignment or photo status changed. Reopen the project.');return false}
     j.crewReview={state:'sent',at:iso(new Date()),techId,message:v.message};
-    crewUpdate(j,'Ready for review · '+v.message);toast('Submitted for office review');
+    crewUpdate(j,'Checklist confirmed · '+fieldChecks(j).join(' / ')+' · Ready for review · '+v.message);toast('Submitted for office review');
   }});
 };
 function crewOffice(j){
@@ -14415,7 +14419,7 @@ function crewOffice(j){
   return `<section class="card mt"><div class="card-h"><h3>Crew instructions</h3></div><div class="card-b">
   <p class="small muted">Visible to assigned contractors with project access. Keep private information in Private notes.</p>
   ${edit?`<textarea class="inp" rows="3" aria-label="Crew instructions" data-act-input="crewBrief" data-id="${esc(j.id)}">${esc(j.crewBrief||'')}</textarea>`:`<p>${esc(j.crewBrief||'—')}</p>`}
-  ${review?`<div class="crewNotice"><b>${review.state==='sent'?'Submitted for review':review.state==='accepted'?'Field work accepted':'Corrections requested'} · ${esc(fDT(review.at))}</b><p>${esc(review.message)}</p>
+  ${requestBox(j,true)}${review?`<div class="crewNotice"><b>${review.state==='sent'?'Submitted for review':review.state==='accepted'?'Field work accepted':'Corrections requested'} · ${esc(fDT(review.at))}</b><p>${esc(review.message)}</p>
   ${review.state==='sent'&&edit?`<button class="btn sm" data-act="crewAccept" data-id="${esc(j.id)}">Accept field work</button> <button class="btn sm" data-act="crewReturn" data-id="${esc(j.id)}">Request corrections</button>`:''}</div>`:''}
   <details><summary>Field updates</summary>${(j.history||[]).filter(h=>h.crewId).map(h=>`<p class="small">${esc(fDT(h.ts))} · ${esc(techName(h.crewId)||h.by)}<br>${esc(h.text)}</p>`).join('')||'No updates yet.'}</details></div></section>`;
 }
@@ -14460,7 +14464,7 @@ function crewCard(j,detail){
   ${addr?`<a class="workMap" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}" target="_blank" rel="noopener noreferrer">${ico('pin')}${esc(addr)} ↗</a>`:''}
   ${projects&&returned?`<div class="crewNotice"><b>Corrections requested</b><p>${esc(j.crewReview.message)}</p></div>`:''}
   ${projects&&j.crewBrief?`<section class="crewNotice"><b>Instructions from the office</b><p>${esc(j.crewBrief)}</p></section>`:''}
-  ${photos?`<section class="workProgress"><div class="workLine"><b>Required photos</b><span>${p.done} of ${p.total}</span></div>
+  ${projects&&detail?fieldKit(j):""}${photos?`<section class="workProgress"><div class="workLine"><b>Required photos</b><span>${p.done} of ${p.total}</span></div>
     ${p.total?`<progress aria-label="Required photos" max="${p.total}" value="${p.done}"></progress>`:''}
     ${p.pending?`<button class="btn sm" data-act="uqRetry">${p.pending} pending · Retry upload</button>`:''}
     ${detail?`${photoPacksFor(j).length>1?photoPackTabs(j,pack):''}
@@ -14470,7 +14474,7 @@ function crewCard(j,detail){
       return active?photo(q.id,label):`<p>${esc(label)}</p>`}).join('')}</details>
     ${active?`<div class="crewActions">${photo('extra-shot','Extra photo')}${photo('extra-shot','From gallery',true)}</div>`:''}`:''}</section>`:''}
   ${detail?`${projects?`<section class="crewActions">${active?`<button class="btn" data-act="fieldNote" data-id="${id}">Add note</button>`:''}
-    ${active&&!sent&&!accepted?`<button class="btn primary" data-act="crewFinish" data-id="${id}" ${missing?'disabled':''}>Submit for review</button>`:''}</section>
+    ${active&&!sent&&!accepted?`<button class="btn primary" data-act="crewFinish" data-id="${id}" ${missing?'disabled':''}>${serviceVisit(j)||j.jobTypes?.includes("Site survey")?"Complete work":"Complete installation"}</button>`:''}</section>
     ${accepted?'<p class="small">Office accepted your field work.</p>':sent?'<p class="small">Work submitted. Waiting for office review.</p>':active&&missing?`<p class="small muted">${photos?'Finish required photos and uploads before submitting.':'Ask the office to review outstanding photo requirements.'}</p>`:''}
     <details><summary>My updates</summary>${(j.history||[]).filter(h=>h.crewId===cloud.techId).map(h=>`<p class="small">${esc(fDT(h.ts))} · ${esc(h.text)}</p>`).join('')||'No updates yet.'}</details>`:''}`:
     `<div class="crewActions"><a class="btn primary" href="${link}">${projects?'Open project':'Open photos'} →</a>${projects&&active?`<button class="btn" data-act="fieldNote" data-id="${id}">Add note</button>`:''}</div>`}
@@ -14609,7 +14613,7 @@ ACT.hsReview=()=>{
   const options=keys=>keys.map(k=>'<option value="'+esc(k)+'">'+esc(k)+'</option>').join('');
   modal({title:'HubSpot review',wide:true,body:`
     <p class="small muted">All services · ${rows.length} imported deals · ${rows.filter(r=>r.j).length} linked to a project · ${rows.filter(r=>!r.l.owner).length} without a Tasquill owner</p>
-    <details class="card card-b mb"><summary style="cursor:pointer"><b>Compare a HubSpot export</b></summary>
+    ${hsIntegrity(rows)}<details class="card card-b mb"><summary style="cursor:pointer"><b>Compare a HubSpot export</b></summary>
     <p class="small">Choose the matching export type. Checks Record IDs locally without uploading files or changing records. Merged contacts may have a different ID.</p>
     <select class="inp" id="hsKind" aria-label="Export type"><option value="deal">Deals</option><option value="contact">Contacts</option></select>
     <input class="inp" id="hsInput" aria-label="HubSpot CSV" type="file" accept=".csv,text/csv"><div class="small mt" id="hsDiff" aria-live="polite"></div></details>
@@ -14644,6 +14648,19 @@ ACT.hsReview=()=>{
         try{
           const data=await file.text();if(get('Input').files[0]!==file||!hsReviewAllowed())return;
           const r=hsCompare(data,kind);
+          if(kind==='contact'&&r.missing.length&&marketingAccess()){
+            const scope=audienceScope(),left=new Set(r.missing);let after='';
+            do{
+              if(scope!==audienceScope()||!out.isConnected||get('Input').files[0]!==file)return;
+              out.textContent='Checking Marketing Contacts · '+left.size+' IDs remaining';
+              const page=await hubspotCall('marketing_page',{after});
+              for(const row of page.records)left.delete(String(row.hs_id));
+              if(page.next&&page.next===after)throw Error('Marketing pagination stalled. Try again.');
+              after=page.next;
+            }while(after&&left.size);
+            if(scope!==audienceScope()||!out.isConnected||get('Input').files[0]!==file)return;
+            r.matched+=r.missing.length-left.size;r.missing=[...left];
+          }
           out.textContent=`${r.matched} matched · ${r.missing.length} unmatched · ${r.duplicates} repeated IDs · ${r.invalid} invalid rows`;
           if(r.missing.length){
             const b=document.createElement('button');b.className='btn sm';b.textContent='Download unmatched IDs';
@@ -14702,6 +14719,137 @@ ACT.deskBulk=el=>{
  sel.forEach(r=>r.notes=[r.notes,msg].filter(Boolean).join('\n'));save();close();render();toast('Note added · '+sel.length)};
  }});
 };
+
+
+// Field requests use the existing shared project history, never a purchase order.
+function fieldChecks(j){
+ const k=serviceBucket(j);
+ const items={solar:'Record installed equipment and serial numbers',roofing:'Document decking, flashing and final cleanup',hvac:'Record equipment models and startup results',electrical:'Document equipment labels and completed electrical scope'};
+ const scope=j.jobTypes?.length===1&&j.jobTypes[0]==='Site survey'?['Record site measurements and access limitations']:
+ serviceVisit(j)||j.workflowTemplate==='service-repair'?['Document findings and service performed']:
+ (k==='combined'?['roofing','solar']:[k]).map(x=>items[x]).filter(Boolean);
+ return ['Confirm assigned scope and office instructions',...scope,'Document exceptions and leave the site clean'];
+}
+function crewTickets(j){
+ const rows=j.history||[],done=new Set(rows.filter(h=>h.resolves&&!h.crewId).map(h=>h.resolves));
+ return rows.filter(h=>h.crewId&&h.requestId&&['issue','supplies'].includes(h.requestType)&&!done.has(h.requestId));
+}
+function requestBox(j,office){
+ const open=crewTickets(j);
+ return open.length?'<div class="crewNotice"><b>Open field requests · '+open.length+'</b>'+open.map(h=>'<p>'+esc(h.text)+'<br><small>'+esc(fDT(h.ts))+'</small> '+(office&&canPlanStage(j)?'<button class="btn sm" data-act="resolveField" data-id="'+esc(j.id)+'" data-ticket="'+esc(h.requestId)+'">Resolve</button>':'')+'</p>').join('')+'</div>':'';
+}
+ACT.resolveField=el=>{
+ const j=crewManager(el.dataset.id),id=el.dataset.ticket;if(!j)return;
+ form({title:'Resolve field request',fields:[{k:'reply',label:'Resolution visible to crew',required:true,full:true}],onSave(v){
+ if(crewManager(j.id)!==j||!crewTickets(j).some(h=>h.requestId===id))return false;
+ j.history.unshift({ts:iso(new Date()),by:me(),text:'Resolved · '+v.reply,resolves:id})}});
+};
+ACT.askOffice=el=>{
+ const j=crewJob(el.dataset.id),tech=cloud.techId,material=el.dataset.type==='supplies';
+ if(!j||!crewActive(j))return;
+ const title=material?'Request materials':'Report an issue';
+ form({title,saveLabel:'Post to project',fields:[
+ {k:'message',type:'textarea',label:material?'Item, quantity and delivery location':'What happened and what is blocked?',full:true,required:true},
+ {k:'need',label:material?'Needed by':'Follow up by',type:'date'},
+ {type:'html',html:'<p class="small muted f full">Visible to the office and assigned crew. No order is placed. For urgent issues call the office directly.</p>'}
+ ],onSave(v){
+ if(tech!==cloud.techId||crewJob(j.id)!==j||!crewActive(j))return false;
+ const text=title+' · '+v.message+(v.need?' · By '+v.need:'');
+ if(crewTickets(j).some(h=>h.text===text&&h.crewId===tech)){toast('Request already open');return false}
+ crewUpdate(j,text);Object.assign(j.history[0],{requestId:uid(),requestType:material?'supplies':'issue',need:v.need});
+ }});
+};
+function fieldKit(j){
+ const rows=(j.items||[]).filter(i=>i&&['materials','equipment'].includes(itemGroup(i))&&i.name);
+ const id=esc(j.id);
+ return '<section class="fieldKit"><details><summary>Planned materials · '+rows.length+'</summary>'+
+ (rows.map(i=>'<p>'+esc(i.name)+' · '+esc([i.qty,i.unit].filter(x=>x!=null).join(' '))+'</p>').join('')||'<p>Materials not listed. Confirm with the office.</p>')+
+ '</details><details><summary>Completion checklist</summary><ol>'+fieldChecks(j).map(x=>'<li>'+esc(x)+'</li>').join('')+'</ol></details>'+
+ requestBox(j,false)+(j.history||[]).filter(h=>h.resolves).slice(0,3).map(h=>'<p class="small">'+esc(h.text)+'</p>').join('')+
+ (crewActive(j)?'<div class="crewActions"><button class="btn" data-act="askOffice" data-id="'+id+'" data-type="supplies">Request materials</button><button class="btn" data-act="askOffice" data-id="'+id+'" data-type="issue">Report issue</button></div>':'')+'</section>';
+}
+
+function fieldLedger(j){
+ if(!canRates())return '';
+ const f=finOf(j),p=dealPayments(j),margin=priceRules(),known=f.revenue>0;
+ const risk=known&&f.pct*100<margin.min;
+ const row=(key,value)=>'<div class="workLine"><span>'+esc(key)+'</span><b>'+money2(value)+'</b></div>';
+ const gross=f.revenue-f.actual;
+ return '<details class="card card-b mb fieldLedger"><summary>Project finances · '+(known?money2(f.gross)+' projected gross · '+pct2(f.pct):'Set contract amount')+(risk?' · Below '+num(margin.min)+'% minimum':'')+'</summary>'+
+ '<div class="grid g2 mt"><section><h4>Contract & collection</h4>'+row('Contract + approved changes',f.revenue)+row('Collected incl. tax',f.collected)+row('Outstanding invoices',f.ar)+row('Unbilled before tax',f.unbilled)+
+ '<h4>Gross profit</h4>'+row('Recorded costs',f.actual)+row('Contract less recorded costs',gross)+row('Committed & estimated remaining',f.committed+f.remaining)+row('Projected gross',f.gross)+'</section>'+
+ '<section><h4>Recorded payments</h4>'+row('Materials',p.material)+row('Contractors',p.contractor)+row('Permits & inspections',p.permits+p.inspections)+row('Commissions',p.commission)+row('Other costs',p.other)+row('Total paid',p.total)+row('Unpaid bills & direct costs',sumBy(billLines(j).filter(x=>!x.bill.paidAt),x=>x.amount)+sumBy(j.fin.costs.filter(x=>!x.paid),x=>x.amount))+row('Open commissions',f.commOpen)+'</section></div>'+
+ '<p class="small muted">Gross figures exclude overhead. Recorded costs include labor. Open orders and unrecorded work may change the result.</p></details>';
+}
+function opsStageQueue(who){
+ if(!routeAllowed('job')||compactRole()||!crewPlanning())return '';
+ const jobs=db.jobs.filter(j=>!j.archived&&crewActive(j)&&divOK(j)).map(projInit);
+ const rows=[];
+ for(const j of jobs){
+ const k=j.ops.stage;if(!k||stageIdx(j)<0)continue;
+ const s=stageStatus(j,k);
+ for(const t of s.left){
+ const owner=t.owner||s.owner;
+ if(who==='all'||who===owner||who==='none'&&!owner)rows.push({j,k,t,owner,due:s.due});
+ }}
+ if(!rows.length)return '';
+ return '<details class="card card-b mb fieldLedger"><summary>Current project tasks · '+rows.length+'</summary><p class="small muted">Live project checklists · update the original item here. Separate from general tasks.</p><div class="fieldRoll">'+
+ rows.sort((a,b)=>(a.due||'z').localeCompare(b.due||'z')).map(({j,k,t,owner,due})=>'<div class="fieldRow">'+(canPlanStage(j)?'<input aria-label="Mark complete" type="checkbox" data-act-input="opsTask" data-id="'+esc(j.id)+'" data-s="'+esc(k)+'" data-t="'+esc(t.id)+'">':'')+
+ '<div><a href="#/job/'+encodeURIComponent(j.id)+'">'+esc(j.number+' · '+stageLabel(j,k))+'</a><br>'+esc(t.t)+'<br><small>'+esc(techName(owner)||'Assign owner')+' · '+esc(due||'Set deadline')+'</small></div>'+(canPlanStage(j)?'<button class="btn sm" data-act="stagePlan" data-id="'+esc(j.id)+'" data-s="'+esc(k)+'">Plan</button>':'')+'</div>').join('')+'</div></details>';
+}
+function operationsDesk(){
+ const jobs=ccJobs().filter(j=>!j.archived&&crewActive(j)).map(projectSnapshot);
+ const today=ymd(new Date()),until=ymd(addDays(new Date(),7)),groups=[];
+ function add(name,rows,open=false){
+ groups.push('<details class="card card-b mb fieldLedger" '+(open&&rows.length?'open':'')+'><summary>'+name+' · '+rows.length+'</summary><div class="fieldRoll">'+(rows.map(([href,title,info])=>'<a class="fieldRow" href="'+esc(href)+'"><div><b>'+esc(title)+'</b><br><small>'+esc(info)+'</small></div>→</a>').join('')||'<p class="muted">All clear</p>')+'</div></details>');
+ }
+ const line=({j,s},msg)=>['#/job/'+encodeURIComponent(j.id),[j.number,cust(j.customerId).name].filter(Boolean).join(' · '),[msg,techName(s.owner)||'Unassigned',s.due].filter(Boolean).join(' · ')];
+ add('Field issues & materials',jobs.flatMap(r=>crewTickets(r.j).map(h=>line(r,h.text))),true);
+ add('Awaiting office review',jobs.filter(r=>r.review).map(r=>line(r,r.j.crewReview.message)),true);
+ add('Blocked or overdue',jobs.filter(r=>r.blocked||r.late).map(r=>line(r,r.next)),true);
+ add('Schedule or assign crew',jobs.filter(r=>r.unplanned||r.noCrew).map(r=>line(r,r.next)));
+ add('Upcoming visits · 7 days',jobs.filter(r=>r.j.start&&ymd(new Date(r.j.start))>=today&&ymd(new Date(r.j.start))<=until).sort((a,b)=>String(a.j.start).localeCompare(String(b.j.start))).map(r=>line(r,fDT(r.j.start)+' · '+r.crew.join(', '))));
+ const ids=new Set(jobs.map(r=>r.j.id));
+ if(routeAllowed('permits'))add('Open permits & inspections',db.permits.filter(p=>ids.has(p.jobId)&&!p.archived&&p.status!=='passed').map(p=>['#/permits',p.type+' · '+(p.jurisdiction||p.number||''),[PERMIT_ST[p.status]?.[0]||p.status,byId('jobs',p.jobId)?.number].join(' · ')]));
+ if(canRates())add('Projected margin below minimum',jobs.filter(r=>{const f=finOf(r.j);return f.revenue>0&&f.pct*100<priceRules().min}).map(r=>line(r,pct2(finOf(r.j).pct)+' projected gross')));
+ if(routeAllowed('tasks'))add('Overdue general tasks · company',db.tasks.filter(t=>!t.done&&!t.archived&&t.due&&t.due<today&&t.link?.kind!=='lead').sort((a,b)=>a.due.localeCompare(b.due)).map(t=>['#/tasks',t.title,t.due+' · '+(techName(t.assignee)||'Unassigned')]));
+ if(canRates()){
+ const due=x=>x.due&&x.due<=until;
+ add('Receivables · overdue or due in 7 days · company',db.invoices.filter(i=>due(i)&&!i.archived&&!['draft','void'].includes(i.status)&&invBal(i)>.009).map(i=>['#/invoice/'+encodeURIComponent(i.id),i.number+' · '+money2(invBal(i)),i.due+(i.disputed?' · Disputed':'')]));
+ add('Payables · overdue or due in 7 days · company',apRows().filter(x=>due(x)&&x.bal>.009).map(x=>['#/accounting',x.vendor+' · '+money2(x.bal),x.due]));
+ }
+ return '<h3>Operations · '+jobs.length+' active projects</h3><p class="small muted">Projects follow the service filter. Company queues cover all services.</p><div class="grid g2">'+groups.join('')+'</div>';
+}
+
+function addStageEvidence(j,k){
+ const code=k.replace(/^roof_/,'');
+ const names={visit:'Survey photos and site notes',assessment:'Assessment report',design:'Approved design and equipment specifications',program:'Program eligibility record if applicable',permits:'Required permits or exemption record',procurement:'Delivery receipt and equipment list',install:'Installation photos and scope sign-off',inspection:'Inspection report or site evidence',commissioning:'Commissioning report',pto:'Utility authorization',docs:'Handoff package',handoff:'Customer handoff record',decking:'Decking condition photos',cleanup:'Completion photos',measure:'Measurement report',tearoff:'Tear-off photos',schedule:'Schedule and material list',repair:'Service report',maintenance:'Service report',diagnosis:'Diagnostic findings',authorization:'Work authorization'};
+ const task='Verify document · '+(names[code]||'Stage completion record');
+ const tasks=j.ops.tasks[k];
+ if(!tasks.some(t=>t.t===task))tasks.push({id:uid(),t:task,done:false,pack:'evidence'});
+}
+function planTransition(j,k,next,commit){
+ if(!next||!canPlanStage(j)||!nxIntake())return commit();
+ const plan=stageStatus(j,next),previous=stageStatus(j,k);
+ function finish(owner,due){
+ if(byId('jobs',j.id)!==j||j.ops.stage!==k||!canPlanStage(j)||!followOwner(owner)||!due){toast('Check current stage, owner and deadline');return false}
+ if(!setStagePlan(j,next,{owner,due}))return false;
+ addStageEvidence(j,next);commit();
+ }
+ if(plan.owner&&followOwner(plan.owner)&&plan.due)return finish(plan.owner,plan.due);
+ form({title:'Next stage · '+esc(stageLabel(j,next)),saveLabel:'Assign & advance',fields:[
+ {k:'owner',label:'Responsible team member',required:true,type:'select',options:techOptions().filter(([id])=>!id||followOwner(id)),value:plan.owner||previous.owner||''},
+ {k:'due',label:'Stage deadline',required:true,type:'date',value:plan.due||''},
+ {type:'html',html:'<p class="f full muted">The stage checklist and document check will appear in Operations → Tasks. These are internal assignments.</p>'}],
+ onSave:v=>finish(v.owner,v.due)});
+}
+function hsIntegrity(rows){
+ const tally=fn=>rows.filter(fn).length;
+ const links=new Map();
+ for(const r of rows)if(r.j)links.set(r.j.id,(links.get(r.j.id)||0)+1);
+ const cards=[['Check customer',tally(r=>r.missing)],['Broken project reference',tally(r=>r.l.jobId&&!db.jobs.some(j=>j.id===r.l.jobId))],['Customer mismatch',tally(r=>r.j&&r.j.customerId!==r.l.customerId)],['Projects with multiple deals',[...links.values()].filter(n=>n>1).length],['No notes visible',tally(r=>!r.l.notes&&!r.l.history?.some(h=>h.by!=='HubSpot import'&&h.text))],['No stage match',tally(r=>!PIPELINES[leadPipe(r.l)]?.stages.some(s=>s[0]===r.l.stage))]];
+ return '<details class="card card-b mb fieldLedger"><summary>Association & history checks</summary>'+cards.map(([label,n])=>'<div class="workLine">'+label+'<b>'+n+'</b></div>').join('')+'<p class="muted small">Local checks only. An empty history does not prove a missing note. Attachments and original associations require comparison with HubSpot.</p></details>';
+}
 
 boot();
 })();
