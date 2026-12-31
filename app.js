@@ -14573,8 +14573,14 @@ function compactPage(route,id){
     '<div class="grid g3 compactCards">'+(list.map(r=>myWorkCard(r,detail)).join('')||'<div class="card card-b">No assignments yet. New work will appear here.</div>')+'</div></section>';
 }
 
+function hsDealKey(l){
+ const native=String(l.id||'').match(/^hs-d-(\d+)$/);
+ if(native)return native[1];
+ const linked=String(l.hubspotId||'');
+ return /^\d+$/.test(linked)?linked:'';
+}
 function hsDeals(){
-  return db.leads.filter(l=>/^hs-d-\d+$/.test(l.id));
+ return db.leads.filter(l=>hsDealKey(l));
 }
 function hsReviewAllowed(){return cloud.on&&canAdmin()&&routeAllowed('jobs')&&routeAllowed('deal')}
 function hsReviewRows(){
@@ -14588,7 +14594,7 @@ function hsReviewRows(){
     const candidate=!closed&&!j&&(ops.includes(l.pipeline)||l.stage==='won'||/\b(contract signed|closed won|install scheduled)\b/i.test(stage));
     const conflict=!!(l.jobId||db.leads.some(x=>x.id!==l.id&&x.customerId===l.customerId&&!x.archived&&ops.includes(x.pipeline)&&!CLOSED.includes(x.stage))||db.jobs.some(x=>x.leadId===l.id||x.customerId===l.customerId)||l.estimateId&&db.estimates.some(e=>e.id===l.estimateId&&(e.jobId||e.status!=='approved')));
     const status=j?'Linked':closed?'Closed / inactive':missing?'Check contact':conflict?'Check links':candidate?'Review for scheduling':'Sales';
-    const search=[c?.name,l.title,l.id,l.ownerName,stage,pipe].join(' ').toLowerCase();
+    const search=[c?.name,l.title,l.id,hsDealKey(l),l.hubspotOwnerName,l.ownerName,stage,pipe].join(' ').toLowerCase();
     return {l,j,c,stage,pipe,status,search,missing};
   });
 }
@@ -14596,7 +14602,7 @@ function hsCompare(text,kind){
   const [header,...rows]=csvParse(text.replace(/^\uFEFF/,''));
   const deal=kind==='deal',idx=header?.findIndex(h=>(deal?/^(record id|deal id|hs_object_id|id de registro|id del negocio)$/i:/^(record id|contact id|hs_object_id|id de registro|id del contacto)$/i).test(h.trim()));
   if(!(idx>=0)||!rows.length)throw Error('Use a HubSpot CSV with a Record ID column and at least one row.');
-  const existing=new Set(deal?hsDeals().map(l=>l.id.slice(5)):db.customers.flatMap(c=>[String(c.id).match(/^hs-c-(\d+)$/)?.[1],String(c.hubspotId).match(/^c(\d+)$/)?.[1]]).filter(Boolean));
+  const existing=new Set(deal?hsDeals().map(hsDealKey):db.customers.flatMap(c=>[String(c.id).match(/^hs-c-(\d+)$/)?.[1],String(c.hubspotId).match(/^c(\d+)$/)?.[1]]).filter(Boolean));
   const ids=new Set();let invalid=0,duplicates=0;
   for(const row of rows){
     const id=String(row[idx]||'').trim();
@@ -14612,7 +14618,7 @@ ACT.hsReview=()=>{
   const rows=hsReviewRows(),pipes=[...new Set(rows.map(r=>r.pipe))].sort();
   const options=keys=>keys.map(k=>'<option value="'+esc(k)+'">'+esc(k)+'</option>').join('');
   modal({title:'HubSpot review',wide:true,body:`
-    <p class="small muted">All services · ${rows.length} imported deals · ${rows.filter(r=>r.j).length} linked to a project · ${rows.filter(r=>!r.l.owner).length} without a Tasquill owner</p>
+    <p class="small muted">All services · ${new Set(rows.map(r=>hsDealKey(r.l))).size} HubSpot deals · ${rows.filter(r=>!r.l.id.startsWith("hs-d-")).length} linked from other sources · ${rows.filter(r=>r.j).length} linked to a project · ${rows.filter(r=>!r.l.owner).length} without a Tasquill owner</p>
     ${hsIntegrity(rows)}<details class="card card-b mb"><summary style="cursor:pointer"><b>Compare a HubSpot export</b></summary>
     <p class="small">Choose the matching export type. Checks Record IDs locally without uploading files or changing records. Merged contacts may have a different ID.</p>
     <select class="inp" id="hsKind" aria-label="Export type"><option value="deal">Deals</option><option value="contact">Contacts</option></select>
@@ -14629,7 +14635,7 @@ ACT.hsReview=()=>{
         const shown=rows.filter(r=>(k==='All deals'||r.status===k||k==='Unassigned'&&!r.l.owner)&&(!p||r.pipe===p)&&r.search.includes(q));
         get('Results').innerHTML=`<div class="pjLine"><b>${shown.length} matches</b><div><button class="btn sm" id="hsPrev" ${page?'':'disabled'}>Previous</button> <button class="btn sm" id="hsNext" ${(page+1)*20>=shown.length?'disabled':''}>Next</button></div></div>`+
         shown.slice(page*20,page*20+20).map(({l,j,c,stage,pipe,status})=>`<div class="list-item" style="flex-wrap:wrap"><div style="flex:1;min-width:165px;overflow-wrap:anywhere"><b>${esc(c?.name||l.title||l.id)}</b>
-        <div class="small">${esc(pipe)} · ${esc(stage)}</div><div class="small muted">${esc(status)} · HubSpot #${esc(l.id.slice(5))} · Original owner: ${esc(l.ownerName||'Unknown')}</div></div>
+        <div class="small">${esc(pipe)} · ${esc(stage)}</div><div class="small muted">${esc(status)} · HubSpot #${esc(hsDealKey(l))} · Original owner: ${esc(l.hubspotOwnerName||l.ownerName||'Unknown')}</div></div>
         <a class="btn sm" href="#/deal/${esc(l.id)}">Deal</a>
         ${j?'<a class="btn sm" href="#/job/'+esc(j.id)+'">Project</a>':status==='Review for scheduling'&&canScheduleDeal()?'<button class="btn primary sm" data-schedule="'+esc(l.id)+'">Schedule</button>':''}</div>`).join('');
         get('Prev').onclick=()=>{page--;draw()};get('Next').onclick=()=>{page++;draw()};
