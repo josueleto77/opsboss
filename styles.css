@@ -2135,3 +2135,29 @@ body :is(.btn.primary,.create-btn,.btn.on,.tk-tab.on,.btn.active) :is(.ico,.ic,[
 .fieldRoll{max-height:45vh;overflow:auto}
 .fieldLedger[open] summary{color:var(--brand)}
 @media(max-width:680px){.fieldLedger .grid,#cc-panel-operations .grid{grid-template-columns:minmax(0,1fr)}.fieldLedger .workLine{flex-wrap:wrap}.fieldKit .btn{min-height:44px}}
+
+/* Company workspace: match exact accent, including light brand colors. */
+.sidebar .create-wrap{padding-top:14px}
+:root[style*="--company-accent"]{
+ --solar:var(--company-accent);--roofing:var(--company-accent);--hvac:var(--company-accent);
+ --side-hover:var(--brand-soft);--info:var(--brand-ink);--info-soft:var(--brand-soft)
+}
+:root[style*="--company-accent"] body :is(.bell-n,.cnt,.ch-badge,.badge,.avatar:not(.none),.create-btn,.btn.primary,.fab,#tasAiBtn,#askAiBtn,.ch-av,.tk-count,.pill.brand,.pill.info,.chip.on,.chip.active,.div-dot,.co-logo:not(:has(img))){
+ background:var(--company-accent)!important;color:var(--on-accent)!important;border-color:var(--company-accent)!important
+}
+:root[style*="--company-accent"] body :is(.btn.primary,.create-btn,.fab,#tasAiBtn,#askAiBtn,.badge,.chip.on,.chip.active) :is(svg,.ico,[data-ico]){color:var(--on-accent)!important}
+:root[style*="--company-accent"] body :is(.pill,.chip):not(.bad,.warn,.ok,.brand,.info,.active,.on),
+:root[style*="--company-accent"] #nav a.active,
+:root[style*="--company-accent"] body :is(.btn:not(.primary).on,.btn:not(.primary).active,.tk-row.tk-on,.pv-table tr.sel td,.ch-row.unread){
+ background:var(--brand-soft);border-color:var(--brand-line);color:var(--brand-ink)
+}
+:root[style*="--company-accent"] body :is(input[type=checkbox],input[type=radio],input[type=range],progress){accent-color:var(--company-accent)!important}
+:root[style*="--company-accent"] body :is(.tab.on,.tk-tab.on,[aria-selected=true],.nav-g.has-active>summary){border-color:var(--company-accent)}
+:root[style*="--company-accent"] body :is(.btn.primary,.create-btn,.fab):hover{box-shadow:0 0 0 3px var(--brand-line)}
+:root[style*="--company-accent"] ::selection{background:var(--company-accent);color:var(--on-accent)}
+.tk-row .tk-done{border-radius:50%;cursor:pointer}
+.tk-row .tk-sel{margin-right:6px}
+.tk-row:hover{background:var(--panel-2)}
+.tk-row .tkMore summary{font-weight:600}
+.tk-row .btn.danger{margin-left:auto}
+@media(max-width:640px){.tk-row{gap:9px;padding:14px 4px}.tk-row>div:first-of-type{flex-basis:calc(100% - 76px)!important}.tk-row :is(.tk-sel,.tk-done){width:21px;height:21px}}
