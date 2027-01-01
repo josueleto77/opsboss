@@ -669,7 +669,7 @@
     const style=document.documentElement?.style;
     if(!style)return;
     const valid=/^#[0-9a-f]{6}$/i.test(value||'');
-    const keys=['--company-accent','--brand','--brand-2','--brand-ink','--brand-soft','--brand-line'];
+    const keys=['--company-accent','--brand','--brand-2','--brand-ink','--brand-soft','--brand-line','--on-accent'];
     if(!valid){keys.forEach(k=>style.removeProperty(k));return;}
     const rgb=value.slice(1).match(/../g).map(x=>parseInt(x,16));
     const luminance=a=>a.reduce((sum,v,i)=>{
@@ -680,7 +680,7 @@
     const mix=(a,t,b)=>hex(a.map(x=>Math.round(x*(1-t)+b*t)));
     let action=rgb;
     while(luminance(action)>.18)action=action.map(x=>Math.floor(x*.94));
-    const colors=[value,hex(action),mix(action,.16,0),'color-mix(in srgb, '+hex(action)+' 64%, var(--text))','color-mix(in srgb, '+value+' 11%, var(--panel))','color-mix(in srgb, '+value+' 36%, var(--panel))'];
+    const colors=[value,hex(action),mix(action,.16,0),'color-mix(in srgb, '+hex(action)+' 64%, var(--text))','color-mix(in srgb, '+value+' 11%, var(--panel))','color-mix(in srgb, '+value+' 36%, var(--panel))',luminance(rgb)>.179?'#000':'#fff'];
     keys.forEach((k,i)=>style.setProperty(k,colors[i]));
   }
   const companyLogo=co=>/^https:\/\/[^\s"'<>]+$/i.test(co.logo||'')?co.logo:'';
