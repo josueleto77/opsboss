@@ -2853,13 +2853,17 @@ function wfEditor(wf) {
 const taskLink = t => { if (!t.link) return t.customerId ? `<a href="#/customer/${t.customerId}">${esc(cust(t.customerId).name)}</a>` : ''; const r = { lead: ['leads', '#/pipeline'], estimate: ['estimates', '#/estimate/'], job: ['jobs', '#/job/'], invoice: ['invoices', '#/invoice/'], plan: ['plans', '#/plans'], customer: ['customers', '#/customer/'] }[t.link.kind]; if (!r) return ''; const rec = byId(r[0], t.link.id); const href = r[1].endsWith('/') ? r[1] + t.link.id : r[1]; return `<a href="${href}">${esc(rec?.number || rec?.title || rec?.name || cust(t.customerId).name)}</a>${t.customerId && t.link.kind !== 'customer' ? ' · ' + esc(cust(t.customerId).name) : ''}`; };
 const taskSel = new Set(); let taskGroups = {};
 function taskQueues(rows,leads){
- const byId=new Map(leads.map(l=>[l.id,l])),buckets={all:rows,ops:[],sales:[],marketing:[],review:[],repeat:[]},groups=new Map();
+ const cutoff=ymd(addDays(new Date(),-90)),byId=new Map(leads.map(l=>[l.id,l])),buckets={legacy:[],all:rows,ops:[],sales:[],marketing:[],review:[],repeat:[]},groups=new Map();
  for(const t of rows){
   const kind=t.link?.kind,id=t.link?.id||t.leadId||t.jobId,l=byId.get(t.leadId||(kind==='lead'?id:null));
   const group=['job','project','permit','inspection','workOrder'].includes(kind)||t.jobId?'ops':
     l&&['marketing','hs_13362984'].includes(l.pipeline)?'marketing':
     l?.jobId?'ops':kind==='estimate'?'sales':l?'sales':'review';
   buckets[group].push(t);
+  if(!t.archived&&!t.done&&t.hubspotId&&kind==='lead'&&l&&!l.jobId&&!t.jobId&&group==='marketing'&&
+    !t.assignee&&/^\d{4}-\d{2}-\d{2}$/.test(t.due)&&t.due<cutoff&&
+    /\b(follow[ -]?up|call|contact|email|sms|text)\b/i.test(t.title||'')&&
+    !/\b(install\w*|permit\w*|payment|contract|inspection|sow|costs?|deposit|pto|invoice|warranty|materials?)\b/i.test(t.title||''))buckets.legacy.push(t);
   if(!t.done&&id&&t.title){
    const key=JSON.stringify([kind|| (t.jobId?'job':'lead'),id,t.title.trim().toLowerCase().replace(/\s+/g,' ')]);
    if(!groups.has(key))groups.set(key,[]);
@@ -2871,11 +2875,11 @@ function taskQueues(rows,leads){
  return {buckets,repeated};
 }
 function queueControls(q,key,today){
- const labels={all:'All tasks',ops:'Operations',marketing:'Marketing',sales:'Deals & estimates',review:'Needs review',repeat:'Possible repeats'};
+ const labels={all:'All tasks',ops:'Operations',marketing:'Marketing',sales:'Deals & estimates',review:'Needs review',repeat:'Possible repeats',legacy:'Old follow-ups'};
  const tabs=Object.entries(labels).map(([k,name])=>'<button class="btn sm'+(key===k?' on':'')+'" aria-pressed="'+(key===k)+'" data-act="filt" data-f="taskQueue" data-v="'+k+'">'+name+' · '+q.buckets[k].length+'</button>').join('');
  const late=q.buckets[key].filter(t=>!t.done&&t.due&&t.due<today);
- const review=key==='repeat'?'<details class="fieldLedger"><summary>'+q.repeated.length+' groups with the same title and linked record</summary><p>Check dates and notes before taking action. These records may represent separate visits.</p><div class="fieldRoll">'+q.repeated.map(g=>'<div class="fieldRow"><div>'+esc(g[0].title)+'<br>'+esc(cust(g[0].customerId)?.name||'')+' <small>'+esc(g[0].link?.id||g[0].leadId||g[0].jobId)+'</small></div><b>×'+g.length+'</b></div>').join('')+'</div></details>':'';
- return '<section class="card card-b mb"><div style="display:flex;gap:8px;flex-wrap:wrap">'+tabs+'</div><p class="small muted">'+late.length+' overdue · '+late.filter(t=>!t.assignee).length+' overdue without an owner · Possible repeats overlap other groups. Select all applies to this list only.</p>'+review+'</section>';
+ const review=key==='legacy'?'<p class="small">Review only · Unassigned HubSpot outreach tasks more than 90 days overdue, linked to marketing leads without a project. Check each history before archiving.</p>':key==='repeat'?'<details class="fieldLedger"><summary>'+q.repeated.length+' groups with the same title and linked record</summary><p>Check dates and notes before taking action. These records may represent separate visits.</p><div class="fieldRoll">'+q.repeated.map(g=>'<div class="fieldRow"><div>'+esc(g[0].title)+'<br>'+esc(cust(g[0].customerId)?.name||'')+' <small>'+esc(g[0].link?.id||g[0].leadId||g[0].jobId)+'</small></div><b>×'+g.length+'</b></div>').join('')+'</div></details>':'';
+ return '<section class="card card-b mb"><div style="display:flex;gap:8px;flex-wrap:wrap">'+tabs+'</div><p class="small muted">'+late.length+' overdue · '+late.filter(t=>!t.assignee).length+' overdue without an owner · Repeats and old follow-ups overlap other groups. Select all applies to this list only.</p>'+review+'</section>';
 }
 function projectMoneyDesk(jobs){
  if(!canRates()||!jobs.length||!routeAllowed('job'))return '';
@@ -14845,6 +14849,30 @@ function opsStageQueue(who){
  rows.sort((a,b)=>(a.due||'z').localeCompare(b.due||'z')).map(({j,k,t,owner,due})=>'<div class="fieldRow">'+(canPlanStage(j)?'<input aria-label="Mark complete" type="checkbox" data-act-input="opsTask" data-id="'+esc(j.id)+'" data-s="'+esc(k)+'" data-t="'+esc(t.id)+'">':'')+
  '<div><a href="#/job/'+encodeURIComponent(j.id)+'">'+esc(j.number+' · '+stageLabel(j,k))+'</a><br>'+esc(t.t)+'<br><small>'+esc(techName(owner)||'Assign owner')+' · '+esc(due||'Set deadline')+'</small></div>'+(canPlanStage(j)?'<button class="btn sm" data-act="stagePlan" data-id="'+esc(j.id)+'" data-s="'+esc(k)+'">Plan</button>':'')+'</div>').join('')+'</div></details>';
 }
+function importReviewPlan(j){
+ const stage=String(j.hsProject?.stageLabel||'').trim().toLowerCase();
+ if(j.hsProject?.hold===true||j.hsProject?.hold==='true'||stage.includes('on hold'))return [4,'Verify release before restarting work'];
+ return ({
+ 'ready for final payment':[0,'Reconcile contract, invoices and receipts before requesting payment'],
+ 'pto request':[1,'Check utility response and outstanding PTO documents'],
+ 'inspections passed':[1,'Verify inspection sign-off and utility submission'],
+ 'inspection scheduled':[1,'Confirm the inspection date and outcome'],
+ 'permits approved':[2,'Confirm permit validity, materials and crew availability'],
+ 'permit submitted':[2,'Check municipal review and corrections'],
+ 'interconnection approved':[2,'Check approval conditions and permit status'],
+ 'interconnection submitted':[2,'Check utility application and outstanding items'],
+ 'contract signed & deposit collected':[3,'Verify contract, deposit record and scope'],
+ 'closed won':[3,'Confirm signed scope and handoff to operations']
+ })[stage]||[3,'Verify current stage against deal history'];
+}
+function importReviewGroups(jobs){
+ const groups=Array.from({length:5},()=>[]);
+ for(const j of jobs){
+  const [i,action]=importReviewPlan(j);
+  groups[i].push(['#/job/'+encodeURIComponent(j.id),j.number+' · '+cust(j.customerId).name,j.hsProject.stageLabel+' · '+action]);
+ }
+ return groups;
+}
 function operationsDesk(){
  const jobs=ccJobs().filter(j=>!j.archived&&crewActive(j)).map(projectSnapshot);
  const today=ymd(new Date()),until=ymd(addDays(new Date(),7)),groups=[];
@@ -14852,7 +14880,11 @@ function operationsDesk(){
  groups.push('<details class="card card-b mb fieldLedger" '+(open&&rows.length?'open':'')+'><summary>'+name+' · '+rows.length+'</summary><div class="fieldRoll">'+(rows.map(([href,title,info])=>'<a class="fieldRow" href="'+esc(href)+'"><div><b>'+esc(title)+'</b><br><small>'+esc(info)+'</small></div>→</a>').join('')||'<p class="muted">All clear</p>')+'</div></details>');
  }
  const line=({j,s},msg)=>['#/job/'+encodeURIComponent(j.id),[j.number,cust(j.customerId).name].filter(Boolean).join(' · '),[msg,techName(s.owner)||'Unassigned',s.due].filter(Boolean).join(' · ')];
- add('Imported projects to review',db.jobs.filter(j=>divOK(j)&&crewActive(j)&&hsPending(j)).map(j=>['#/job/'+encodeURIComponent(j.id),j.number+' · '+cust(j.customerId).name,j.hsProject.stageLabel]));
+ const pending=db.jobs.filter(j=>!j.archived&&divOK(j)&&crewActive(j)&&hsPending(j));
+ if(pending.length&&routeAllowed('job')){
+  const names=['Final payment review','Inspections & PTO','Permits & interconnection','Contract handoff','On hold · do not schedule'];
+  importReviewGroups(pending).forEach((rows,i)=>{if(rows.length)add(names[i],rows,i===0)});
+ }
  add('Next action by project',jobs.map(r=>line(r,r.next)),true);
  add('Missing owner or deadline',jobs.filter(r=>r.noOwner||r.noDeadline).map(r=>line(r,[r.noOwner?'Assign owner':'',r.noDeadline?'Set due date':''].filter(Boolean).join(' · '))));
  add('Field issues & materials',jobs.flatMap(r=>crewTickets(r.j).map(h=>line(r,h.text))),true);
@@ -14910,6 +14942,7 @@ function hsProjectCard(j){
  const linked=l&&routeAllowed('deal');
  return '<section class="card card-b mb"><div class="pjLine"><b>HubSpot · '+esc(h.stageLabel)+'</b><span class="pill">'+esc(h.pipelineName)+'</span></div>'+
  '<p class="small">'+(canMoney()?'Original deal value · '+money2(h.value)+' · ':'')+'#'+esc(h.dealId)+'</p>'+
+ (hsPending(j)&&crewActive(j)?'<p><b>Review next</b> · '+esc(importReviewPlan(j)[1])+'</p>':'')+
  (hsPending(j)?'<p class="small muted">Historical import. No invoice, balance or installation date inferred. Review the scope before starting operations.</p>':'')+
  '<div class="row" style="flex-wrap:wrap">'+(linked?'<a class="btn sm" href="#/deal/'+encodeURIComponent(l.id)+'">Original deal & history</a>':'')+
  (hsPending(j)&&canPlanStage(j)?'<button class="btn primary sm" data-act="hsBegin" data-id="'+esc(j.id)+'">Review & activate workflow</button>':'')+'</div>'+
