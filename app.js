@@ -2687,7 +2687,14 @@ let wfDepth = 0;
 function wfAction(a, wf, kind, rec) {
   if(kind==='lead'&&nxMarketing(rec)&&['task','message'].includes(a.type))return;const now = new Date(), c = wfInfo(kind, rec).c, link = { kind, id: rec.id };
   {
-    if (a.type === 'task') db.tasks.unshift({ id: uid(), title: wfFill(a.title, kind, rec), due: ymd(addDays(now, num(a.days))), assignee: a.tech || (kind === 'job' ? rec.techIds[0] || '' : ''), done: false, customerId: c.id, link, wf: wf.name, createdAt: iso(now) });
+    if (a.type === 'task') {
+      const title=wfFill(a.title,kind,rec),assignee=a.tech||(kind==='job'?rec.techIds?.[0]||'':'');
+      const scoped=kind==='job'&&nxIntake();
+      const stage=scoped?rec.ops?.stage||'':'';
+      const autoKey=scoped?JSON.stringify([wf.id||wf.name,rec.id,stage,String(title).trim().toLowerCase(),assignee,num(a.days)]):null;
+      if(scoped&&(hsPending(rec)||rec.archived||!crewActive(rec)||db.tasks.some(t=>!t.archived&&!t.done&&t.autoKey===autoKey)))return;
+      db.tasks.unshift({id:uid(),title,due:ymd(addDays(now,num(a.days))),assignee,done:false,customerId:c.id,link,wf:wf.name,createdAt:iso(now),...(scoped?{autoKey,workflowStage:stage}:{})});
+    }
     if (a.type === 'message') {
       const t = { id: uid(), type: 'message', channel: a.channel || 'sms', body: wfFill(a.body, kind, rec), title: `${a.channel === 'email' ? 'Send email' : 'Send SMS'} to ${c.name}`, due: ymd(addDays(now, num(a.days))), assignee: '', done: false, customerId: c.id, link, wf: wf.name, createdAt: iso(now) };
       db.tasks.unshift(t);
@@ -2852,6 +2859,29 @@ function wfEditor(wf) {
 /* ───────────── TAREAS ───────────── */
 const taskLink = t => { if (!t.link) return t.customerId ? `<a href="#/customer/${t.customerId}">${esc(cust(t.customerId).name)}</a>` : ''; const r = { lead: ['leads', '#/pipeline'], estimate: ['estimates', '#/estimate/'], job: ['jobs', '#/job/'], invoice: ['invoices', '#/invoice/'], plan: ['plans', '#/plans'], customer: ['customers', '#/customer/'] }[t.link.kind]; if (!r) return ''; const rec = byId(r[0], t.link.id); const href = r[1].endsWith('/') ? r[1] + t.link.id : r[1]; return `<a href="${href}">${esc(rec?.number || rec?.title || rec?.name || cust(t.customerId).name)}</a>${t.customerId && t.link.kind !== 'customer' ? ' · ' + esc(cust(t.customerId).name) : ''}`; };
 const taskSel = new Set(); let taskGroups = {};
+function opsQueueIndex(tasks,leads,jobs){
+ const links=new Map(leads.map(l=>[l.id,l])),projects=new Map(jobs.map(j=>[j.id,j]));
+ const groups={live:[],pending:[],hold:[],closed:[],unknown:[]};
+ const services=new Map();
+ for(const t of tasks){
+  const kind=t.link?.kind,lead=links.get(t.leadId||(kind==='lead'?t.link.id:null));
+  const id=t.jobId||(['job','project'].includes(kind)?t.link.id:lead?.jobId);
+  const j=projects.get(id);
+  if(!j||(t.customerId&&j.customerId!==t.customerId)||(lead&&lead.customerId!==j.customerId)){groups.unknown.push(t);continue}
+  const key=j.archived||!crewActive(j)?'closed':hsPending(j)?(importReviewPlan(j)[0]===4?'hold':'pending'):'live';
+  groups[key].push(t);
+  const service=projectServices[serviceBucket(j)]||'Other';
+  if(!services.has(service))services.set(service,new Set());
+  services.get(service).add(id);
+ }
+ return {groups,services};
+}
+function opsQueuePanel(q,key){
+ if(!q.opsIndex||!['ops',...Object.keys(q.opsIndex.groups)].includes(key))return '';
+ const labels={live:'Active projects',pending:'Awaiting activation',hold:'On hold',closed:'Closed or archived projects',unknown:'Check link'};
+ const buttons=Object.entries(q.opsIndex.groups).map(([k,rows])=>'<button class="btn sm '+(key===k?'on':'')+'" aria-pressed="'+(key===k)+'" data-act="filt" data-f="taskQueue" data-v="'+k+'">'+labels[k]+' · '+rows.length+'</button>').join('');
+ return '<section class="card card-b mb"><b>Operations · '+q.buckets.ops.length+' tasks</b><p class="small muted">Linked projects across all groups · '+esc([...q.opsIndex.services].map(([s,ids])=>s+' '+ids.size).join(' · ')||'None')+'</p><div style="display:flex;flex-wrap:wrap;gap:8px">'+buttons+'</div><p class="small muted">These filters use project status. They do not close tasks. Select Operations above to return to all groups.</p></section>';
+}
 function taskQueues(rows,leads){
  const cutoff=ymd(addDays(new Date(),-90)),byId=new Map(leads.map(l=>[l.id,l])),buckets={legacy:[],all:rows,ops:[],sales:[],marketing:[],review:[],repeat:[]},groups=new Map();
  for(const t of rows){
@@ -2872,14 +2902,16 @@ function taskQueues(rows,leads){
  }
  const repeated=[...groups.values()].filter(g=>g.length>1).sort((a,b)=>b.length-a.length);
  buckets.repeat=repeated.flat();
- return {buckets,repeated};
+ const opsIndex=nxIntake()&&routeAllowed('job')?opsQueueIndex(buckets.ops,leads,db.jobs):null;
+ if(opsIndex)Object.assign(buckets,opsIndex.groups);
+ return {buckets,repeated,opsIndex};
 }
 function queueControls(q,key,today){
  const labels={all:'All tasks',ops:'Operations',marketing:'Marketing',sales:'Deals & estimates',review:'Needs review',repeat:'Possible repeats',legacy:'Old follow-ups'};
  const tabs=Object.entries(labels).map(([k,name])=>'<button class="btn sm'+(key===k?' on':'')+'" aria-pressed="'+(key===k)+'" data-act="filt" data-f="taskQueue" data-v="'+k+'">'+name+' · '+q.buckets[k].length+'</button>').join('');
  const late=q.buckets[key].filter(t=>!t.done&&t.due&&t.due<today);
  const review=key==='legacy'?'<p class="small">Review only · Unassigned HubSpot outreach tasks more than 90 days overdue, linked to marketing leads without a project. Check each history before archiving.</p>':key==='repeat'?'<details class="fieldLedger"><summary>'+q.repeated.length+' groups with the same title and linked record</summary><p>Check dates and notes before taking action. These records may represent separate visits.</p><div class="fieldRoll">'+q.repeated.map(g=>'<div class="fieldRow"><div>'+esc(g[0].title)+'<br>'+esc(cust(g[0].customerId)?.name||'')+' <small>'+esc(g[0].link?.id||g[0].leadId||g[0].jobId)+'</small></div><b>×'+g.length+'</b></div>').join('')+'</div></details>':'';
- return '<section class="card card-b mb"><div style="display:flex;gap:8px;flex-wrap:wrap">'+tabs+'</div><p class="small muted">'+late.length+' overdue · '+late.filter(t=>!t.assignee).length+' overdue without an owner · Repeats and old follow-ups overlap other groups. Select all applies to this list only.</p>'+review+'</section>';
+ return '<section class="card card-b mb"><div style="display:flex;gap:8px;flex-wrap:wrap">'+tabs+'</div><p class="small muted">'+late.length+' overdue · '+late.filter(t=>!t.assignee).length+' overdue without an owner · Repeats and old follow-ups overlap other groups. Select all applies to this list only.</p>'+review+'</section>'+opsQueuePanel(q,key);
 }
 function projectMoneyDesk(jobs){
  if(!canRates()||!jobs.length||!routeAllowed('job'))return '';
@@ -2910,7 +2942,7 @@ ROUTES.tasks = () => {
     ? `<button class="btn sm" data-act="taskBulk" data-op="restore">Restore</button><button class="btn sm" data-act="taskBulk" data-op="assign">${ico('userPlus')} Assign</button><button class="btn sm danger" data-act="taskBulk" data-op="delete">${ico('trash')} Delete</button>`
     : `<button class="btn sm primary" data-act="taskBulk" data-op="done">${ico('check')} Mark complete</button><button class="btn sm" data-act="taskBulk" data-op="assign">${ico('userPlus')} Assign</button><button class="btn sm" data-act="taskBulk" data-op="archive">${ico('download')} Archive</button><button class="btn sm danger" data-act="taskBulk" data-op="delete">${ico('trash')} Delete</button>`;
   const bar = `<div class="tk-bulk${n ? ' on' : ''}"><label class="tk-all"><strong>Bulk actions</strong> <input type="checkbox" class="tk-sel" data-act-input="taskSelAll" ${allOn ? 'checked' : ''} ${vis.size ? '' : 'disabled'}> Select all <span class="muted">(${vis.size})</span></label>${n ? `<b class="tk-count">${n} selected</b><div class="tk-acts">${acts}<button class="btn sm ghost" data-act="taskSelClear">Clear</button></div>` : `<span class="muted small">Select tasks to ${view === 'archived' ? 'restore, assign or delete' : 'complete, assign, archive or delete'} them all at once.</span>`}</div>`;
-  return head('Tasks', `${open.length} open · ${open.filter(t => t.due && t.due < today).length} overdue`, `<select class="inp" style="width:auto" data-act-input="taskWho"><option value="all">Whole team</option><option value="none" ${who === 'none' ? 'selected' : ''}>Unassigned</option>${db.techs.map(t => `<option value="${t.id}" ${who === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><a class="btn" href="#/workflows">⚡ Workflows</a><button class="btn primary" data-act="taskNew">＋ Task</button>`) + tabs + queueControls(queues,queueKey,today) + (view==='active'&&['ops','all'].includes(queueKey)?opsStageQueue(who):'') + bar +
+  return head('Tasks', `${open.length} open · ${open.filter(t => t.due && t.due < today).length} overdue`, `<select class="inp" style="width:auto" data-act-input="taskWho"><option value="all">Whole team</option><option value="none" ${who === 'none' ? 'selected' : ''}>Unassigned</option>${db.techs.map(t => `<option value="${t.id}" ${who === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><a class="btn" href="#/workflows">⚡ Workflows</a><button class="btn primary" data-act="taskNew">＋ Task</button>`) + tabs + queueControls(queues,queueKey,today) + (view==='active'&&['ops','all','live'].includes(queueKey)?opsStageQueue(who):'') + bar +
     groups.map(([label, list, cls]) => { const showAll = state.filters['taskAll' + label], shown = showAll ? list : list.slice(0, 100), gOn = list.length > 0 && list.every(t => taskSel.has(t.id)); return list.length ? `<div class="card mb"><div class="card-h"><h3>${list.length ? `<input type="checkbox" class="tk-sel" title="Select all ${label.toLowerCase()}" data-act-input="taskSelGroup" data-g="${label}" ${gOn ? 'checked' : ''}> ` : ''}<span class="pill ${cls}">${label}</span> <span class="muted small">${list.length}</span></h3></div><div class="card-b" style="padding-top:4px;padding-bottom:4px">${shown.map(row).join('') || '<div class="muted small" style="padding:10px 0">Nothing here.</div>'}${shown.length < list.length ? `<div style="padding:10px 0"><button class="btn sm" data-act="filt" data-f="taskAll${label}" data-v="1">Show all ${list.length}</button></div>` : ''}</div></div>` : ''; }).join('') +
     (view === 'archived' && !arch.length ? '<div class="card"><div class="card-b muted">No archived tasks. Archived tasks are hidden from Home, alerts and reminders, and you can restore them any time.</div></div>' : '');
 };
@@ -14846,8 +14878,8 @@ function opsStageQueue(who){
  }}
  if(!rows.length)return '';
  return '<details class="card card-b mb fieldLedger"><summary>Current project tasks · '+rows.length+'</summary><p class="small muted">Live project checklists · update the original item here. Separate from general tasks.</p><div class="fieldRoll">'+
- rows.sort((a,b)=>(a.due||'z').localeCompare(b.due||'z')).map(({j,k,t,owner,due})=>'<div class="fieldRow">'+(canPlanStage(j)?'<input aria-label="Mark complete" type="checkbox" data-act-input="opsTask" data-id="'+esc(j.id)+'" data-s="'+esc(k)+'" data-t="'+esc(t.id)+'">':'')+
- '<div><a href="#/job/'+encodeURIComponent(j.id)+'">'+esc(j.number+' · '+stageLabel(j,k))+'</a><br>'+esc(t.t)+'<br><small>'+esc(techName(owner)||'Assign owner')+' · '+esc(due||'Set deadline')+'</small></div>'+(canPlanStage(j)?'<button class="btn sm" data-act="stagePlan" data-id="'+esc(j.id)+'" data-s="'+esc(k)+'">Plan</button>':'')+'</div>').join('')+'</div></details>';
+ rows.sort((a,b)=>String(serviceBucket(a.j)).localeCompare(String(serviceBucket(b.j)))||stageLabel(a.j,a.k).localeCompare(stageLabel(b.j,b.k))||(a.due||'z').localeCompare(b.due||'z')).map(({j,k,t,owner,due})=>'<div class="fieldRow">'+(canPlanStage(j)?'<input aria-label="Mark complete" type="checkbox" data-act-input="opsTask" data-id="'+esc(j.id)+'" data-s="'+esc(k)+'" data-t="'+esc(t.id)+'">':'')+
+ '<div><a href="#/job/'+encodeURIComponent(j.id)+'">'+esc((projectServices[serviceBucket(j)]||'Other')+' · '+stageLabel(j,k)+' · '+j.number)+'</a><br>'+esc(t.t)+'<br><small>'+esc(techName(owner)||'Assign owner')+' · '+esc(due||'Set deadline')+'</small></div>'+(canPlanStage(j)?'<button class="btn sm" data-act="stagePlan" data-id="'+esc(j.id)+'" data-s="'+esc(k)+'">Plan</button>':'')+'</div>').join('')+'</div></details>';
 }
 function importReviewPlan(j){
  const stage=String(j.hsProject?.stageLabel||'').trim().toLowerCase();
@@ -14895,7 +14927,8 @@ function operationsDesk(){
  const ids=new Set(jobs.map(r=>r.j.id));
  if(routeAllowed('permits'))add('Open permits & inspections',db.permits.filter(p=>ids.has(p.jobId)&&!p.archived&&p.status!=='passed').map(p=>['#/permits',p.type+' · '+(p.jurisdiction||p.number||''),[PERMIT_ST[p.status]?.[0]||p.status,byId('jobs',p.jobId)?.number].join(' · ')]));
  if(canRates())add('Projected margin below minimum',jobs.filter(r=>{const f=finOf(r.j);return f.revenue>0&&f.pct*100<priceRules().min}).map(r=>line(r,pct2(finOf(r.j).pct)+' projected gross')));
- if(routeAllowed('tasks'))add('Overdue operations tasks · company',taskQueues(db.tasks,db.leads).buckets.ops.filter(t=>!t.done&&!t.archived&&t.due&&t.due<today).sort((a,b)=>a.due.localeCompare(b.due)).map(t=>['#/tasks',t.title,t.due+' · '+(techName(t.assignee)||'Unassigned')]));
+ const opBuckets=routeAllowed('tasks')?taskQueues(db.tasks,db.leads).buckets:null;
+ if(opBuckets)add(opBuckets.live?'Overdue operations tasks · active projects':'Overdue operations tasks · company',(opBuckets.live||opBuckets.ops).filter(t=>!t.done&&!t.archived&&t.due&&t.due<today).sort((a,b)=>a.due.localeCompare(b.due)).map(t=>['#/tasks',t.title,t.due+' · '+(techName(t.assignee)||'Unassigned')]));
  if(canRates()){
  const due=x=>x.due&&x.due<=until;
  add('Receivables · overdue or due in 7 days · company',db.invoices.filter(i=>due(i)&&!i.archived&&!['draft','void'].includes(i.status)&&invBal(i)>.009).map(i=>['#/invoice/'+encodeURIComponent(i.id),i.number+' · '+money2(invBal(i)),i.due+(i.disputed?' · Disputed':'')]));
@@ -14906,10 +14939,10 @@ function operationsDesk(){
 
 function addStageEvidence(j,k){
  const code=k.replace(/^roof_/,'');
- const names={visit:'Survey photos and site notes',assessment:'Assessment report',design:'Approved design and equipment specifications',program:'Program eligibility record if applicable',permits:'Required permits or exemption record',procurement:'Delivery receipt and equipment list',install:'Installation photos and scope sign-off',inspection:'Inspection report or site evidence',commissioning:'Commissioning report',pto:'Utility authorization',docs:'Handoff package',handoff:'Customer handoff record',decking:'Decking condition photos',cleanup:'Completion photos',measure:'Measurement report',tearoff:'Tear-off photos',schedule:'Schedule and material list',repair:'Service report',maintenance:'Service report',diagnosis:'Diagnostic findings',authorization:'Work authorization'};
+ const names={review:'Scope and load assessment',permit:'Electrical permit or exemption',visit:'Survey photos and site notes',assessment:'Assessment report',design:'Approved design and equipment specifications',program:'Program eligibility record if applicable',permits:'Required permits or exemption record',procurement:'Delivery receipt and equipment list',install:'Installation photos and scope sign-off',inspection:'Inspection report or site evidence',commissioning:'Commissioning report',pto:'Utility authorization',docs:'Handoff package',handoff:'Customer handoff record',decking:'Decking condition photos',cleanup:'Completion photos',measure:'Measurement report',tearoff:'Tear-off photos',schedule:'Schedule and material list',repair:'Service report',maintenance:'Service report',diagnosis:'Diagnostic findings',authorization:'Work authorization'};
  const task='Verify document · '+(names[code]||'Stage completion record');
  const tasks=j.ops.tasks[k];
- if(!tasks.some(t=>t.t===task))tasks.push({id:uid(),t:task,done:false,pack:'evidence'});
+ if(!tasks.some(t=>t.pack==='evidence'||t.t===task))tasks.push({id:uid(),t:task,done:false,pack:'evidence'});
 }
 function planTransition(j,k,next,commit){
  if(!next||!canPlanStage(j)||!nxIntake())return commit();
