@@ -2161,3 +2161,13 @@ body :is(.btn.primary,.create-btn,.btn.on,.tk-tab.on,.btn.active) :is(.ico,.ic,[
 .tk-row .tkMore summary{font-weight:600}
 .tk-row .btn.danger{margin-left:auto}
 @media(max-width:640px){.tk-row{gap:9px;padding:14px 4px}.tk-row>div:first-of-type{flex-basis:calc(100% - 76px)!important}.tk-row :is(.tk-sel,.tk-done){width:21px;height:21px}}
+
+/* Match the stored company swatch on selected controls and message bubbles. */
+:root[style*="--company-accent"] body :is(.hb-m.me,.switch input:checked,.seg button.on,.qb-chip.on,.pe-b.on,.pp-step.cur .pp-dot,.jt-step.done .jt-dot,.sch-dh.today .dnum,.sch-stop .n,.ch-un,.tas-btn,.dsb-step.cur,.mh-shortcuts button:first-child,.project-path [aria-current] span,.remDot,.progress div,.ccBars i,.ownerTrack i){
+ background:var(--company-accent)!important;color:var(--on-accent)!important;border-color:var(--company-accent)!important
+}
+:root[style*="--company-accent"] body :is(.seg button.on,.qb-chip.on,.pe-b.on,.tas-btn,.mh-shortcuts button:first-child,.btn.primary,.create-btn,.fab) :is(.ico,svg,.ic,[data-ico]){color:var(--on-accent)!important}
+:root[style*="--company-accent"] body :is(.nav-g.has-active>summary,#nav a.active,.tab.on,.tk-tab.on,[aria-selected=true],[aria-pressed=true],.selected,.opt.on):not(.primary,.fab,.create-btn) :is(.ico,.ic,[data-ico]){color:var(--company-accent)!important}
+:root[style*="--company-accent"] body :is(.opt.on,.tab.on,.tk-tab.on,.project-nav a:focus-visible){border-color:var(--company-accent)!important}
+:root[style*="--company-accent"] body .project-glance a{color:var(--brand-ink)}
+:root[style*="--company-accent"] body :focus-visible{outline-color:var(--company-accent)}
