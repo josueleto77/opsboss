@@ -2852,9 +2852,48 @@ function wfEditor(wf) {
 /* ───────────── TAREAS ───────────── */
 const taskLink = t => { if (!t.link) return t.customerId ? `<a href="#/customer/${t.customerId}">${esc(cust(t.customerId).name)}</a>` : ''; const r = { lead: ['leads', '#/pipeline'], estimate: ['estimates', '#/estimate/'], job: ['jobs', '#/job/'], invoice: ['invoices', '#/invoice/'], plan: ['plans', '#/plans'], customer: ['customers', '#/customer/'] }[t.link.kind]; if (!r) return ''; const rec = byId(r[0], t.link.id); const href = r[1].endsWith('/') ? r[1] + t.link.id : r[1]; return `<a href="${href}">${esc(rec?.number || rec?.title || rec?.name || cust(t.customerId).name)}</a>${t.customerId && t.link.kind !== 'customer' ? ' · ' + esc(cust(t.customerId).name) : ''}`; };
 const taskSel = new Set(); let taskGroups = {};
+function taskQueues(rows,leads){
+ const byId=new Map(leads.map(l=>[l.id,l])),buckets={all:rows,ops:[],sales:[],marketing:[],review:[],repeat:[]},groups=new Map();
+ for(const t of rows){
+  const kind=t.link?.kind,id=t.link?.id||t.leadId||t.jobId,l=byId.get(t.leadId||(kind==='lead'?id:null));
+  const group=['job','project','permit','inspection','workOrder'].includes(kind)||t.jobId?'ops':
+    l&&['marketing','hs_13362984'].includes(l.pipeline)?'marketing':
+    l?.jobId?'ops':kind==='estimate'?'sales':l?'sales':'review';
+  buckets[group].push(t);
+  if(!t.done&&id&&t.title){
+   const key=JSON.stringify([kind|| (t.jobId?'job':'lead'),id,t.title.trim().toLowerCase().replace(/\s+/g,' ')]);
+   if(!groups.has(key))groups.set(key,[]);
+   groups.get(key).push(t);
+  }
+ }
+ const repeated=[...groups.values()].filter(g=>g.length>1).sort((a,b)=>b.length-a.length);
+ buckets.repeat=repeated.flat();
+ return {buckets,repeated};
+}
+function queueControls(q,key,today){
+ const labels={all:'All tasks',ops:'Operations',marketing:'Marketing',sales:'Deals & estimates',review:'Needs review',repeat:'Possible repeats'};
+ const tabs=Object.entries(labels).map(([k,name])=>'<button class="btn sm'+(key===k?' on':'')+'" aria-pressed="'+(key===k)+'" data-act="filt" data-f="taskQueue" data-v="'+k+'">'+name+' · '+q.buckets[k].length+'</button>').join('');
+ const late=q.buckets[key].filter(t=>!t.done&&t.due&&t.due<today);
+ const review=key==='repeat'?'<details class="fieldLedger"><summary>'+q.repeated.length+' groups with the same title and linked record</summary><p>Check dates and notes before taking action. These records may represent separate visits.</p><div class="fieldRoll">'+q.repeated.map(g=>'<div class="fieldRow"><div>'+esc(g[0].title)+'<br>'+esc(cust(g[0].customerId)?.name||'')+' <small>'+esc(g[0].link?.id||g[0].leadId||g[0].jobId)+'</small></div><b>×'+g.length+'</b></div>').join('')+'</div></details>':'';
+ return '<section class="card card-b mb"><div style="display:flex;gap:8px;flex-wrap:wrap">'+tabs+'</div><p class="small muted">'+late.length+' overdue · '+late.filter(t=>!t.assignee).length+' overdue without an owner · Possible repeats overlap other groups. Select all applies to this list only.</p>'+review+'</section>';
+}
+function projectMoneyDesk(jobs){
+ if(!canRates()||!jobs.length||!routeAllowed('job'))return '';
+ const floor=priceRules().min;
+ const rows=jobs.map(({j})=>({j,f:finOf(j)})).sort((a,b)=>a.f.gross-b.f.gross);
+ const detail=rows.map(({j,f})=>{
+ const missing=f.revenue<=0?'Check contract':f.projected<=0?'Check costs':'';
+ const status=missing||(f.gross<0?'Projected loss':f.pct*100<floor?'Below target':'On target');
+ const fields=[['Contract incl. changes',f.revenue],['Collected incl. tax',f.collected],['Outstanding invoices',f.ar],['Actual costs',f.actual],['Paid out',f.paidOut],['Committed',f.committed],['Remaining estimate',f.remaining],['Projected costs',f.projected],['Commissions paid',f.commPaid],['Commissions open',f.commOpen],...Object.entries(f.byCat).filter(([k,v])=>!k.startsWith('__c_')&&k!=='Commissions'&&v)];
+ return '<details class="fieldLedger"><summary>'+esc(j.number+' · '+cust(j.customerId).name)+' <span class="pill '+(missing?'warn':status==='On target'?'ok':'bad')+'">'+status+'</span> '+(missing?'':money2(f.gross)+' · '+pct2(f.pct)+' gross forecast')+'</summary><div class="grid g3">'+fields.map(([name,v])=>'<div><small class="muted">'+esc(name)+'</small><br><b>'+money2(v)+'</b></div>').join('')+'</div><a class="btn sm" href="#/job/'+encodeURIComponent(j.id)+'">Open project</a></details>';
+ }).join('');
+ return '<section class="card card-b mb"><h3>Project finances · '+rows.length+'</h3><p class="small muted">Active projects only · Gross margin target '+esc(String(floor))+'% · Categories and commissions are included in totals. Gross forecast excludes overhead.</p>'+detail+'</section>';
+}
 ROUTES.tasks = () => {
   const who = state.filters.taskWho || 'all', today = ymd(new Date()), view = state.filters.taskView === 'archived' ? 'archived' : 'active';
-  const base = (db.tasks || []).filter(t => who === 'all' || t.assignee === who || (who === 'none' && !t.assignee));
+  const teamRows = (db.tasks || []).filter(t => who === 'all' || t.assignee === who || (who === 'none' && !t.assignee));
+  const queues=taskQueues(teamRows.filter(t=>!!t.archived===(view==="archived")),db.leads),queueKey=Object.hasOwn(queues.buckets,state.filters.taskQueue)?state.filters.taskQueue:"all";
+  const base=queueKey==='all'?teamRows:queues.buckets[queueKey].concat(taskQueues(teamRows.filter(t=>!!t.archived!==(view==="archived")),db.leads).buckets[queueKey]);
   const all = base.filter(t => !t.archived), arch = base.filter(t => t.archived).sort((a, b) => String(b.archivedAt).localeCompare(String(a.archivedAt)));
   const open = all.filter(t => !t.done).sort((a, b) => String(a.due||'z').localeCompare(String(b.due||'z')));
   const groups = view === 'archived' ? [['Archived', arch, 'muted']] : [['Overdue', open.filter(t => t.due && t.due < today), 'bad'], ['Today', open.filter(t => t.due === today), 'warn'], ['Upcoming', open.filter(t => t.due > today), 'info'], ['No due date',open.filter(t=>!t.due),'muted'], ['Completed', all.filter(t => t.done).sort((a, b) => String(b.doneAt).localeCompare(String(a.doneAt))), 'ok']];
@@ -2867,7 +2906,7 @@ ROUTES.tasks = () => {
     ? `<button class="btn sm" data-act="taskBulk" data-op="restore">Restore</button><button class="btn sm" data-act="taskBulk" data-op="assign">${ico('userPlus')} Assign</button><button class="btn sm danger" data-act="taskBulk" data-op="delete">${ico('trash')} Delete</button>`
     : `<button class="btn sm primary" data-act="taskBulk" data-op="done">${ico('check')} Mark complete</button><button class="btn sm" data-act="taskBulk" data-op="assign">${ico('userPlus')} Assign</button><button class="btn sm" data-act="taskBulk" data-op="archive">${ico('download')} Archive</button><button class="btn sm danger" data-act="taskBulk" data-op="delete">${ico('trash')} Delete</button>`;
   const bar = `<div class="tk-bulk${n ? ' on' : ''}"><label class="tk-all"><strong>Bulk actions</strong> <input type="checkbox" class="tk-sel" data-act-input="taskSelAll" ${allOn ? 'checked' : ''} ${vis.size ? '' : 'disabled'}> Select all <span class="muted">(${vis.size})</span></label>${n ? `<b class="tk-count">${n} selected</b><div class="tk-acts">${acts}<button class="btn sm ghost" data-act="taskSelClear">Clear</button></div>` : `<span class="muted small">Select tasks to ${view === 'archived' ? 'restore, assign or delete' : 'complete, assign, archive or delete'} them all at once.</span>`}</div>`;
-  return head('Tasks', `${open.length} open · ${open.filter(t => t.due && t.due < today).length} overdue`, `<select class="inp" style="width:auto" data-act-input="taskWho"><option value="all">Whole team</option><option value="none" ${who === 'none' ? 'selected' : ''}>Unassigned</option>${db.techs.map(t => `<option value="${t.id}" ${who === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><a class="btn" href="#/workflows">⚡ Workflows</a><button class="btn primary" data-act="taskNew">＋ Task</button>`) + tabs + (view==='active'?opsStageQueue(who):'') + bar +
+  return head('Tasks', `${open.length} open · ${open.filter(t => t.due && t.due < today).length} overdue`, `<select class="inp" style="width:auto" data-act-input="taskWho"><option value="all">Whole team</option><option value="none" ${who === 'none' ? 'selected' : ''}>Unassigned</option>${db.techs.map(t => `<option value="${t.id}" ${who === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><a class="btn" href="#/workflows">⚡ Workflows</a><button class="btn primary" data-act="taskNew">＋ Task</button>`) + tabs + queueControls(queues,queueKey,today) + (view==='active'&&['ops','all'].includes(queueKey)?opsStageQueue(who):'') + bar +
     groups.map(([label, list, cls]) => { const showAll = state.filters['taskAll' + label], shown = showAll ? list : list.slice(0, 100), gOn = list.length > 0 && list.every(t => taskSel.has(t.id)); return list.length ? `<div class="card mb"><div class="card-h"><h3>${list.length ? `<input type="checkbox" class="tk-sel" title="Select all ${label.toLowerCase()}" data-act-input="taskSelGroup" data-g="${label}" ${gOn ? 'checked' : ''}> ` : ''}<span class="pill ${cls}">${label}</span> <span class="muted small">${list.length}</span></h3></div><div class="card-b" style="padding-top:4px;padding-bottom:4px">${shown.map(row).join('') || '<div class="muted small" style="padding:10px 0">Nothing here.</div>'}${shown.length < list.length ? `<div style="padding:10px 0"><button class="btn sm" data-act="filt" data-f="taskAll${label}" data-v="1">Show all ${list.length}</button></div>` : ''}</div></div>` : ''; }).join('') +
     (view === 'archived' && !arch.length ? '<div class="card"><div class="card-b muted">No archived tasks. Archived tasks are hidden from Home, alerts and reminders, and you can restore them any time.</div></div>' : '');
 };
@@ -14814,6 +14853,8 @@ function operationsDesk(){
  }
  const line=({j,s},msg)=>['#/job/'+encodeURIComponent(j.id),[j.number,cust(j.customerId).name].filter(Boolean).join(' · '),[msg,techName(s.owner)||'Unassigned',s.due].filter(Boolean).join(' · ')];
  add('Imported projects to review',db.jobs.filter(j=>divOK(j)&&crewActive(j)&&hsPending(j)).map(j=>['#/job/'+encodeURIComponent(j.id),j.number+' · '+cust(j.customerId).name,j.hsProject.stageLabel]));
+ add('Next action by project',jobs.map(r=>line(r,r.next)),true);
+ add('Missing owner or deadline',jobs.filter(r=>r.noOwner||r.noDeadline).map(r=>line(r,[r.noOwner?'Assign owner':'',r.noDeadline?'Set due date':''].filter(Boolean).join(' · '))));
  add('Field issues & materials',jobs.flatMap(r=>crewTickets(r.j).map(h=>line(r,h.text))),true);
  add('Awaiting office review',jobs.filter(r=>r.review).map(r=>line(r,r.j.crewReview.message)),true);
  add('Blocked or overdue',jobs.filter(r=>r.blocked||r.late).map(r=>line(r,r.next)),true);
@@ -14822,13 +14863,13 @@ function operationsDesk(){
  const ids=new Set(jobs.map(r=>r.j.id));
  if(routeAllowed('permits'))add('Open permits & inspections',db.permits.filter(p=>ids.has(p.jobId)&&!p.archived&&p.status!=='passed').map(p=>['#/permits',p.type+' · '+(p.jurisdiction||p.number||''),[PERMIT_ST[p.status]?.[0]||p.status,byId('jobs',p.jobId)?.number].join(' · ')]));
  if(canRates())add('Projected margin below minimum',jobs.filter(r=>{const f=finOf(r.j);return f.revenue>0&&f.pct*100<priceRules().min}).map(r=>line(r,pct2(finOf(r.j).pct)+' projected gross')));
- if(routeAllowed('tasks'))add('Overdue general tasks · company',db.tasks.filter(t=>!t.done&&!t.archived&&t.due&&t.due<today&&t.link?.kind!=='lead').sort((a,b)=>a.due.localeCompare(b.due)).map(t=>['#/tasks',t.title,t.due+' · '+(techName(t.assignee)||'Unassigned')]));
+ if(routeAllowed('tasks'))add('Overdue operations tasks · company',taskQueues(db.tasks,db.leads).buckets.ops.filter(t=>!t.done&&!t.archived&&t.due&&t.due<today).sort((a,b)=>a.due.localeCompare(b.due)).map(t=>['#/tasks',t.title,t.due+' · '+(techName(t.assignee)||'Unassigned')]));
  if(canRates()){
  const due=x=>x.due&&x.due<=until;
  add('Receivables · overdue or due in 7 days · company',db.invoices.filter(i=>due(i)&&!i.archived&&!['draft','void'].includes(i.status)&&invBal(i)>.009).map(i=>['#/invoice/'+encodeURIComponent(i.id),i.number+' · '+money2(invBal(i)),i.due+(i.disputed?' · Disputed':'')]));
  add('Payables · overdue or due in 7 days · company',apRows().filter(x=>due(x)&&x.bal>.009).map(x=>['#/accounting',x.vendor+' · '+money2(x.bal),x.due]));
  }
- return '<h3>Operations · '+jobs.length+' active projects</h3><p class="small muted">Projects follow the service filter. Company queues cover all services.</p><div class="grid g2">'+groups.join('')+'</div>';
+ return '<h3>Operations · '+jobs.length+' active projects</h3><p class="small muted">Projects follow the service filter. Company queues cover all services.</p><div class="grid g2">'+groups.join('')+'</div>'+projectMoneyDesk(jobs);
 }
 
 function addStageEvidence(j,k){
